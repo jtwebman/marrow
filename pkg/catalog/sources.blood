@@ -1,0 +1,235 @@
+/// Finding all tables that a statement reads, also through views.
+namespace catalog
+
+/// A table that a statement reads, as it was found.
+///
+/// `home` is the query that names it: 0 for the statement, and from 1 on a place in `Sources.views`. `view` is the place there
+/// of its own query, if it's a view.
+pub struct SourceTable {
+    pub at: sql.Id<sql.From>
+    pub home: u32
+    pub table: Result<Table, expr.Error>
+    pub view: Option<u32>
+    /// Which of its rows are there for whoever reads it here.
+    pub rows: Rows
+    /// What the view that names it calls it.
+    known_as: Option<Use>
+}
+
+/// The tables that a statement reads, in the order they're written.
+pub struct Sources {
+    pub all: Vec<SourceTable> = []
+    /// The queries of the views among them, each once.
+    pub views: Vec<expr.View> = []
+    /// Their numbers and bodies.
+    priv bodies: Vec<(u32, ViewBody)> = []
+    /// Those that read with the rights of whoever asks, not of their owners.
+    priv invokers: Set<u32> = Set.new<u32>()
+    /// Where the search for tables is: in which query, and at which of its names.
+    priv home: u32 = 0
+    priv next: u64 = 0
+    pub who: Session = Session.new("", "", types.Env.new(0, types.Zone.utc()))
+    pub weight: u64 = 0
+    /// Which rows of the table that the statement changes are there.
+    pub target_rows: Rows = .Unknown
+}
+
+pub fn Sources.new() -> Sources { Sources {} }
+
+/// For a statement that changes a table and reads no others.
+pub fn Sources.of_target(move rows: Rows) -> Sources { Sources { target_rows: rows } }
+
+/// Whether another table must be found. `own` are those that the statement names.
+pub fn Sources.is_wanting(mut x: Sources, own: [sql.Id<sql.From>]) -> bool { x.wanted(own).is_some() }
+
+/// The one that's next, if the statement itself names it.
+pub fn Sources.own_name(mut x: Sources, own: [sql.Id<sql.From>]) -> Option<sql.Id<sql.From>> { if x.wanted(own) is .Some((0, id)) { .Some(id) } else { .None } }
+
+priv fn Sources.wanted(mut x: Sources, own: [sql.Id<sql.From>]) -> Option<(u32, sql.Id<sql.From>)> {
+    loop {
+        if x.home == 0 {
+            if x.next < own.len() { return .Some((0, own[x.next])) }
+        } else {
+            let names = x.views[x.home - 1].tables()
+            if x.next < names.len() { return .Some((x.home, names[x.next])) }
+        }
+        if x.home == x.views.len().to_u32() { return .None }
+        x.home += 1
+        x.next = 0
+    }
+}
+
+/// What the wanted name turned out to be. The query of a view that's new here must be in `query`.
+pub fn Sources.add(mut x: Sources, own: [sql.Id<sql.From>], move table: Result<Table, expr.Error>, move rows: Rows, move query: Option<expr.View>) {
+    let .Some((home, at)) = x.wanted(own) else { return }
+    let view: Option<u32> = .None
+    if table is .Ok(t) {
+        x.weight += t.weight() + rows.weight()
+        if t.query.is_some() { view = x.view_of(t.id) }
+        if query is .Some(q) && t.query is .Some(body) {
+            x.weight += q.weight() + body.view().weight()
+            view = .Some(x.views.len().to_u32())
+            x.views.push(q)
+            x.bodies.push((t.id, body.view().to_owned()))
+            if t.is_invoker() { let _ = x.invokers.insert(t.id) }
+        }
+    }
+    let known_as = x.use_of()
+    x.all.push(SourceTable { at, home, table: move table, view, rows, known_as })
+    x.next += 1
+}
+
+/// The place of a view's query, if it's there.
+pub fn Sources.view_of(x: Sources, id: u32) -> Option<u32> {
+    for i in 0..x.bodies.len() { if x.bodies[i].0 == id { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// The number of the view that `home` is the query of, and whether it reads as whoever asks it and not as its owner.
+pub fn Sources.reader_of(x: Sources, home: u32) -> (u32, bool) { (x.bodies[home - 1].0, x.invokers.contains(x.bodies[home - 1].0)) }
+
+/// The view whose owner reads the table that's wanted next, if that isn't who runs the statement.
+pub fn Sources.reads_for(x: Sources) -> Option<u32> {
+    if x.home == 0 { return .None }
+    let (view, is_invoker) = x.reader_of(x.home)
+    if is_invoker { .None } else { .Some(view) }
+}
+
+/// The numbers of the policies that count: for the table that's changed, and then for the others.
+pub fn Sources.marks(x: Sources) -> Vec<Option<Vec<u32>>> {
+    let out: Vec<Option<Vec<u32>>> = [x.target_rows.marks()]
+    for y in x.all { out.push(y.rows.marks()) }
+    out
+}
+
+/// What the view that's being searched knows of its next table.
+priv fn Sources.use_of(x: Sources) -> Option<Use> {
+    if x.home == 0 { return .None }
+    let uses: [Use] = x.bodies[x.home - 1].1.uses
+    if x.next < uses.len() { .Some(uses[x.next].clone()) } else { .None }
+}
+
+/// The places of the tables that views name and whose rows are locked, by the statement (`own`) or in a view.
+pub fn Sources.locked_in_views(x: Sources, own: [sql.Id<sql.From>]) -> Vec<u64> {
+    if x.views.is_empty() { return [] }
+    let own_locks: Vec<Vec<sql.Id<sql.From>>> = [v.locked() for v in x.views]
+    let views = Vec.filled(x.views.len(), false)
+    let out: Vec<u64> = []
+    let again = true
+    while again {
+        again = false
+        for i in 0..x.all.len() {
+            let y = x.all[i]
+            let is_locked = if y.home == 0 { is_among(own, y.at) } else { views[y.home - 1] || is_among(own_locks[y.home - 1], y.at) }
+            let .Ok(t) = y.table else { continue }
+            if !is_locked || t.is_system() { continue }
+            if y.view is .Some(at) && !views[at] {
+                views[at] = true
+                again = true
+            }
+            if y.home > 0 && !out.contains(i) { out.push(i) }
+        }
+    }
+    out
+}
+
+/// The places of a table that the statement names and of all below it, if it's a view: what that shows the rows of, and so on
+/// down to a table, or to a view of several.
+pub fn Sources.below(x: Sources, at: sql.Id<sql.From>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..x.all.len() { if out.is_empty() && x.all[i].home == 0 && x.all[i].at.at == at.at { out.push(i) } }
+    while out.len() > 0 && x.all[out[out.len() - 1]].view is .Some(v) {
+        let .Some(first) = x.views[v].first_table() else { return out }
+        let next: Option<u64> = .None
+        for i in 0..x.all.len() { if next.is_none() && x.all[i].home == v + 1 && x.all[i].at.at == first.at { next = .Some(i) } }
+        out.push(next ?? return out)
+    }
+    out
+}
+
+/// Those of these places, from `below`, that nothing else in the statement reads.
+pub fn Sources.only_for(x: Sources, chain: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = [chain[0]]
+    for k in 1..chain.len {
+        // Whoever names the view above it reads this too.
+        let home = x.all[chain[k]].home
+        for i in 0..x.all.len() { if !out.contains(i) && x.all[i].view is .Some(v) && v + 1 == home { return out } }
+        out.push(chain[k])
+    }
+    out
+}
+
+/// The tables that change when these do, which the statement names: those that views are of.
+pub fn Sources.changed_in_views(x: Sources, named: [sql.Id<sql.From>]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for at in named {
+        let chain = x.below(at)
+        for k in 1..chain.len() { if !out.contains(chain[k]) { out.push(chain[k]) } }
+    }
+    out
+}
+
+/// How the first FOR UPDATE or the like locks, in the statement or in a view.
+pub fn Sources.first_lock(x: Sources, ast: sql.Ast) -> Option<sql.Lock.Strength> {
+    if ast.first_lock() is .Some(how) { return .Some(how) }
+    for v in x.views { if v.tree().first_lock() is .Some(how) { return .Some(how) } }
+    .None
+}
+
+fn is_among(all: [sql.Id<sql.From>], one: sql.Id<sql.From>) -> bool {
+    for x in all { if x.at == one.at { return true } }
+    false
+}
+
+/// The table for the binder, under the name that whoever reads it has for it.
+pub fn SourceTable.named(x: SourceTable, t: Table) -> expr.Table { if x.known_as is .Some(u) { u.names(t.named(.None)) } else { t.named(.None) } }
+
+/// Tells each view what its names mean. `env` is the statement's, once it has everything.
+pub fn Sources.settle(mut x: Sources, env: types.Env) fails { expr.Error } {
+    for i in 0..x.views.len() {
+        // Those of the system say nothing that depends on who wrote them.
+        if x.bodies[i].0 < types.FIRST_OWN { continue }
+        let own = x.bodies[i].1.env_in(x.views[i].tree(), env)?
+        x.views[i].read_with(move own)
+    }
+}
+
+/// A table that a view names.
+pub fn Reader.find_in_view(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, who: Session, mut x: Sources, mut cache: Cache) -> Table fails { store.Stop, expr.Error } {
+    let .Some((home, at)) = x.wanted([]) else { fail damaged("a view that reads nothing") }
+    let known = x.use_of()
+    if known is .None {
+        // A view of the system: its names mean the same to everyone.
+        let nobody = Session { path: [], ..who.clone() }
+        return r.find(s, mut w, v, nobody, x.views[home - 1].tree(), at, mut cache) catch {
+            e: expr.Error => fail expr.Error { position: 0, ..e }
+            _ => ?
+        }
+    }
+    let .Some(u) = known else { fail damaged("a view that reads nothing") }
+    r.find_number(s, mut w, v, u.table, mut cache)? ?? fail damaged("table ${u.table} is missing, but a view reads it")
+}
+
+/// The table or view with this number, also one of the system's.
+fn Reader.find_number(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, id: u32, mut cache: Cache) -> Option<Table> fails { store.Stop, expr.Error } {
+    if stock_table(id).is_some() || stock_view(id).is_some() {
+        if cache.tables.get_cloned(id) is .Some(t) { return .Some(t) }
+        let t = system_table_at(id, usual_in(s)?)?
+        cache.keep(t)
+        return .Some(t)
+    }
+    let .Some(x) = r.item(s, mut w, v, table_key(id))? else { return .None }
+    if cache.tables.get_cloned(id) is .Some(t) && t.stamp == x.number(2)? && r.has_same_enums(s, mut w, v, t)? { return .Some(t) }
+    let .Some(t) = r.table_at(s, mut w, v, id)? else { return .None }
+    cache.keep(t)
+    .Some(t)
+}
+
+/// The query of a view, read with at most `most` bytes. Nothing if that's too little.
+pub fn Table.read_query(t: Table, most: u64) -> Option<expr.View> fails { expr.Error } {
+    let .Some(body) = t.query else { fail damaged("a view without a query") }
+    match try sql.parse_within(body.view().query.text, most) {
+        .Ok(ast) => .Some(expr.View.of(ast) ?? fail damaged("a view that isn't a query"))
+        .Err(e) => if e.code is .TooBig { .None } else { fail damaged("a view that can't be read: ${e.message}") }
+    }
+}

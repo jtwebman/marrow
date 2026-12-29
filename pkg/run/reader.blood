@@ -1,118 +1,6 @@
 /// Running a query.
 namespace run
 
-/// Rows on their way to whoever asked, one value after another.
-pub struct Batch {
-    /// How many values a row has, once there is one.
-    pub width: u64
-    pub values: Vec<types.Value>
-    /// How many there are, also when they have no columns.
-    pub rows: u64
-    bytes: u64
-    /// How many of them are only there once it's written as text.
-    as_text: u64
-    /// The memory that was taken for its big values.
-    pub paid: u64
-    /// How many rows and bytes are enough.
-    most: (u64, u64)
-}
-
-pub fn Batch.new() -> Batch { Batch.of(ENOUGH_ROWS, ENOUGH_BYTES) }
-
-/// Full once it has that many rows or bytes.
-pub fn Batch.of(rows: u64, bytes: u64) -> Batch { Batch { width: 0, values: [], rows: 0, bytes: 0, as_text: 0, paid: 0, most: (rows, bytes) } }
-
-/// Drops the rows and gives back the memory that they took.
-pub fn Batch.clear(mut b: Batch, s: store.Store) {
-    b.values.clear()
-    if b.paid > 0 {
-        s.give_memory(b.paid)
-        b.paid = 0
-    }
-    b.rows = 0
-    b.bytes = 0
-    b.as_text = 0
-}
-
-/// Drops the values of one row, and gives back what they took.
-pub fn Batch.drop_row(mut b: Batch, s: store.Store, i: u64) {
-    let bytes = std.num.min(expr.heft_of(b.row(i)), b.paid)
-    for k in i * b.width..(i + 1) * b.width { b.values[k] = .Null }
-    b.paid -= bytes
-    s.give_memory(bytes)
-}
-
-/// About how many bytes its rows take, and no less than they have as text.
-pub fn Batch.weight(b: Batch) -> u64 { b.bytes + 32 * b.rows }
-
-/// A short number can be long as text, and so can an array.
-priv fn long_numbers(row: [types.Value]) -> u64 {
-    let sum: u64 = 0
-    for v in row { sum += v.width() }
-    sum
-}
-
-pub fn Batch.row(b: Batch, i: u64) -> [types.Value] {
-    let all: [types.Value] = b.values
-    all[i * b.width..(i + 1) * b.width]
-}
-
-const ENOUGH_ROWS: u64 = 256
-priv const ENOUGH_BYTES: u64 = 65_536
-
-fn weigh(row: [types.Value]) -> u64 {
-    let sum: u64 = 0
-    for v in row { sum += v.weight() }
-    sum
-}
-
-/// How much a step gathers for the next one, out of its share.
-fn batch_size(share: u64) -> u64 { std.num.clamp(share / 8, 4 << 10, ENOUGH_BYTES) }
-
-/// Rows between two steps are counted together, small values and all: a long chain of steps has many such batches.
-fn pay_rest(s: store.Store, mut b: Batch) -> bool {
-    let all = b.weight() - b.as_text
-    if all < b.paid + A_FEW { return true }
-    if !s.take_memory(all - b.paid, .Ordinary) { return false }
-    b.paid = all
-    true
-}
-
-priv const A_FEW: u64 = 4 << 10
-
-/// No more rows than this from now on, or as many as usual.
-pub fn Batch.take_at_most(mut b: Batch, rows: Option<u64>) { b.most.0 = std.num.min(rows ?? ENOUGH_ROWS, ENOUGH_ROWS) }
-
-fn Batch.is_full(b: Batch) -> bool { b.rows >= b.most.0 || b.bytes >= b.most.1 }
-
-fn Batch.add(mut b: Batch, mut row: Vec<types.Value>) {
-    let text = long_numbers(row)
-    b.bytes += weigh(row) + text
-    b.as_text += text
-    b.rows += 1
-    b.width = row.len()
-    for i in 0..row.len() { b.values.push(std.mem.replace(mut row[i], .Null)) }
-    row.clear()
-}
-
-/// Moves a row's values out. It can't be read again.
-fn Batch.take(mut b: Batch, i: u64, mut into: Vec<types.Value>) {
-    into.clear()
-    for j in i * b.width..(i + 1) * b.width { into.push(std.mem.replace(mut b.values[j], .Null)) }
-}
-
-/// Adds the row of a record. False if that makes no sense.
-fn Batch.add_packed(mut b: Batch, record: [u8]) -> bool {
-    let before = b.values.len()
-    if !unpack(record, mut b.values) { return false }
-    let text = long_numbers(b.values[before..])
-    b.bytes += record.len + text
-    b.as_text += text
-    b.rows += 1
-    b.width = b.values.len() - before
-    true
-}
-
 /// What a statement runs with.
 pub struct With {
     pub params: Vec<types.Value>
@@ -176,6 +64,8 @@ struct Job {
     key: Vec<u8>
     /// How much of the key rows are told apart by.
     shared: u64
+    /// The same for the part that peers share.
+    peers: u64
     filter: expr.Machine
     values: Vec<expr.Machine>
     sort: Vec<expr.Machine>
@@ -188,7 +78,7 @@ struct Job {
 
 fn Reader.new() -> Reader {
     let job = Job {
-        at: .Start, needs_key: false, c: Current.new(), raw: [], row: [], key: [], shared: 0, filter: expr.Machine.idle(), values: [], sort: [], late: []
+        at: .Start, needs_key: false, c: Current.new(), raw: [], row: [], key: [], shared: 0, peers: 0, filter: expr.Machine.idle(), values: [], sort: [], late: []
         counter: expr.Counter.idle(), group: expr.Sums.none(), sorts: false, sorter: Sorter.new(.None)
     }
     Reader { has_shelves: false, begun: false, scan: Scan.nothing(), next: 0, ended: false, most: .None, work: [], joined: Batch.new(), job, knows_order: false, is_sorted: false, skip: .None, is_limited: false, left: .None, sums: [], is_at_late: false, is_wanted: false, late: [], gate: Gate.new(), given: 0, failed: .None }
@@ -219,6 +109,7 @@ priv fn Reader.begin(mut r: Reader, s: store.Store, q: Query, x: With, mut p: Pu
     if r.skip.is_none() { r.skip = .Some(row_count(q.offset, s, mut p, x, "2201X", "OFFSET")? ?? 0) }
     if !r.is_limited {
         r.left = row_count(q.limit, s, mut p, x, "2201W", "LIMIT")?
+        if q.enough is .Some(e) && e.view().count(s, mut p, x)? is .Some(n) { r.left = .Some(std.num.min(n, r.left ?? n)) }
         r.is_limited = true
     }
     if q.source is .Table { shape } {
@@ -236,6 +127,7 @@ priv fn Reader.begin(mut r: Reader, s: store.Store, q: Query, x: With, mut p: Pu
         r.job.sorts = !q.sorts_if_told
         r.job.sorter = Sorter.new(if q.locking.is_none() && r.left is .Some(n) { (try n.checked_add(r.skip ?? 0)).ok() } else { .None })
         if q.shared > 0 { r.job.sorter.drop_repeats() }
+        if q.heads is .Some(h) && h.view().most.count(s, mut p, x)? is .Some(n) { r.job.sorter.keep_heads(h.view().by, n) }
     }
     p.end_row()
     r.begun = true
@@ -372,6 +264,7 @@ fn Reader.read_one(mut r: Reader, s: store.Store, mut w: store.Worker, v: Look, 
                     if q.locking.is_some() { r.joined.most.0 = std.num.min(2 * r.joined.most.0, steps.at_once) }
                     r.ended = !r.work[0].step(s, mut w, v, mut h, steps, steps.all.len() - 1, x, mut r.joined)?
                 }
+                r.joined.turn_to(r.next)
                 r.job.work_joined(s, q, x, mut p, r.joined.row(r.next))?
                 r.next += 1
                 r.job.at = .Keep
@@ -520,11 +413,15 @@ priv fn Job.work_joined(mut j: Job, s: store.Store, q: Query, x: With, mut purse
     }
 }
 
-/// Marks where the part of the key that repeated rows share ends, once the row's key is that long.
+/// Marks where the parts of the key end that repeated rows and peers share, once the row's key is that long.
 priv fn Job.mark_shared(mut j: Job, q: Query, i: u64) {
-    if q.shared == 0 { return }
-    if i + 1 == q.shared { j.shared = j.key.len() }
-    if i + 1 == q.sort.len() { end_shared(mut j.key, j.shared) }
+    if q.shared == 0 && q.heads.is_none() { return }
+    let shared = if q.heads is .Some(h) { h.view().shared } else { q.shared }
+    if i + 1 == shared { j.shared = j.key.len() }
+    if q.heads is .Some(h) && i + 1 == h.view().peers { j.peers = j.key.len() }
+    if i + 1 < q.sort.len() { return }
+    end_shared(mut j.key, j.shared)
+    if q.heads is .Some(h) && !(h.view().by is .Rows) { end_shared(mut j.key, j.peers) }
 }
 
 /// Works out a table's row. False if the filter drops it. If it stops, do it again.

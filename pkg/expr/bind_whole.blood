@@ -1,0 +1,251 @@
+/// Whole rows as values: `ROW(1, 'a')`, `t` for a row of table t, `(t).a`, `(t).*`. See `docs/types.md`.
+namespace expr
+
+/// Stands for a column that's true in every row of its table, and null where an outer join has none: a row of nulls is
+/// still a row.
+pub const PRESENT: u32 = 4_294_967_294
+
+/// As in Postgres, which can't have more columns in a row that it sends.
+priv const MOST_FIELDS: u64 = 1664
+
+// ---- shapes ----
+
+/// Numbers a row's shape. Rows with the same names and types have the same.
+fn Binder.shape_of(mut b: Binder, move shape: types.RowShape) -> types.Type fails { Error } {
+    for f in shape.fields { if row_in(f.of) is .Some(inside) { shape.levels = std.num.max(shape.levels, b.shapes[inside].levels + 1) } }
+    if shape.levels > types.MOST_ROW_LEVELS { fail broken("54001", "rows can be at most ${types.MOST_ROW_LEVELS} levels deep in each other", 0) }
+    for i in 0..b.shapes.len() {
+        if b.shapes[i].name != shape.name || b.shapes[i].fields != shape.fields { continue }
+        b.say_order(i.to_u32(), shape.has_own_order, shape.is_loose)?
+        return .Record(i.to_u32())
+    }
+    if b.shapes.len() == types.MOST_SHAPES { fail broken("54000", "a statement can have at most ${types.MOST_SHAPES} kinds of rows", 0) }
+    b.count(shape.weight())?
+    b.shapes.push(shape)
+    .Record((b.shapes.len() - 1).to_u32())
+}
+
+priv fn row_in(of: types.Type) -> Option<u32> { if (of.element() ?? of) is .Record(shape) { .Some(shape) } else { .None } }
+
+/// The type's name, or that of the table whose rows it is.
+fn Binder.name_of(b: Binder, of: types.Type) -> str {
+    let .Some(shape) = row_in(of) else { return b.env.name_of(of) }
+    let name: str = if b.shapes[shape].name.is_empty() { "record" } else { b.shapes[shape].name.clone() }
+    if of is .Array(_) { "$name[]" } else { name }
+}
+
+/// Whether rows of one type can stand in for those of the other: only the names of their fields differ.
+fn Binder.are_alike(b: Binder, x: types.Type, y: types.Type) -> bool {
+    let seen: Set<(u32, u32)> = Set.new()
+    let left: Vec<(types.Type, types.Type)> = [(x, y)]
+    while (try left.pop()) is .Ok((one, other)) {
+        if one == other { continue }
+        let (.Some(i), .Some(j)) = (row_in(one), row_in(other)) else { return false }
+        if (one is .Array(_)) != (other is .Array(_)) || b.shapes[i].fields.len() != b.shapes[j].fields.len() { return false }
+        if !seen.insert((i, j)) { continue }
+        for k in 0..b.shapes[i].fields.len() { left.push((b.shapes[i].fields[k].of, b.shapes[j].fields[k].of)) }
+    }
+    true
+}
+
+// ---- how rows compare ----
+
+/// Notes that a row of this shape has texts that don't go by the database's collation.
+priv fn Binder.say_order(mut b: Binder, shape: u32, own: bool, loose: bool) fails { Error } {
+    if !own { return }
+    b.shapes[shape].has_own_order = true
+    b.shapes[shape].is_loose = b.shapes[shape].is_loose || loose
+    if b.compared.lookup(shape) is .Some(sorts) { b.check_rows(shape, sorts)? }
+}
+
+priv fn Binder.check_rows(b: Binder, shape: u32, sorts: bool) fails { Error } {
+    if b.shapes[shape].is_loose || sorts && b.shapes[shape].has_own_order { fail unsupported("comparing rows with a column whose collation isn't the database's", 0) }
+}
+
+/// Whether values of the type can be sorted, or with `sorts` false, just told apart.
+fn Binder.compares(mut b: Binder, of: types.Type, sorts: bool, at: u32) -> bool fails { Error } {
+    let .Some(shape) = row_in(of) else { return if sorts { of.has_order() } else { of.has_equality() } }
+    if b.compared.lookup(shape) is .Some(known) && (known || !sorts) { return true }
+    b.compared.insert(shape, sorts)
+    b.check_rows(shape, sorts) catch { e => fail b.moved_to(e, at) }
+    for f in b.shapes[shape].fields.clone() { if !b.compares(f.of, sorts, at)? { return false } }
+    true
+}
+
+/// Once collations are known: what a row that's made here says about its shape.
+fn Binder.note_order(mut b: Binder, n: Node, all: [Derived]) fails { Error } {
+    let (.Call { function, args, .. }, .Some(.Record(shape))) = (n.kind, n.of) else { return }
+    if !calls.makes_row(function) { return }
+    let usual = b.now.all.collations[DEFAULT].clone()
+    let (own, loose) = (false, false)
+    for i in 0..args.len {
+        let id = item(b.now.all, args, i)
+        let of = b.node(id).of ?? .Text
+        if row_in(of) is .Some(inside) {
+            own = own || b.shapes[inside].has_own_order
+            loose = loose || b.shapes[inside].is_loose
+            continue
+        }
+        if !is_collated(.Some(of)) || is_name(.Some(of)) { continue }
+        let c = b.now.all.collations[all[id].collation].clone()
+        if all[id].reason is .Conflict | .Undecided || !c.sorts_like(usual) { own = true }
+        if !c.exact { loose = loose || c != usual }
+    }
+    b.say_order(shape, own, loose)?
+}
+
+/// Whether nobody knows how a field's texts sort.
+fn Binder.has_lost_order(b: Binder, k: Kind) -> bool {
+    let .Call { function, args, .. } = k else { return false }
+    if function != number_of("(.)") { return false }
+    b.node(item(b.now.all, args, 0)).of is .Some(.Record(shape)) && b.shapes[shape].has_own_order
+}
+
+// ---- making them ----
+
+/// A row of these fields. If there's `present`, it's null where that is.
+priv fn Binder.make_row(mut b: Binder, name: str, all: [(str, u32)], present: Option<u32>, at: u32) -> u32 fails { Error } {
+    if b.now.all.is_noted || b.now.part.is_kept() { fail b.cannot("whole rows in a definition", at) }
+    if all.len > MOST_FIELDS { fail b.error("54011", "ROW expressions can have at most $MOST_FIELDS entries", at) }
+    let shape = types.RowShape { name: name.clone(), fields: [] }
+    let args: Vec<u32> = []
+    if present is .Some(id) { args.push(id) }
+    for (field, raw) in all {
+        let id = b.settled(raw)?
+        shape.fields.push(types.RowField { name: field.clone(), of: b.node(id).of ?? .Text, typmod: b.node(id).typmod })
+        args.push(id)
+    }
+    let of = b.shape_of(shape)?
+    let function = number_of(if present.is_some() { "(..)?" } else { "(..)" })
+    let list = put_ids(mut b.now.all, args)
+    b.add(.Call { function, args: list, strict: false, fixed: false }, of, at)
+}
+
+/// What's written as `(a, b)` or `ROW(a, b)`, as one value.
+fn Binder.row_value(mut b: Binder, fields: [u32], at: u32) -> u32 fails { Error } {
+    let all: Vec<(str, u32)> = []
+    for i in 0..fields.len { all.push(("f${i + 1}", fields[i])) }
+    b.make_row("", all, .None, at)?
+}
+
+/// A row of a table that this query has: `t` or `t.*`. Errors have no position yet.
+fn Binder.whole_row(mut b: Binder, schema: str, name: str, at: u32) -> u32 fails { Error } {
+    let which: Option<u32> = .None
+    let present: Option<u32> = .None
+    if b.visible(b.now.part).is_empty() {
+        let seen = b.now.scope.seen(b.now.part)
+        which = .Some((find_table(seen, schema, name) ?? fail no_table(seen, schema, name)).to_u32())
+    } else {
+        let entry = b.entry_named(schema, name)?
+        b.refuse_barred(entry)?
+        match b.now.entries[entry].columns {
+            .Table { at: table } => which = .Some(table)
+            .Join { .. } => ()
+        }
+        if b.now.entries[entry].may_miss {
+            let .Some(table) = b.now.entries[entry].surest else { fail unsupported("a whole row of a full join in another outer join", 0) }
+            present = .Some(b.presence(table, at))
+        }
+    }
+    let own: str = ""
+    if which is .Some(table) {
+        let t = b.now.scope.table(table.to_u64())
+        if t.is_value { return b.column_node(Place { table, column: 0 }, at) }
+        if t.qualified { fail unsupported("whole rows of old and new", 0) }
+        if t.id != 0 { own = t.name.clone() }
+    }
+    let all = b.all_of(schema, name, at)? ?? []
+    if !own.is_empty() { for i in 0..all.len() { if b.column_under(all[i].1) is .Some(c) && c.own_name is .Some(first) { all[i].0 = first.clone() } } }
+    b.make_row(own, all, present, at)?
+}
+
+priv fn Binder.presence(mut b: Binder, table: u32, at: u32) -> u32 { b.add(.Column { place: Place { table, column: PRESENT }, nulled: true }, .Bool, at) }
+
+/// `t.*` where one value must stand. The table may be one of the queries around this one.
+fn Binder.starred_row(mut b: Binder, names: sql.Names, at: u32) -> u32 fails { Error } {
+    if names.len == 0 { fail b.cannot("a star as a value", at) }
+    let schema: str = if names.len > 1 { b.ast.name(names, names.len - 2).to_owned() } else { "" }
+    let name: str = b.ast.name(names, names.len - 1).to_owned()
+    if !b.outside.is_empty() && !b.has_table(schema, name)? {
+        let k = b.outside.len()
+        while k > 0 {
+            k -= 1
+            if b.outside[k].is_closed { continue }
+            std.mem.swap(mut b.now, mut b.outside[k])
+            let found: Result<Option<u32>, Error> = try { .Ok(if b.has_table(schema, name)? { .Some(b.whole_row(schema, name, at)?) } else { .None }) } catch { e => .Err(e) }
+            std.mem.swap(mut b.now, mut b.outside[k])
+            let there = try { found? } catch { e => fail b.moved_to(e, at) }
+            if there is .Some(node) { return b.hand_down(k, node, at) }
+        }
+    }
+    try { b.whole_row(schema, name, at)? } catch { e => fail b.moved_to(b.no_table_outside(name, e), at) }
+}
+
+// ---- their fields ----
+
+/// The nodes of a row's fields if it's made right here, so that nobody makes it for one of them.
+fn Binder.made_of(b: Binder, id: u32) -> Option<Vec<u32>> {
+    let .Call { function, args, .. } = b.node(id).kind else { return .None }
+    if !calls.makes_row(function) { return .None }
+    let all = listed(b.now.all, args)
+    if function == number_of("(..)?") { let _ = try all.remove(0) }
+    .Some(all)
+}
+
+priv fn Binder.column_under(b: Binder, id: u32) -> Option<Column> {
+    if b.node(id).kind is .Column { place, .. } && place.column != PRESENT { .Some(column_at(b.now.scope, place).to_owned()) } else { .None }
+}
+
+/// `(r).a`
+fn Binder.field(mut b: Binder, row: u32, name: str, at: u32) -> u32 fails { Error } {
+    let of = b.node(row).of
+    let .Some(.Record(shape)) = of else { fail b.error("42809", "column notation .$name applied to type ${b.shown_type(of)}, which is not a composite type", at) }
+    // Where a table's columns have an alias, only that counts.
+    let renamed = b.renamed_in(row, shape)
+    for (id, now, was) in renamed { if now == name { return id } }
+    for (_, _, was) in renamed { if was == name { fail b.error("42703", "column \"$name\" does not exist", at) } }
+    for i in 0..b.shapes[shape].fields.len() { if b.shapes[shape].fields[i].name == name { return b.field_at(row, i, at)? } }
+    fail b.error("42703", if b.shapes[shape].name.is_empty() { "could not identify column \"$name\" in record data type" } else { "column \"$name\" not found in data type ${b.shapes[shape].name}" }, at)
+}
+
+/// The columns of a table's row that have an alias where the row is made: their nodes, that name and the table's own.
+priv fn Binder.renamed_in(b: Binder, row: u32, shape: u32) -> Vec<(u32, str, str)> {
+    let out: Vec<(u32, str, str)> = []
+    if b.shapes[shape].name.is_empty() { return out }
+    let .Some(all) = b.made_of(row) else { return out }
+    for id in all { if b.column_under(id) is .Some(c) && c.own_name is .Some(was) { out.push((id, c.name.clone(), was.clone())) } }
+    out
+}
+
+priv fn Binder.field_at(mut b: Binder, row: u32, i: u64, at: u32) -> u32 fails { Error } {
+    if b.made_of(row) is .Some(all) { return all[i] }
+    let .Some(.Record(shape)) = b.node(row).of else { fail b.cannot("this field", at) }
+    let (of, typmod) = (b.shapes[shape].fields[i].of, b.shapes[shape].fields[i].typmod)
+    let args = put_ids(mut b.now.all, [row, put_const(mut b.now.all, .Int4(i.to_i32()), .Some(.Int4), at)])
+    put(mut b.now.all, Node { kind: .Call { function: number_of("(.)"), args, strict: true, fixed: true }, of: .Some(of), typmod, start: at })
+}
+
+/// `(r).*`, if it's that: the fields with their names.
+fn Binder.star_of(mut b: Binder, id: sql.Id<sql.Expr>) -> Option<Vec<(str, u32)>> fails { Error } {
+    let n = b.ast.node(id)
+    let .Access { base, steps } = n.expr else { return .None }
+    if !(b.ast.step(b.ast.item(steps, steps.len - 1)) is .Star) { return .None }
+    let row = b.access(base, sql.List { len: steps.len - 1, ..steps }, n.at)?
+    let of = b.node(row).of
+    let .Some(.Record(shape)) = of else { fail b.error("42809", "type ${b.shown_type(of)} is not composite", n.at) }
+    let out: Vec<(str, u32)> = []
+    for i in 0..b.shapes[shape].fields.len() {
+        let name: str = b.shapes[shape].fields[i].name.clone()
+        out.push((name, b.field_at(row, i, n.at)?))
+    }
+    if b.made_of(row) is .Some(all) { b.note_row_star(b.ast.start(id), all) }
+    for (id, now, _) in b.renamed_in(row, shape) { for i in 0..out.len() { if out[i].1 == id { out[i].0 = now.clone() } } }
+    .Some(out)
+}
+
+/// `r IS NULL`: all of its fields are. `r IS NOT NULL` is true if none is, so both can be false.
+fn Binder.null_fields(mut b: Binder, row: u32, negated: bool, at: u32) -> u32 fails { Error } {
+    if b.made_of(row) is .Some(all) { return b.all_null(all, negated, at) }
+    let args = put_ids(mut b.now.all, [row])
+    b.add(.Call { function: number_of(if negated { "(is not null)" } else { "(is null)" }), args, strict: false, fixed: true }, .Bool, leftmost(at, b.at(row)))
+}

@@ -141,3 +141,28 @@ Rerun: `querybench FOLDER [SECONDS [PART [COUNT]]]`.
 - **The file is never flushed,** so its blocks mostly came from the system's file cache. A slow disk without memory to spare would show more.
 
 Rerun: `sortbench FOLDER [SECONDS [PART [COUNT]]]`.
+
+## A first look beside Postgres (2026-12-28)
+
+`scripts/race-sample.sh`: a server each, over TCP, with `pgbench` and prepared statements, 1 GB of cache, all rows in memory, full durability and the same disk. 200,000 people and 400,000 orders. Two rounds of 4 seconds, in turns. **The machine had about four times more work than it could do** (load 16 on 4 CPUs), and Postgres itself differs by up to 6 times between the rounds, so this only shows roughly where we are. Queries a second:
+
+| Query | Clients | Postgres 19 | Marrow |
+|---|---|---|---|
+| Look up by key | 1 | 35,045, 38,308 | 9,983, 11,333 |
+| Look up by key | 16 | 55,198, 22,391 | 23,257, 15,936 |
+| 100 rows in key order | 1 | 11,919, 12,695 | 3,712, 8,549 |
+| 100 rows in key order | 16 | 4,864, 3,013 | 8,599, 3,201 |
+| One person's orders (join) | 1 | 4,826, 17,750 | 1,498, 1,495 |
+| One person's orders (join) | 16 | 36,248, 19,570 | 8,914, 3,281 |
+| Update a row, flushed | 1 | 278, 45 | 82, 79 |
+| Update a row, flushed | 16 | 334, 479 | 107, 184 |
+| `GROUP BY` over 200,000 rows | 1 | 15.6, 24.2 | 4.8, 5.9 |
+| Join of 400,000 and 200,000 rows, grouped | 1 | 3.4, 1.9 | 0.8, 0.9 |
+| First 10 by a number without an index | 1 | 17.2, 8.9 | 4.2, 5.9 |
+| `LIKE '%99%'` over 200,000 rows | 1 | 10.4, 9.9 | 6.2, 8.3 |
+
+- **Postgres is ahead nearly everywhere, mostly 2 to 5 times.** Nothing has been tuned yet, by choice: first everything works.
+- **Small joins look worst:** about 0.7 ms each. A lookup over the network takes about 0.1 ms, though the library does one in 2 us, so most of the time isn't in finding the row.
+- Loading the 600,000 rows took 3.2 seconds, and 1.3 in Postgres.
+
+Rerun, on a quiet machine: `DOCKER_ARGS="-v /bench" scripts/linux.sh scripts/race-sample.sh`.

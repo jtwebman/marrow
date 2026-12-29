@@ -88,10 +88,11 @@ Then the app says for each request whose it is, with `SET LOCAL app.tenant = '7'
 - **Someone who can run any SQL can also set `app.tenant`.** Such a rule protects against mistakes in the app's queries, not against whoever logs in with its password. For that, give each their own role and use `current_user`.
 - **Nothing tells of rows that aren't there for you:** they're left out before any other condition is looked at, so `1 / x` can't fail because of them. Errors give no values from tables with rules.
 - **What can't be helped, as in Postgres:** unique keys and foreign keys count every row. So `23505` or `23503` can tell that a hidden row has a key, and `ON CONFLICT DO NOTHING` does nothing because of one. Use keys that can't be guessed, or have the tenant in the key. How long a query takes can tell how many rows were passed over. `TRUNCATE` and `REFERENCES` go by rights alone.
+- **`MERGE` passes over rows that aren't there for you, but fails (`42501`) for one that you may see and not change,** and so does `ON CONFLICT` with the row in the way, also with `DO SELECT`. `UPDATE` and `DELETE` pass over both. All as in Postgres.
 - **`SET row_security = off`** makes it an error (`42501`) when a rule would leave rows out, for those who must be sure to get them all.
 - **`COPY .. TO` goes by the rules, `COPY .. FROM` is `0A000`** if there are any for you, as in Postgres. Use `INSERT`.
 - **A change of rules, roles or memberships counts at once,** also for prepared statements. In a transaction that keeps to an old snapshot (`REPEATABLE READ`), a table whose rules changed since gives `40001`. Postgres would put the new rules on the old rows.
-- **Not yet:** a query, a sequence or a name as `regclass` in a rule, and the view `pg_policies` (`pg_policy` is there).
+- **Not yet:** a query, a sequence, a whole row as a value (`ROW(a, b)`, `t.*`) or a name as `regclass` in a rule, and the view `pg_policies` (`pg_policy` is there).
 
 ### For whoever adds a feature
 
@@ -99,7 +100,7 @@ Forgetting a check should be a refusal and not a hole, so there are few places t
 
 - **A new kind of statement** goes into `guard_of`, and a function that asks the session into `fee_of` (`pkg/run/guards.blood`). They have no `_`, so it doesn't compile without. What nobody has thought through is `.Shut`: `0A000` for all but superusers.
 - **A query's tables** become a `Need` each (`pkg/run/needs.blood`): what's read through `Sources`, and what's changed through `CheckedStatement.need`, which has no `_` either. Columns are noted where names are bound (`Binder.note_read`), so whatever turns a name into a column must go through there. A statement that changes a table in a new way says in `need` what that takes.
-- **`Need.whom`** is whose rights count. For a view's tables it's the view's owner, unless it has `security_invoker`, and for the view itself whoever runs the query.
+- **`Need.reader`** is the view that reads the table, if there is one: then the rights of the view's owner count, unless it has `security_invoker`. For the view itself those of whoever runs the query do.
 - **A plan is checked each time that it runs,** unless nothing in the catalog has changed since the last time. Don't keep an answer about rights anywhere else.
 - **Changes to the catalog** ask in `pkg/catalog/guard.blood` before they lock anything. `Change.plan` refuses a statement of a user that isn't a superuser if it asked nothing.
 - **An error that shows a row's values** fills in `expr.Error.telling`, which says what one must be allowed to read for that.

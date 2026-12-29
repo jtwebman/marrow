@@ -36,14 +36,14 @@ priv struct Trial { rows: u64, longest: u64, share: u64, kinds: u64, most: Optio
 
 /// Which rows are left out.
 @derive(Copy, Eq)
-priv enum Drops { None, SameKey, SameStart }
+priv enum Drops { None, SameKey, SameStart, Heads { by: Ranking, most: u64 } }
 
 priv fn Trial.new(mut r: std.rand.Rng, block: u64) -> Trial {
     let share = [0u64, 1, 5 * block, 9 * block, 20 * block, 100 * block, 1 << 30][r.below(7)]
     let rows = [0u64, 1, 2, 10, 50, 200, 600][r.below(7)]
     let most: Option<u64> = if r.below(2) == 0 { .None } else { .Some(1 + r.below([1u64, 5, 100, 2000][r.below(4)])) }
     let longest = [0u64, 4, 40, 3 * block][r.below(4)]
-    Trial { rows: if longest > 1000 { std.num.min(rows, 200) } else { rows }, longest, share, kinds: [1u64, 3, 50, 1 << 40][r.below(4)], most, drops: [Drops.None, .SameKey, .SameStart][r.below(3)] }
+    Trial { rows: if longest > 1000 { std.num.min(rows, 200) } else { rows }, longest, share, kinds: [1u64, 3, 50, 1 << 40][r.below(4)], most, drops: [Drops.None, .SameKey, .SameStart, .Heads { by: [Ranking.Rows, .Rank, .Dense][r.below(3)], most: r.below([2u64, 6, 300][r.below(3)]) }][r.below(4)] }
 }
 
 priv struct Known { key: Vec<u8>, record: Vec<u8> }
@@ -56,11 +56,18 @@ priv fn some_row(mut r: std.rand.Rng, t: Trial, turn: u64, mut key: Vec<u8>, mut
     let first: types.Value = .Int8(r.below(t.kinds).to_i64())
     first.push_key(mut key, order, .Bytes)
     let start = key.len()
+    let second: types.Value = .Int4(r.below(4).to_i32())
+    if t.drops is .Heads { .. } { second.push_key(mut key, order, .Bytes) }
+    let peers = key.len()
     if r.below(3) == 0 && t.kinds > 3 { some_value(mut r, t.longest)?.push_key(mut key, order, .Bytes) }
     match t.drops {
         .None => ()
         .SameKey => end_shared(mut key, key.len())
         .SameStart => end_shared(mut key, start)
+        .Heads { by, .. } => {
+            end_shared(mut key, start)
+            if !(by is .Rows) { end_shared(mut key, peers) }
+        }
     }
     row.push(.Int8(turn.to_i64()))
     for _ in 0..r.below(3) { row.push(some_value(mut r, t.longest)?) }
@@ -133,12 +140,43 @@ priv fn firsts(all: [Known]) -> Vec<Known> {
     out
 }
 
+/// The part of the key at the `at`th length that it ends with, of so many.
+priv fn part_of(key: [u8], at: u64, count: u64) -> [u8] from { key } { key[..std.bytes.load_u32_be(key[key.len - 4 * (count - at)..], 0).to_u64()] }
+
+/// Counts for every row how many others in its group come before it, and leaves out those with too many.
+priv fn heads_among(all: [Known], by: Ranking, most: u64) -> Vec<Known> {
+    let count: u64 = if by is .Rows { 1 } else { 2 }
+    let out: Vec<Known> = []
+    for i in 0..all.len {
+        let (group, peers) = (part_of(all[i].key, 0, count), part_of(all[i].key, count - 1, count))
+        let (rank, seen): (u64, Vec<u64>) = (1, [])
+        for j in 0..i {
+            if part_of(all[j].key, 0, count) != group { continue }
+            let own = part_of(all[j].key, count - 1, count)
+            match by {
+                .Rows => rank += 1
+                .Rank => if own != peers { rank += 1 }
+                .Dense => if own != peers && !seen.view_of().any({ k => part_of(all[k].key, count - 1, count) == own }) {
+                    seen.push(j)
+                    rank += 1
+                }
+            }
+        }
+        if rank <= most { out.push(Known { key: all[i].key.clone(), record: all[i].record.clone() }) }
+    }
+    out
+}
+
 /// Sorts random rows and compares with a plain sort. `leaves` gives up somewhere.
 priv fn sort_some(s: store.Store, mut r: std.rand.Rng, t: Trial, leaves: bool) -> u64 needs { std.sys.Fs, std.test.Asserts } fails { store.Error, types.Error } {
     let before = s.memory_used()
     let p = Purse.new(t.share)
     let x = Sorter.new(t.most)
-    if t.drops != .None { x.drop_repeats() }
+    match t.drops {
+        .None => ()
+        .Heads { by, most } => x.keep_heads(by, most)
+        _ => x.drop_repeats()
+    }
     let all: Vec<Known> = []
     let (key, row): (Vec<u8>, Vec<types.Value>) = ([], [])
     let (stops, highest, longest, bytes) = (0u64, 0u64, 0u64, 0u64)
@@ -166,7 +204,11 @@ priv fn sort_some(s: store.Store, mut r: std.rand.Rng, t: Trial, leaves: bool) -
     }
     // Those that sort alike keep their order.
     all.sort_by { a, b => std.bytes.cmp(a.key, b.key) }
-    if t.drops != .None { all = firsts(all) }
+    match t.drops {
+        .None => ()
+        .Heads { by, most } => { all = heads_among(all, by, most) }
+        _ => { all = firsts(all) }
+    }
     let wanted = std.num.min(all.len(), t.most ?? std.u64.MAX)
     let i: u64 = 0
     let back = Batch.new()
@@ -595,6 +637,34 @@ test "a sort that's refused memory gives everything back, however far it had com
 }
 
 // ---- damaged bytes ----
+
+priv fn sample_of(of: types.Type) -> str {
+    match of {
+        .Bool => "t", .Uuid => "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", .Date => "2026-12-29", .Time => "01:02:03", .Timestamp => "2026-12-29 01:02:03", .Timestamptz => "2026-12-29 01:02:03+00"
+        .Interval => "1 mon 2 days 00:00:03", .Bytea => "\\x00ff", .Json | .Jsonb => "{\"a\": 1}", .Inet => "10.1.2.3/8", .Cidr => "10.0.0.0/8", .Macaddr => "08:00:2b:01:02:03", .Macaddr8 => "08:00:2b:01:02:03:04:05"
+        _ => "7"
+    }
+}
+
+test "a value of every type that a column can have is unpacked as it was" {
+    let env = types.Env.new(0, types.Zone.utc())
+    let tried: u64 = 0
+    for of in types.ALL {
+        if !of.is_for_tables() { continue }
+        let one = types.Value.parse(of, sample_of(of), types.NO_TYPMOD, env)?
+        let .Some(many) = of.array() else { assert false; return }
+        let quoted = sample_of(of).replace("\\", "\\\\").replace("\"", "\\\"")
+        let row: Vec<types.Value> = [one, types.Value.parse(many, "{\"$quoted\",NULL}", types.NO_TYPMOD, env)?, .Null, .Int4(5)]
+        let bytes: Vec<u8> = []
+        pack(mut bytes, size_of([1, 2], row)?, [1, 2], row)
+        let back: Vec<types.Value> = []
+        std.test.assert_eq("$of", unpack(bytes, mut back) && back == row, true)
+        std.test.assert_eq("$of keeps its type", back[0].type_of() == row[0].type_of() && back[1].type_of() == .Some(many), true)
+        std.test.assert_eq("$of as text", back[0].to_text(env), sample_of(of))
+        tried += 1
+    }
+    assert tried == types.FOR_TABLES
+}
 
 test "no bytes can make unpacking a record trap, and what it read is packed as it is" (seed: u64) {
     verify.property(seed: seed * 1_000_000, trials: 4000) { mut t =>

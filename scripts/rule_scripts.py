@@ -29,6 +29,52 @@ HERS = ["create policy p on t using (who = current_user)", "create policy p on t
 ASKED = [LAND + ["set session authorization own", "create table t (id int primary key, who text, v int, note text)", "create index on t (who, v)", "create index on t (v)", "create table u (id int)", "insert into t values (1, 'ann', 1, '1'), (2, 'bob', 0, 'secret'), (3, 'ann', 2, '7'), (4, null, 0, 'other'), (5, 'bob', 1001, '0'), (6, 'zed', -1, 'x'), (7, 'bob', null, '3')", "insert into u values (1), (2), (3), (4)", rule, "grant all on t, u to ann", "alter table t enable row level security", "set session authorization ann"] + [y for x in ASKING for y in (["begin", x, "rollback"] if x.startswith(("update", "delete", "insert", "with x as (delete")) else [x])] + END for rule in HERS]
 
 CHOSEN = ASKED + [
+    # MERGE and ON CONFLICT DO SELECT
+    [
+      "create role ann", "create role own", "grant all on schema public to own", "set session authorization own", "create table t (id int primary key, who text, v int)", "create table u (id int, w int)",
+      "insert into t values (1, 'ann', 10), (2, 'bob', 20), (3, 'ann', 30), (4, 'bob', 0), (5, null, 5)", "insert into u values (1, 1), (2, 2), (3, 3), (9, 9)", "grant select, insert, update, delete on t, u to ann",
+      "create policy s on t for select using (who = 'ann' or id = 4)", "create policy up on t for update using (who = 'ann' and id <> 3) with check (v < 100)", "create policy d on t for delete using (id = 1)",
+      "create policy i on t for insert with check (who = 'ann')", "alter table t enable row level security", "set session authorization ann", "begin",
+      "merge into t using u on t.id = u.id when matched then do nothing when not matched then insert values (u.id + 50, 'ann', 1) returning merge_action(), t.id", "rollback", "begin",
+      "merge into t using u on t.id = u.id when matched then update set v = 1 returning t.id", "rollback", "begin", "merge into t using u on t.id = u.id and t.id = 1 when matched then update set v = 1 returning old.v, new.v",
+      "rollback", "begin", "merge into t using u on t.id = u.id and t.id = 1 when matched then update set v = 1000", "rollback", "begin",
+      "merge into t using u on t.id = u.id and t.id = 1 when matched then update set who = 'bob'", "rollback", "begin",
+      "merge into t using u on t.id = u.id when matched and u.id = 1 then delete when matched then do nothing returning t.id", "rollback", "begin", "merge into t using u on t.id = u.id when matched then delete", "rollback",
+      "begin", "merge into t using u on t.id = u.id when matched and 1 / (t.v - 20) < 5 then do nothing", "rollback", "begin", "merge into t using u on t.id = u.id when not matched then insert values (u.id, 'ann', 1)",
+      "rollback", "begin", "merge into t using u on t.id = u.id when not matched and u.id = 9 then insert values (u.id, 'ann', 1) returning t.id", "rollback", "begin",
+      "merge into t using u on t.id = u.id when not matched and u.id = 9 then insert values (u.id, 'bob', 1)", "rollback", "begin", "merge into t using u on t.id = u.id when not matched by source then update set v = 7",
+      "rollback", "begin", "merge into t using u on t.id = u.id when not matched by source and t.id = 4 then do nothing when not matched by source then delete when matched and t.id = 1 then delete returning t.id", "rollback",
+      "begin", "merge into t using (select 1) x on true when matched then update set v = 1", "rollback", "begin", "merge into t using (select 1) x on true when matched then delete", "rollback", "begin",
+      "merge into t using (select 1) x on true when matched then do nothing", "rollback", "begin", "merge into t using (select 1) x on false when not matched then insert values (7, 'ann', 1)", "rollback",
+      "reset session authorization", "revoke select on t from ann", "alter policy up on t using (true)", "set session authorization ann", "begin", "merge into t using (select 1) x on true when matched then update set v = 1",
+      "reset session authorization", "select id, who, v from t order by id", "rollback", "begin", "merge into t using (select 1) x on true when matched then delete", "rollback", "begin",
+      "merge into t using (select 1) x on false when not matched then insert values (7, 'ann', 1)", "rollback", "begin", "merge into t using u on t.id = u.id when matched then do nothing", "rollback",
+      "reset session authorization", "grant select on t to ann", "alter policy s on t using (id = 1)", "set session authorization ann", "begin",
+      "merge into t using u on t.id = u.id when not matched and u.id = 9 then insert values (u.id, 'ann', 1)", "rollback", "begin",
+      "merge into t using u on t.id = u.id when not matched and u.id = 9 then insert values (u.id, 'ann', 1) returning t.id", "rollback", "begin",
+      "merge into t using u on t.id = u.id when not matched and u.id = 9 then insert values (u.id, 'ann', 1) returning u.id", "rollback", "begin", "merge into t using u on t.id = u.id when matched then update set id = 8",
+      "rollback", "begin", "insert into t values (1, 'ann', 1) on conflict (id) do select returning id, v", "rollback", "begin", "insert into t values (3, 'ann', 1) on conflict (id) do select returning id, v", "rollback",
+      "begin", "insert into t values (3, 'ann', 1) on conflict (id) do select where false returning id", "rollback", "begin", "insert into t values (3, 'ann', 1) on conflict (id) do select where 1 / (t.v - 30) = 1 returning id",
+      "rollback", "begin", "insert into t values (11, 'ann', 1) on conflict (id) do select returning id", "rollback", "begin", "insert into t values (1, 'bob', 1) on conflict (id) do select returning id", "rollback",
+      "reset session authorization", "alter policy s on t using (id < 4 or id > 9)", "alter policy up on t using (id <> 3)", "set session authorization ann", "begin",
+      "insert into t values (3, 'ann', 1) on conflict (id) do select returning id, v", "rollback", "begin", "insert into t values (3, 'ann', 1) on conflict (id) do select for update returning id, v", "rollback", "begin",
+      "insert into t values (3, 'ann', 1) on conflict on constraint t_pkey do select for key share returning id, v", "rollback", "begin", "insert into t values (1, 'ann', 1) on conflict (id) do select for update returning id, v",
+      "rollback", "begin", "insert into t values (1, 'ann', 1), (12, 'ann', 2) on conflict (id) do select returning 5", "rollback", "begin", "insert into t values (4, 'ann', 1) on conflict (id) do select returning 5", "rollback",
+      "reset session authorization", "alter policy s on t using (who = 'ann')", "alter policy up on t using (v < 30)", "set session authorization ann", "begin",
+      "insert into t values (2, 'ann', 1) on conflict (id) do select returning id, v", "rollback", "begin", "insert into t values (2, 'ann', 1) on conflict (id) do select where false returning id, v", "rollback", "begin",
+      "insert into t values (2, 'ann', 1) on conflict (id) do select where 1 / (t.v - 20) = 1 returning id, v", "rollback", "begin", "insert into t values (5, 'ann', 1) on conflict (id) do select for share returning id, v",
+      "rollback", "begin", "insert into t values (3, 'ann', 1) on conflict (id) do select for no key update returning id, v", "rollback", "begin", "insert into t values (3, 'ann', 1) on conflict (id) do select returning id, v",
+      "rollback", "begin", "insert into t values (2, 'ann', 1) on conflict (id) do update set v = 3 returning id", "rollback", "reset session authorization", "create policy r on t as restrictive for update using (v > 10)",
+      "create policy k on t as restrictive with check (v <> 13)", "set session authorization ann", "begin", "merge into t using u on t.id = u.id when matched then update set v = 1", "rollback", "begin",
+      "merge into t using u on t.id = u.id and t.id = 2 when matched then update set v = 13", "rollback", "begin", "merge into t using u on t.id = u.id and t.id = 2 when matched then update set v = 14 returning t.id", "rollback",
+      "set session authorization own", "begin", "merge into t using u on t.id = u.id when matched then update set v = 1 returning t.id", "rollback", "begin",
+      "insert into t values (4, 'x', 1) on conflict (id) do select returning id, who", "rollback", "alter table t force row level security", "begin",
+      "merge into t using u on t.id = u.id when matched then update set v = 1 returning t.id", "rollback", "begin", "insert into t values (4, 'x', 1) on conflict (id) do select returning id, who", "rollback",
+      "reset session authorization", "drop policy s on t", "drop policy up on t", "drop policy r on t", "drop policy k on t", "create policy a on t using (v = current_setting('app.v')::int)", "set app.v = '10'",
+      "set session authorization ann", "prepare m as merge into t using u on t.id = u.id when matched then update set v = t.v returning t.id", "begin", "execute m", "rollback", "set app.v = '30'", "begin", "execute m",
+      "rollback", "set row_security = off", "begin", "execute m", "rollback", "begin", "merge into t using u on t.id = u.id when matched then do nothing", "rollback", "begin",
+      "merge into u using t on t.id = u.id when matched then do nothing", "rollback", "begin", "insert into t values (1, 'ann', 1) on conflict (id) do select returning id, v", "rollback",
+    ] + END,
     # who sees which rows
     [
       "create role ann", "create role bob", "create role own", "create role boss bypassrls", "grant all on schema public to own", "set session authorization own",
@@ -128,6 +174,19 @@ CHOSEN = ASKED + [
 ]
 
 
+# What a MERGE or an INSERT waited for may not be there for the user any more.
+HELD = LAND + ["create table t (id int primary key, who text, v int)", "create index on t (who)", "create table u (id int, w int)", "insert into t values (1, 'ann', 1), (2, 'ann', 2), (3, 'bob', 3), (4, 'ann', 4), (5, 'ann', 5)", "insert into u values (1, 10), (2, 20), (3, 30), (9, 90)", "grant select, insert, update, delete on t, u to ann", "create policy p on t using (who = current_user)", "alter table t enable row level security"]
+CROWDS = [
+    HELD + ["set session authorization ann", "@2 begin", "@2 " + move, ask, "@2 " + end, "reset session authorization", "select * from t order by id"] + END
+    for move in ("update t set who = 'bob' where id = 2", "update t set who = 'bob' where id = 4", "update t set v = 9 where id = 2", "update t set who = 'ann' where id = 3", "delete from t where id = 2", "update t set id = 12, who = 'bob' where id = 2")
+    for ask in ("merge into t using u on t.id = u.id when matched then update set v = w returning t.id, v", "merge into t using u on t.id = u.id when matched then delete when not matched and u.id < 3 then insert values (u.id + 50, 'ann', w) when not matched by source then update set v = 100 / v returning merge_action(), t.id",
+                "merge into t using u on t.id = u.id when not matched by source and 100 / v > 0 then delete when not matched then do nothing", "insert into t values (2, 'ann', 7) on conflict (id) do select returning id, v", "insert into t values (2, 'ann', 7) on conflict (id) do select for update returning id, v", "insert into t values (2, 'ann', 7) on conflict (id) do update set v = excluded.v returning id, v")
+    for end in ("commit", "rollback")
+    # Stock then goes on with a row that isn't there for the user any more, as one that the source has nothing for.
+    if not ("who = 'bob'" in move and "not matched by source" in ask and end == "commit")
+]
+
+
 def script(r):
     n = lambda: r.randint(0, 6)
     who = lambda: r.choice(["ann", "ann", "bob", "own"])
@@ -170,9 +229,14 @@ def script(r):
         row = lambda: "(%d, %s, %d, %d)" % (r.choice([r.randint(1, 8), r.randint(9, 30)]), r.choice(["'ann'", "'ann'", "'bob'", "'own'", "current_user"]), n(), r.choice([r.randint(1, 8) * 10, r.randint(100, 200)]))
         back = r.choice(["", " returning id", " returning id, who, v"])
         put = r.choice(["v = %d" % n(), "v = v + 1", "who = '%s'" % who(), "who = current_user", "v = 2, who = 'bob'", "k = id"])
+        own = put.replace("k = id", "k = t.id")
         return r.choice([
             "insert into t values %s%s" % (row(), back), "insert into t values %s%s" % (row(), back), "insert into t values %s on conflict do nothing%s" % (row(), back), "insert into t values %s on conflict (id) do nothing%s" % (row(), back), "insert into t values %s on conflict (id) do update set v = 5%s" % (row(), back),
             "insert into t as x values %s on conflict (id) do update set %s%s" % (row(), r.choice(["v = x.v + 1", "who = excluded.who", "v = excluded.v, who = 'ann'"]), back), "insert into t select id + 40, %s, 3, id + 300 from u%s" % (r.choice(["'ann'", "current_user", "note"]), back),
+            "insert into t as x values %s on conflict (id) do select%s%s returning id, who, v" % (row(), r.choice(["", "", " for update", " for share", " for key share"]), r.choice(["", " where x.v > 1", " where x.who = excluded.who"])),
+            *["merge into t using u on t.id = u.id%s %s%s" % (r.choice(["", " and %s" % where("t.")]), " ".join(sorted(r.sample(["when matched and %s then delete" % where("t."), "when matched then update set %s" % own, "when not matched then insert values (u.id + 60, %s, 3, u.id + 400)" % r.choice(["'ann'", "current_user", "note"]),
+                "when not matched by source and %s then update set %s" % (where("t."), own), "when not matched by source and t.v = %d then delete" % n(), "when matched and t.v = %d then do nothing" % n()], r.randint(1, 3)), key=lambda x: " and " not in x.split(" then ")[0])), r.choice(["", " returning merge_action(), t.id, who"]))  for _ in range(3)],
+            "merge into u using t on t.id = u.id and %s when matched then update set note = who when not matched and v > %d then insert values (t.id, 'm') returning u.id" % (where("t."), n()),
             "update t set %s where %s%s" % (put, where(), back), "update t set %s where %s%s" % (put, where(), back), "update t set %s%s" % (put, back), "update t set v = 4 from u where t.id = u.id%s" % r.choice(["", " returning t.id"]), "delete from t where %s%s" % (where(), back), "delete from t where %s%s" % (where(), back),
             "delete from t using u where t.id = u.id and %s%s" % (where("t."), r.choice(["", " returning t.id"])), "update u set note = 'z' where id in (select id from t where %s) returning id" % where(), "insert into f values (%d)" % r.randint(1, 9), "insert into f select id from t where %s returning id" % where()])
 
@@ -202,4 +266,4 @@ def script(r):
             s = me + change()
         out.append(s)
     out += [me + "rollback" for me in sorted(open_ones)]
-    return out + ["rollback", "reset role", "set row_security = on", "select * from t order by id", "select * from f order by id", "select * from u order by id"] + ["@2 rollback", "@2 reset session authorization", "@3 rollback", "@3 reset session authorization"] + END
+    return out + ["rollback", "reset role", "set row_security = on", "select * from t order by id", "select * from f order by id", "select * from u order by id, note"] + ["@2 rollback", "@2 reset session authorization", "@3 rollback", "@3 reset session authorization"] + END

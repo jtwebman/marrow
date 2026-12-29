@@ -82,7 +82,7 @@ pub fn aggregate_type(kind: AggregateKind, of: Type) -> Type fails { Error } {
 
 /// Which of an aggregate's fields it works with.
 @derive(Copy, Eq)
-priv enum How { Count, Best, Whole, Float, Exact, Span, Fold }
+priv enum How { Count, Truth, Best, Whole, Float, Exact, Span, Fold }
 
 /// A running aggregate over one column.
 pub struct Aggregate {
@@ -91,7 +91,7 @@ pub struct Aggregate {
     priv result: Type
     priv count: i64
     priv best: Value
-    /// A 128-bit sum in two halves.
+    /// A 128-bit sum in two halves. Or how many values are true, or are the least or the greatest.
     priv low: u64
     priv high: u64
     priv sum: f64
@@ -107,11 +107,22 @@ pub fn Aggregate.new(kind: AggregateKind, of: Type) -> Aggregate fails { Error }
     let how: How = match kind {
         .Count | .CountRows => .Count
         .Min | .Max => .Best
-        .BoolAnd | .BoolOr | .BitAnd | .BitOr | .BitXor | .AnyValue => .Fold
+        .BoolAnd | .BoolOr => .Truth
+        .BitAnd | .BitOr | .BitXor | .AnyValue => .Fold
         _ if kind.is_spread() && !(of is .Float8 | .Float4) => .Exact
         _ => match of { .Float8 | .Float4 => .Float, .Numeric => .Exact, .Interval => .Span, _ => .Whole }
     }
     Aggregate { kind, how, result, count: 0, best: .Null, low: 0, high: 0, sum: 0.0, squares: 0.0, exact: NumericSum.new(), exact_squares: NumericSum.new(), span: IntervalSum.new() }
+}
+
+/// Whether an aggregate can forget a value that it was given, so that a window's frame can move on.
+pub fn can_take_back(kind: AggregateKind, of: Type) -> bool {
+    match kind {
+        .Count | .CountRows | .Min | .Max | .BoolAnd | .BoolOr | .BitXor => true
+        .BitAnd | .BitOr | .AnyValue => false
+        // A sum of floats would keep the rounding of those that are gone.
+        _ => !(of is .Float8 | .Float4)
+    }
 }
 
 /// Takes in one row's value. Nulls are skipped, except by `count(*)`. `by` is for the least and greatest of texts.
@@ -120,14 +131,20 @@ pub fn Aggregate.add(mut a: Aggregate, v: Value, by: TextOrder) fails { Error } 
     a.count += 1
     match a.how {
         .Count => {}
+        .Truth => if v is .Bool(true) { a.low += 1 }
         .Best => {
-            let better = match v.compare(a.best, by)? {
+            let c = v.compare(a.best, by)?
+            if c is .Some(.Equal) { a.low += 1 }
+            let better = match c {
                 .None => true
                 // Of equal values Postgres keeps the older `bpchar`, and else takes the newer one: it shows for 1.0 and 1.00.
                 .Some(.Equal) => !(v is .Bpchar(_))
                 .Some(c) => if a.kind is .Min { !(c is .Greater) } else { !(c is .Less) }
             }
-            if better { a.best = v.clone() }
+            if better {
+                a.best = v.clone()
+                if !(c is .Some(.Equal)) { a.low = 1 }
+            }
         }
         .Whole => {
             let x = as_i64(v)
@@ -146,10 +163,45 @@ pub fn Aggregate.add(mut a: Aggregate, v: Value, by: TextOrder) fails { Error } 
     }
 }
 
+/// Forgets the oldest of the values that it still has. False if it can't: then all the others must be added up anew.
+pub fn Aggregate.take_back(mut a: Aggregate, v: Value, by: TextOrder) -> bool fails { Error } {
+    if v.is_null() && a.kind != .CountRows { return true }
+    a.count -= 1
+    match a.how {
+        .Count => true
+        .Truth => {
+            if v is .Bool(true) { a.low -= 1 }
+            true
+        }
+        .Best => {
+            if !(v.compare(a.best, by)? is .Some(.Equal)) { return true }
+            a.low -= 1
+            // Equal values can differ in how they look. The newest is kept, but for `bpchar`.
+            a.low > 0 && !(v is .Bpchar(_))
+        }
+        .Whole => {
+            let x = as_i64(v)
+            let (low, borrow) = std.u64.borrowing_sub(a.low, x.to_u64(), false)
+            a.low = low
+            a.high = a.high.wrapping_sub(if x < 0 { std.u64.MAX } else { 0 }).wrapping_sub(if borrow { 1 } else { 0 })
+            true
+        }
+        .Exact => {
+            let x = as_numeric(v)
+            if a.kind.is_spread() && x.is_finite() && !a.exact_squares.take_back(product(x, x)) { return false }
+            a.exact.take_back(x)
+        }
+        .Fold => {
+            if a.kind is .BitXor { a.best = folded(a.kind, std.mem.replace(mut a.best, .Null), v) }
+            a.kind is .BitXor
+        }
+        .Span => if v is .Interval(x) { a.span.take_back(x) } else { false }
+        .Float => false
+    }
+}
+
 priv fn folded(kind: AggregateKind, move a: Value, b: Value) -> Value {
     match (kind, a, b) {
-        (.BoolAnd, .Bool(x), .Bool(y)) => .Bool(x && y)
-        (.BoolOr, .Bool(x), .Bool(y)) => .Bool(x || y)
         (.BitAnd, .Int2(x), .Int2(y)) => .Int2(x & y)
         (.BitAnd, .Int4(x), .Int4(y)) => .Int4(x & y)
         (.BitAnd, .Int8(x), .Int8(y)) => .Int8(x & y)
@@ -207,6 +259,7 @@ pub fn Aggregate.result(a: Aggregate) -> Value fails { Error } {
     if a.kind.is_spread() { return a.spread()? }
     match a.how {
         .Count | .Best | .Fold => a.best.clone()
+        .Truth => .Bool(if a.kind is .BoolAnd { a.low == a.count.to_u64() } else { a.low > 0 })
         .Float => if a.result is .Float4 { .Float4(a.sum.to_f32()) } else { .Float8(if a.kind is .Avg { a.sum / a.count.to_f64() } else { a.sum }) }
         .Span => .Interval(if a.kind is .Avg { a.span.total()?.scaled(a.count.to_f64(), true)? } else { a.span.total()? })
         .Exact => .Numeric(averaged(a, a.exact.total()?)?)
@@ -270,25 +323,32 @@ priv struct NumericSum {
     /// The power of 10000 the first place counts; the rest go down from it.
     high: i64
     scale: i64
-    nan: bool
-    infinity: bool
-    neg_infinity: bool
+    /// How many of the numbers have that scale.
+    at_scale: u64
+    /// How many aren't finite.
+    nans: u64
+    infinities: u64
+    neg_infinities: u64
 }
 
 priv fn NumericSum.new() -> NumericSum {
-    NumericSum { places: Vec.new(), high: 0, scale: 0, nan: false, infinity: false, neg_infinity: false }
+    NumericSum { places: Vec.new(), high: 0, scale: 0, at_scale: 0, nans: 0, infinities: 0, neg_infinities: 0 }
 }
 
 priv fn NumericSum.weight(s: NumericSum) -> u64 { 8 * s.places.len() }
 
 priv fn NumericSum.add(mut s: NumericSum, n: Numeric) {
     match n.kind {
-        .NaN => { s.nan = true; return }
-        .PosInf => { s.infinity = true; return }
-        .NegInf => { s.neg_infinity = true; return }
+        .NaN => { s.nans += 1; return }
+        .PosInf => { s.infinities += 1; return }
+        .NegInf => { s.neg_infinities += 1; return }
         .Finite => {}
     }
-    s.scale = std.num.max(s.scale, n.scale)
+    if n.scale > s.scale {
+        s.scale = n.scale
+        s.at_scale = 0
+    }
+    if n.scale == s.scale { s.at_scale += 1 }
     if n.digits.is_empty() { return }
     if s.places.is_empty() { s.high = n.weight }
     if n.weight > s.high {
@@ -305,13 +365,33 @@ priv fn NumericSum.add(mut s: NumericSum, n: Numeric) {
     }
 }
 
+/// Takes out a number that was added. False if nobody knows how many digits the others have after the point.
+priv fn NumericSum.take_back(mut s: NumericSum, n: Numeric) -> bool {
+    match n.kind {
+        .NaN => { s.nans -= 1; return true }
+        .PosInf => { s.infinities -= 1; return true }
+        .NegInf => { s.neg_infinities -= 1; return true }
+        .Finite => {}
+    }
+    if n.scale == s.scale {
+        s.at_scale -= 1
+        if s.at_scale == 0 && s.scale > 0 { return false }
+    }
+    let start = (s.high - n.weight).to_u64()
+    for i in 0..n.digits.len() {
+        let d = n.digits[i].to_i64()
+        s.places[start + i] -= if n.neg { -d } else { d }
+    }
+    true
+}
+
 priv fn NumericSum.total(s: NumericSum) -> Numeric fails { Error } { within_limits(s.whole())? }
 
 /// The same, however long.
 priv fn NumericSum.whole(s: NumericSum) -> Numeric {
-    if s.nan || (s.infinity && s.neg_infinity) { return Numeric.nan() }
-    if s.infinity { return Numeric.infinity() }
-    if s.neg_infinity { return Numeric.neg_infinity() }
+    if s.nans > 0 || s.infinities > 0 && s.neg_infinities > 0 { return Numeric.nan() }
+    if s.infinities > 0 { return Numeric.infinity() }
+    if s.neg_infinities > 0 { return Numeric.neg_infinity() }
     // The sign is that of the first place left after carrying.
     let places = s.places.clone()
     let carry = carry_places(mut places)

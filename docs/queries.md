@@ -71,8 +71,9 @@ It stops after every few hundred rows, so others on its thread get their turn, a
 2. **If nobody has it, the row goes in as always.** Someone else may have been faster by then. Then the row is taken out again (`undo_to` where it began), and it starts over with the question. The same goes if *another* unique index has a key of the row: only if nobody is in the way at the second look is that a `23505`.
 3. **`DO NOTHING`** leaves the row out.
 4. **`DO UPDATE`** holds the row that's in the way (`Store.hold_row`), looks whether the index still leads to it, and changes it as it is then. If it's gone meanwhile, or moved to another key, it starts over with the question. A row for which `WHERE` isn't true stays held, as in Postgres.
+5. **`DO SELECT`** (new in Postgres 19) changes nothing and gives the row that's in the way to `RETURNING`, so one statement finds a row or makes it: `INSERT INTO tags (name) VALUES ('red') ON CONFLICT (name) DO SELECT RETURNING id`. Since nothing keeps others from the row, `pkg/run/peek.blood` reads the index and the row with one new snapshot. If they don't belong together there, someone was faster, and it starts over with the question. So exactly one row comes back for each that's proposed, unless `WHERE` leaves it out. With `FOR UPDATE` or another lock it then holds the row and its index entries as such a query does (below), follows it if it moved, and reads both once more. What it held stays held, also if `WHERE` leaves the row out.
 
-- **A row can be changed only once** (`21000`). Each row says which step of its transaction changed it last (`docs/storage.md`), so nothing has to be remembered, however many rows there are.
+- **A row can be changed only once** (`21000`). `DO SELECT` with a lock doesn't take a row that the statement itself added or changed either. Without one it does. Each row says which step of its transaction changed it last (`docs/storage.md`), so nothing has to be remembered, however many rows there are.
 - **Repeatable read:** a row in the way that's newer than the snapshot gives `40001`, also with `DO NOTHING`.
 - **Several rows in one statement** can still block each other, if two statements have the same ones in another order: `40P01` for one of them. Sorting them by key avoids that, in Postgres too.
 
@@ -139,6 +140,15 @@ UPDATE jobs SET state = 'taken' WHERE id =
 - **`inet_client_addr()`** and the three like it tell both ends of the session's connection, and NULL in the library.
 - **What differs:** some text that's more likely a mistake is refused: `10./8` for an `inet`, a mask such as `/4294967304`, a `macaddr` with a sign, `0x` or a digit missing, and a `macaddr8` with something behind its last byte. And `ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff - ::` fails with `22003`, where Postgres says -1.
 
+## Numbers and times as text
+
+`to_char`, `to_number`, `to_timestamp` and `to_date` take the patterns of [Postgres's manual](https://www.postgresql.org/docs/current/functions-formatting.html), all of them, and give the same answers, odd ones too. `pkg/types/pattern.blood` reads a pattern piece by piece, `time_pattern.blood` and `number_pattern.blood` write, and `time_read.blood` and `number_read.blood` read.
+
+- **Names are English:** months and days don't follow a language setting, and `TM` changes nothing but the blanks behind a name. A number has a point, commas between thousands, and a blank for the currency sign (`L`), as in a Postgres with the `C` locale.
+- **What surprises people in Postgres too:** `MM` is the month and `MI` the minute. `HH` goes to 12, so `13` is an error: write `HH24`. A number gets a blank for its sign, and names are filled up with blanks: `FM` leaves both out. `to_number('1,234', 'FM9,999')` is 123, because with `FM` the comma of the text takes the place of a digit: leave out the `FM`. A number that's too long for its pattern is shown as `##`.
+- **For programs, a cast is better:** `'2026-12-28'::date` checks more than `to_date`, which passes over what it doesn't expect.
+- **Memory:** a short pattern can ask for much text (`J` is up to nine digits), so a long one is read once beforehand to count what the answer takes. Without room for it, that's `53200`.
+
 ## Plans of several steps
 
 A query on one table goes straight from the table to its answer. Everything else is a list of **steps** (`pkg/run/steps.blood`), each a place in the list, and the last one gives the rows that the query's outputs, totals and sorting work on.
@@ -191,6 +201,16 @@ A query on one table goes straight from the table to its answer. Everything else
 - **Among the outputs** the query without them becomes a step below, and theirs hands on a row for each that they give, with nulls after the shorter ones. `LIMIT` stops them.
 - **Nothing is made beforehand:** a series of a billion rows takes the memory of a short one, and lets others have a turn like any long query. An array or document in a parameter is read where it is. One that comes from a table isn't copied on the way either, unless something else in the query needs it too.
 
+### Rows as values
+
+`SELECT t FROM t`, `ROW(1, 'a')`, `(t).name`, `(t).*`, `row_to_json(t)`, `json_agg(t)` and `count(t)` take a whole row as one value. ORMs use them to get a row and all that belongs to it in one query: `SELECT t.id, json_agg(u) FROM t LEFT JOIN u ON .. GROUP BY t.id`.
+
+- **A row's type is its shape:** the name and type of each field. Shapes only live as long as the statement, which numbers them (`types.Env.shapes`, `pkg/types/rows.blood`). `types.Type` holds just that number, `.Record(3)`. Two rows with the same names and types have the same shape.
+- **A value knows its fields' types,** also when it lies in the temporary file, so nothing else is needed to read, compare or print it. Only JSON needs the names.
+- **Nobody makes a row for one of its fields.** `(t).name` is read as `t.name`, `t IS NULL` asks each column, and `count(t)` only asks whether there's a row. An index on `name` is therefore used for `(t).name = 'x'` too.
+- **A row that an outer join doesn't have is null,** while a row of nulls is there: `t IS NULL` is true for both, and `t IS DISTINCT FROM NULL` only for the second. To tell them apart, a table that may miss a row hands on one more column, which is true in every row (`expr.PRESENT`).
+- **Two ways to compare,** both as in Postgres. Rows that are written out on both sides, as in `(a, b) < (1, 2)`, are compared field by field, use indexes and may give null. As values, as in `x = y`, `ORDER BY t`, `DISTINCT t` or `max(t)`, two nulls are alike and come last.
+- **Limits:** 1,664 fields, and rows in rows up to 100 levels.
 **JSON as rows** (`pkg/calls/records.blood`, `pkg/types/from_json.blood`): `INSERT INTO people SELECT * FROM jsonb_to_recordset($1) AS x(id int, name text)` adds many rows with one parameter.
 - **Two ways to say the columns:** `json_to_record`, `json_to_recordset` and their `jsonb` twins need column definitions, also in `ROWS FROM`. `json_populate_record(null::people, $1)` and its kin take a table's columns.
 - **Values** become any type we have, arrays too, by Postgres's rules. A missing key gives null, and the last of several equal ones counts. Each record is gone through once, however many columns there are.
@@ -203,8 +223,36 @@ A query on one table goes straight from the table to its answer. Everything else
 - **`ORDER BY` and `DISTINCT` in an aggregate:** each such aggregate has a sorter and a share of the memory of its own, so none can starve another, and starts over with every group. A small group never touches the temporary file, and a big one needs little memory. Without `GROUP BY`, such a query is one group that's always there.
 - **`ROLLUP`, `CUBE` and `GROUPING SETS`** turn into a list of sets, 4096 at most. Each row goes into the sort once for each set, by the set's number and only that set's values, and has nulls for the rest. So it's one pass over the table however many sets there are, but the sort has that many times the rows. `GROUPING(..)` is a small number beside a group's values, known while planning. A set without values gives a row even if the query reads none.
 - **What a group may show** is decided while checking (`pkg/expr/grouping.blood`): the same expressions as in `GROUP BY`, aggregates, and any column of a table whose whole primary key is among them, in every set if there are several.
-- **`DISTINCT` is sorting too** (`pkg/run/distinct.blood`). The outputs that `ORDER BY` doesn't name are added to the sort, repeats then come one after the other, and the sorter drops them wherever it meets them: when it keeps only the first rows for a `LIMIT`, writes to the temporary file, merges, or hands out. `DISTINCT ON` is the same with only the start of the key deciding what a repeat is. An index or the table itself gives the order instead only if no two rows can be alike, because their primary key is among the outputs. `GROUP BY` always sorts.
+- **`DISTINCT` is sorting too** (`pkg/run/distinct.blood`). The outputs that `ORDER BY` doesn't name are added to the sort, repeats then come one after the other, and the sorter drops them wherever it meets them: in memory whenever there are enough rows to make it worth it, when it writes to the temporary file, merges, or hands out. `DISTINCT ON` is the same with only the start of the key deciding what a repeat is. An index or the table itself gives the order instead only if no two rows can be alike, because their primary key is among the outputs. `GROUP BY` always sorts.
 - If the rows come in the order of a key that tells them all apart, nothing is sorted.
+
+### Window functions
+
+`OVER`, `WINDOW` and every frame there is (`ROWS`, `RANGE`, `GROUPS`, `EXCLUDE`), with `row_number`, `rank`, `dense_rank`, `percent_rank`, `cume_dist`, `ntile`, `lag`, `lead`, `first_value`, `last_value`, `nth_value` and every aggregate that takes no order of its own.
+
+- **A window is a step** (`pkg/run/windowing.blood` plans it, `windower.blood` runs it) over a query that sorts its rows. Windows with the same `PARTITION BY` share a step and a sort if the order of one begins with that of the other. Any other gets a step of its own, on top. If the last one leaves the rows as `ORDER BY` wants them, they aren't sorted again.
+- **Rows are read only as far as the current one needs,** and forgotten once no later one can want them (`partition.blood`, `reel.blood`). So numbering rows, running totals, `lag` and frames that move along take little memory, however long the partition is.
+- **What needs all of the partition** (`ntile`, `percent_rank`, `cume_dist`, a frame up to `UNBOUNDED FOLLOWING`) keeps it, in the temporary file if it doesn't fit.
+- **Looking back at any row:** a `lag` whose distance differs from row to row, `nth_value` likewise, and `first_value` and its kin with `EXCLUDE` keep the partition too, with a list of at most 1,024 places in it to start reading from.
+- **The ends of a frame only move forward,** so each is looked for from where the last row's was.
+- **Rows that leave a frame are taken out of its aggregates again** (`Aggregate.take_back`), so the work for each row doesn't grow with the frame. That goes for `count`, `sum`, `avg`, `variance` and its kin over whole numbers, `numeric` and intervals, for `min`, `max`, `bool_and`, `bool_or` and `bit_xor`. Sometimes the frame is added up anew: for a `min` or `max` when the last value that equals it leaves, and for a `numeric` when nobody knows any more how many digits to show.
+- **Slow so far:** all other aggregates add up the whole frame for each row if its start moves or it has an `EXCLUDE`: those of `float8` and `real`, whose rounding would show what was there before (a sum of `float8` over the last 5,000 rows, for 30,000 rows, took about 19 seconds on a busy PC, and one of whole numbers under 0.2), `array_agg` and the like. So does `max` over rows that come in falling order.
+- **The first rows of each group** (`pkg/run/heads.blood`): `SELECT .. FROM (SELECT .., row_number() OVER (PARTITION BY a ORDER BY b) n ..) WHERE n <= 3` sorts, but the sorter keeps only what can still be among the first three of its group, while rows are in memory and whenever it writes or merges tapes. So it needs memory for the rows that are wanted, not for all. The same goes for `rank()` and `dense_rank()`, for `<`, `<=` and `=` with a constant or a parameter, and for a `WITH` query that's read once. Without a `PARTITION BY`, `row_number() <= n` is a `LIMIT` for the query underneath, and so is a `LIMIT` around window functions if they give the order that's asked for: then an index can give the first rows, and no others are read.
+- **All rows are still sorted** if another function in the same step looks further on, such as `count(*) OVER (PARTITION BY a)`, `lead` or `ntile`, or if the query inside has a `LIMIT` or `DISTINCT` of its own.
+
+### `MERGE`
+
+`pkg/run/combine.blood` plans it and `pkg/run/combiner.blood` runs it. The changes themselves go through the same `Editor` and `Inserter` as an `UPDATE`, `DELETE` and `INSERT`, so checks, defaults, generated columns, foreign keys and indexes are theirs.
+
+1. **The source and the table are joined** as far as the `WHEN`s need it: rows without a partner come along only if some `WHEN` does something with them. What comes out waits, sorted by the table's key, in memory or in the temporary file.
+2. **Rows of the table come first, in the order of their key.** Source rows that met none come last. Each takes the first `WHEN` that fits.
+3. **A row that a second source row wants to change** gives `21000`. `DO NOTHING` doesn't count as a change, holds nothing, isn't in `RETURNING` and isn't in the number that `MERGE 5` tells.
+
+- **Read committed:** if someone changed the row since, it's waited for, followed if it moved, and the `ON` and the `WHEN`s are asked again with the row as it is now and the same source row. If they no longer belong together, both are left over: the first `NOT MATCHED BY SOURCE` that fits is done with the row, and the first `NOT MATCHED BY TARGET` that fits with the source row. If the row was deleted, only the latter is done. This is as in Postgres.
+- **It isn't an upsert.** Two sessions that both find no row for a key both insert, and the second gets `23505`, as in Postgres. `INSERT .. ON CONFLICT` is made for that.
+- **Repeatable read:** a row that changed since gives `40001`.
+- **Rules about rows:** the join sees the rows that a `SELECT` does. What a `WHEN` does to a row is asked once it's chosen (`Edit.before`), and is an error (`42501`) if the rule for `UPDATE` or `DELETE` forbids it. A row that was waited for is asked again whether it's there (`Combine.rule`), and if it isn't, it's as good as gone.
+- **`RETURNING`** can name columns of the source, `old`, `new` and `merge_action()`. What it needs of the source is kept beside the row.
 
 ### Changes that read other tables
 
@@ -262,7 +310,15 @@ Blood can't recover from running out of memory: the whole process would end. So 
 
 Joins do the same between their steps. Each has a purse of its own for the rows it holds and the two at hand. A row that's taken past many others stays paid for until its turn is over, and so does a key that a whole group shares. A batch between two steps pays for all its rows, small ones too, because a long chain has many of them. It gathers an eighth of the step's share, 4 to 64 KB. Planning a join pays for four copies of what's known about its tables before it begins.
 
-A new function whose answer can be long needs a line in `calls.room`. A new kind of step needs one in `need_of`. Whoever holds rows or values between two steps must have them in a `Batch`, or pay with `run.pay`, and give that back on every way out.
+**A long value isn't copied to be read, and a join hands it on once.** `SELECT id, cardinality(a) FROM t, unnest(a) x` has the array beside each of its elements.
+
+- **Reading:** a program finds the long values of its row, or of both rows of a pair, where they are (`Machine.lend`, `expr.AtHand`). Only what it gives out is a copy, and so is an argument of a function with several.
+- **Handing on:** if the row that a join, a function in `FROM` or `LATERAL` gives out has the same long value as the row before it, the batch only notes that (`Batch.repeat`, `pkg/run/batch.blood`). Whoever reads the batch goes through it with `turn_to`, which brings the value down from row to row. Such rows don't fill a batch either, so there's one copy for each batch of them, of up to 256 rows. This goes through any number of joins.
+- **Memory:** each step that has the row at hand holds one copy, so it depends on how many steps there are and not on the rows. With an array of 300 KB beside 3,000 rows, a query that asks for it holds 0.6 to 1.6 MB more than one that doesn't.
+- **Grouping:** what's the same in a whole group, `t.body` in `SELECT t.id, t.body, count(*) .. GROUP BY t.id`, is sorted with the group's first row only.
+- **Still copied for each row:** long values of the side that a join holds, if that has more than one row, those that aggregates read (`sum(length(t.body))`) on their way through the sort, and what a query in `FROM` that can't be merged gives out.
+
+A step that reads another's batch must call `turn_to` for each row, in order. A new function whose answer can be long needs a line in `calls.room`. A new kind of step needs one in `need_of`. Whoever holds rows or values between two steps must have them in a `Batch`, or pay with `run.pay`, and give that back on every way out.
 
 `scripts/memory.sh` lets clients ask a real server for far too much, in a container with little more memory than the server was given.
 
@@ -333,10 +389,16 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `WITH x AS (INSERT ..) SELECT .. FROM x LIMIT 1`, and a later row of `x` can't be stored | Gives rows until it meets that one, so a client that reads few at a time gets some before the error | All of `x` runs before its first row is read, so there's only the error |
 | `ON CONFLICT DO UPDATE` meets a row that another part of the statement has changed | `21000` | The same, also if it's a query in its own `SET` that had the other part run |
 | An `UPDATE` or `DELETE` waited for a row, which then no longer fits, and its transaction goes on | Keeps the row locked until the transaction ends | Doesn't lock it |
+| A `MERGE` gives rows other keys, or adds some that others give up | In the order of its join | Rows that are there first, in the order of their key, then new ones. So either may meet a key that's still in use (`23505`) where the other doesn't |
+| `MERGE .. WHEN NOT MATCHED BY SOURCE` with a row that met a source row until someone else changed it | `RETURNING` still shows that source row | `RETURNING` shows nulls for it, as for every row without a source |
+| `MERGE .. WHEN NOT MATCHED BY SOURCE`, and while a row was waited for it became one that a rule hides | Goes on with it, and fails with `42501` or even changes it, depending on the rules for `UPDATE` and `DELETE` | Leaves it alone, as it does with a row that was hidden from the start |
+| `MERGE .. ON` something that isn't a boolean | Takes it for one, whatever it holds | `42804` |
+| `MERGE INTO` a system table with only `DO NOTHING` | Works | `42501` |
 | `UPDATE .. FROM` or `DELETE .. USING` where a row has several matches | Any of them counts | So does one here, but it may be another |
 
 | A column of a query in `WITH` that nobody reads, and that fails (`1 / 0`) | Isn't worked out if the query is read only once | The same, but only if it's read in the `FROM` right beside the `WITH`. Otherwise the query fails |
 | `WITH RECURSIVE` with `UNION` and millions of rows | Puts those it has seen on disk | Keeps 32 to 64 bytes for each in memory, and stops with `53200` if there's no room |
+| `date_part('epoch', ..)` of an interval | Adds up floats, so the last digit can be off: `37015506.789000005` | The nearest float: `37015506.789` |
 | `SELECT nextval('s'), generate_series(1, 2)` | Takes three numbers and shows two | Takes two |
 | `CACHE` with more than 1 | Each session sets that many numbers aside, and leaves out those it doesn't use | It's kept and shown, but every session gets the next number. Memory holds more than that for all of them anyway |
 | A crash | May leave out up to 32 numbers of a sequence | May leave out up to 2,048 |
@@ -345,6 +407,14 @@ A statement that comes again with the same text isn't parsed or planned again.
 | A generated value would be worked out from a null that the row isn't allowed to have | The message shows the row with it or without it | It may be the other |
 
 Swapping keys in one statement (`SET a = a + 1`) fails in both if a new key is still in use at that moment, so it too depends on the order.
+
+**Rows as values**
+- Their type is always `record`, also for a row of a table. Postgres gives those the table's own type. The text is the same.
+- In `ROW(1, 'a')` the `'a'` is a `text`. Postgres leaves its type open, and then fails with `XX000` or `42804` where it needs it.
+- `(ROW(1, 2)).f2` works, and so does `(x).a` for any row whose fields are known when the query is read. Postgres knows them less often.
+- In a `UNION`, `CASE`, `COALESCE` or array, all rows need the same types: `0A000` otherwise.
+- `CHECK`, defaults, generated columns, indexes, policies and `ALTER COLUMN .. USING` can't make a row (`0A000`). They can compare them, as in `(a, b) <> (1, 2)`.
+- Rows with a text whose collation isn't the database's can't be sorted (`0A000`). They can be told apart, unless the collation takes different texts for equal. Compare the columns instead.
 
 **Arrays**
 - Everything ordinary is as in Postgres: `id = ANY ($1)`, `tags @> ..`, `||`, subscripts and slices, `array_append` and the other functions, arrays as columns and keys, and `UPDATE t SET tags[2] = ..`.
@@ -358,10 +428,11 @@ These get `0A000`:
 - `FOR UPDATE` on system tables.
 - `DEFERRABLE` for `UNIQUE` and `PRIMARY KEY`.
 - In `ALTER TABLE`: `ALTER CONSTRAINT`. `docs/altering.md` tells how the rest works.
-- Aggregates and `GROUPING` that belong to the query around the one they're in, `ON CONFLICT DO SELECT` (new in Postgres 19), `SEARCH` and `CYCLE`, rows as values (`SELECT t FROM t`, `ROW(1, 2)`, `row_to_json(t)`), `json_each` and `jsonb_each` among the outputs (use them in `FROM`) and serializable transactions.
+- Aggregates and `GROUPING` that belong to the query around the one they're in, `SEARCH` and `CYCLE`, whole rows of `old` and `new`, `name(t)` for `t.name`, columns and expressions of a table that are rows and serializable transactions.
 - `CREATE INDEX CONCURRENTLY`, and kinds of index other than `btree`.
 - `VIRTUAL` generated columns. **Write `STORED`:** Postgres 18 and later take a column without either word as virtual, so that's refused too.
 - Random numbers, UUIDs, the clock, sequences and `current_user` in `CHECK` (all work in `DEFAULT`), reading a sequence like a table (`SELECT last_value FROM s`), and temporary and unlogged ones.
+- `IGNORE NULLS` in window functions, and `OVER` with aggregates that have an order of their own (`percentile_cont`), which Postgres refuses too.
 - `EXPLAIN` and the like. What `SET` can change is in `docs/server.md`.
 
 ## How it's tested
@@ -370,15 +441,21 @@ These get `0A000`:
 - **With little memory:** the same scripts must give the same answers with 64 pages of memory, two rows at a time, with no share for held rows and blocks of 100 bytes in the temporary file, and with spills, checkpoints and cleaning thrown in at random. Afterwards no block and no memory may be left.
 - **Sorts on their own** (`pkg/run/sorter_tests.blood`): random rows, keys, limits and memory against a plain stable sort, given up at random points.
 - **Joins** (`apps/sql_diff/join_tests.blood`): random joins of every kind against the simplest one there is, by key, by hash and by merging, with keys that most rows share. Five tables that don't fit in memory must stay within it.
+- **Aggregates that forget values** (`pkg/types/aggregate_tests.blood`): random values come and go, and the answer must be that of the values that are left, added up anew.
 - **Conditions that ask queries** (`KIND=semis scripts/sql-diff.sh`, `apps/sql_diff/semi_tests.blood`): chosen and random ones against stock, with nulls, inside each other, in changes, with and without indexes. Random tables with little memory against the simplest way there is, and tables that don't fit in memory.
 - **Groups and `DISTINCT`** (`apps/sql_diff/group_tests.blood`): random rows against the simplest way there is, with little memory, and a table that doesn't fit in it.
+- **Window functions** (`KIND=windows scripts/sql-diff.sh`, `apps/sql_diff/window_tests.blood`, `pkg/run/reel_tests.blood`): chosen and random queries against stock, with every frame, function and type. Random frames against the simplest way there is, with little memory. A partition that doesn't fit in memory must stay within it, and what only looks at rows nearby may not use the temporary file for it.
 - **Functions that give rows** (`pkg/calls/rows_tests.blood`, `apps/sql_diff/rows_tests.blood`): against counting, lookups and what does the same in one piece, with the memory a row said it needs, little memory, series of a billion and functions nested deep.
+- **Rows as values** (`KIND=whole scripts/sql-diff.sh`, `pkg/types/rows_tests.blood`, `pkg/expr/whole_tests.blood`): chosen and random queries with whole rows, their fields, JSON made of them, and outer joins that miss some, against stock. Random rows must come back from their bytes as they were, sort like their keys and fit in the room that was counted for them.
 - **JSON as rows** (`KIND=records scripts/sql-diff.sh`, `pkg/calls/records_tests.blood`, `apps/sql_diff/record_tests.blood`): chosen and random documents and columns against stock. Random records against looking up each key, broken documents, the memory a record said it needs, long values with little memory, and lists of 20,000 records in a parameter.
 - **Regular expressions** (`pkg/expr/search_tests.blood`, `pkg/marrow/library_tests.blood`, `KIND=regex scripts/sql-diff.sh`): slow ones in every place an expression can stand, hostile ones with little memory, one that's cancelled through the server while others get their answers, and random ones against stock. The engine's own tests are in `docs/regex.md`.
 - **Definitions as text** (`scripts/spell-diff.sh SEED COUNT`): defaults, checks, generated columns, constraints and indexes, chosen and random, each with the text that stock shows for it. `apps/ddl_diff/spelled.txt` has a saved list for the normal tests.
+- **Patterns for numbers and times** (`scripts/expr-diff.sh SEED COUNT patterns`, `pkg/types/pattern_tests.blood`): random patterns, values and spoiled texts against stock, and every unit of `extract`, `date_part` and `date_trunc` with chosen times. Any bytes as a pattern, what's shown in full read back again, and the memory that was said against what was taken. `apps/expr_diff/patterns.txt` has a saved list for the normal tests.
 - **Sequences** (`apps/sql_diff/sequence_tests.blood`, `pkg/catalog/sequence_tests.blood`): after a crash or a disk fault anywhere, no number that a client was told comes again.
 - **UUIDs, random numbers and the clock** (`KIND=chance scripts/sql-diff.sh`, `pkg/calls/chance_tests.blood`, `pkg/marrow/chance_tests.blood`): against stock, with `setseed` for the numbers. Six threads make UUIDs at once: none may come twice, and each thread's must go up. They must also go up when the clock goes back. Several clients ask by turns, a few rows at a time.
 - **`ON CONFLICT`** (`KIND=conflicts scripts/sql-diff.sh`, `pkg/marrow/upsert_tests.blood`, `apps/sql_diff/conflict_tests.blood`): chosen and random scripts against stock, with three clients. Six threads add the same few keys while others delete them and move them: nothing may be lost, and nobody may be told of a duplicate.
+- **`ON CONFLICT DO SELECT`** (`KIND=selects scripts/sql-diff.sh`, `pkg/marrow/found_tests.blood`): chosen and random scripts against stock with every lock, also with three sessions that change, move, share and delete the same rows. Six threads find or make the same few rows while others delete them and give them other keys: each always gets exactly one, of the word it asked for, and those that lock it and count in it lose nothing.
+- **`MERGE`** (`KIND=merge scripts/sql-diff.sh`, `pkg/marrow/merge_tests.blood`): chosen and random scripts against stock, also with three sessions that change, move and delete the same rows. Threads book amounts on the same few rows, which come and go, and the sum must be right. Tens of thousands of rows must fit in little memory, and values too big for it are refused.
 - **`FOR UPDATE` and its kin** (`KIND=locks scripts/sql-diff.sh`, `pkg/store/holding_tests.blood`, `pkg/marrow/queue_tests.blood`, `pkg/front/front_tests.blood`): chosen and random scripts of three sessions against stock. Random sessions hold, change and wait for rows against a model of who may go on. Six threads take jobs in five ways and move money by amounts they read before: each job is done once, and nothing is lost. Clients of the server are woken by everything that lets go.
 - **Queries in changes** (`KIND=changes scripts/sql-diff.sh`, `pkg/marrow/asking_tests.blood`, `apps/sql_diff/change_tests.blood`): chosen and random `UPDATE`, `DELETE` and `INSERT` with queries in every place, with one and three clients, against stock. Six threads take jobs from one queue, and each job may be taken only once. 3,000 rows that each ask something must change in the memory of one, and after a crash or a disk fault a commit is there whole or not at all.
 - **Foreign keys** (`KIND=foreign scripts/sql-diff.sh`, `pkg/marrow/foreign_tests.blood`): random tables that refer to each other and themselves with every action, changed by one or three clients, against stock. Then six threads change them at both isolation levels, some of it with `ON CONFLICT`, and no snapshot may ever show a row that refers to nothing, except to a repeatable read transaction that deleted the other row itself (it still sees rows that others have pointed elsewhere, as in Postgres). After a crash or a disk fault no cascade may be there by half.

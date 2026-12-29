@@ -1,0 +1,348 @@
+/// CREATE VIEW, ALTER VIEW and what goes when a view's tables do.
+namespace catalog
+
+/// The columns of a view's query, and what was noted about it.
+struct BoundView { columns: Vec<expr.Column>, through: expr.Through, notes: expr.Notes, warnings: Vec<str> }
+
+fn bind_view(ast: sql.Ast, select: sql.Id<sql.Select>, named: [expr.NamedTable], views: Vec<expr.View>, env: types.Env) -> BoundView fails { expr.Error } {
+    let b = expr.Binder.over(ast, views, expr.Scope {}, expr.Params.none(), env)
+    b.know(named.to_vec())
+    b.take_notes()
+    let (columns, through) = b.view_columns(select)?
+    BoundView { columns, through, notes: b.notes.clone(), warnings: b.warnings.clone() }
+}
+
+fn Sources.named(x: Sources) -> Vec<expr.NamedTable> {
+    let out: Vec<expr.NamedTable> = []
+    for y in x.all { out.push(expr.NamedTable { at: y.at, home: y.home, found: match y.table { .Ok(t) => .Ok(y.named(t)), .Err(e) => .Err(e.clone()) }, view: y.view }) }
+    out
+}
+
+/// The name of an object of the system always means the same. Others would mean something else once the object or the path
+/// changed.
+priv fn check_names(ast: sql.Ast, all: [expr.NotedName]) fails { expr.Error } {
+    for x in all {
+        let is_system = x.name.starts_with("pg_catalog.") || x.name.starts_with("information_schema.") || x.of is .Regnamespace && x.name == "pg_catalog"
+        let is_number = x.name == "-" || !x.name.is_empty() && std.bytes.of_str(x.name).all { c => c >= '0' && c <= '9' }
+        if !is_system && !is_number { fail unsupported("a view with the ${x.of.name()} of \"${x.name}\"", ast.position(x.at)) }
+    }
+}
+
+/// The columns that the view gets, with the names that CREATE VIEW gives them.
+priv fn columns_for_view(ast: sql.Ast, names: sql.Names, given: [expr.Column], env: types.Env) -> Vec<Column> fails { expr.Error } {
+    if names.len.to_u64() > given.len { fail refused("42601", "CREATE VIEW specifies more column names than columns") }
+    if given.len > row.MAX_COLUMNS { fail refused("54011", "tables can have at most ${row.MAX_COLUMNS} columns") }
+    let out: Vec<Column> = []
+    let seen = std.BTreeSet.new<str>()
+    for i in 0..given.len {
+        let x = given[i]
+        let name = if i < names.len.to_u64() { ast.name(names, i.to_u32()).to_owned() } else { x.name.clone() }
+        if !seen.insert(name.clone()) { fail refused("42701", "column \"$name\" specified more than once") }
+        if x.of.is_row() || x.of is .Void { fail refused("42P16", "column \"$name\" has pseudo-type ${env.name_of(x.of)}") }
+        if x.undecided { fail hinted(refused("42P22", "no collation was derived for view column \"$name\" with collatable type ${env.name_of(x.of)}"), "Use the COLLATE clause to set the collation explicitly.") }
+        out.push(Column { name, of: x.of, typmod: x.typmod, not_null: false, collation: x.collation.clone() ?? env.collation.clone(), default: .None })
+    }
+    out
+}
+
+/// Refuses what CREATE OR REPLACE VIEW can't do: whoever reads the view relies on its columns.
+priv fn check_replaced(old: Table, new: [Column], env: types.Env) fails { expr.Error } {
+    if new.len < old.columns.len() { fail refused("42P16", "cannot drop columns from view") }
+    for i in 0..old.columns.len() {
+        let was = old.columns[i]
+        let is_now = new[i]
+        if was.name != is_now.name {
+            fail hinted(refused("42P16", "cannot change name of view column \"${was.name}\" to \"${is_now.name}\""), "Use ALTER VIEW ... RENAME COLUMN ... to change name of view column instead.")
+        }
+        if was.of != is_now.of || was.typmod != is_now.typmod {
+            fail refused("42P16", "cannot change data type of view column \"${was.name}\" from ${env.full_name_of(was.of, was.typmod)} to ${env.full_name_of(is_now.of, is_now.typmod)}")
+        }
+        if was.collation != is_now.collation { fail refused("42P16", "cannot change collation of view column \"${was.name}\" from \"${was.collation.name}\" to \"${is_now.collation.name}\"") }
+    }
+}
+
+priv const VIEW_OPTIONS: [str; 3] = ["security_barrier", "security_invoker", "check_option"]
+
+/// Whether a view reads its tables with the rights of whoever asks it.
+pub fn Table.is_invoker(t: Table) -> bool {
+    let .Some(text) = option_in(t.options, "security_invoker") else { return false }
+    let value = try types.Value.parse(.Bool, text, types.NO_TYPMOD, types.Env.new(0, types.Zone.utc()))
+    value is .Ok(.Bool(true))
+}
+
+/// WITH CHECK OPTION: whether what's changed through the view must still show in it.
+pub fn Table.view_check(t: Table) -> sql.ViewCheck { if option_in(t.options, "check_option") is .Some(text) { check_named(text) ?? .None } else { .None } }
+
+priv fn check_named(text: str) -> Option<sql.ViewCheck> {
+    match std.text.ascii_lower_str(text) { "local" => .Some(.Local), "cascaded" => .Some(.Cascaded), _ => .None }
+}
+
+priv fn option_in(options: str, name: str) -> Option<str> {
+    for x in options.split(",") { if x.starts_with("$name=") { return .Some(x[name.len() + 1..x.len()].clone()) } }
+    .None
+}
+
+/// Rows must be changeable through a view that checks them.
+priv fn check_checking(t: Table) fails { expr.Error } {
+    let .Some(body) = t.query else { return }
+    if !(t.view_check() is .None) && body.view().through.obstacle is .Some(why) { fail hinted(refused("0A000", "WITH CHECK OPTION is supported only on automatically updatable views"), why.text()) }
+}
+
+/// Adds the options of a view to those it has, which come as `a=true,b=false`.
+priv fn view_options(ast: sql.Ast, given: sql.List<sql.Setting>, had: str) -> str fails { expr.Error } {
+    let out: Vec<str> = if had.is_empty() { [] } else { had.split(",") }
+    for i in 0..given.len {
+        let o = ast.setting(ast.item(given, i))
+        if o.prefix is .Some(p) { fail refused("22023", "unrecognized parameter namespace \"${ast.text(p)}\"") }
+        let name = ast.text(o.name).to_owned()
+        if !VIEW_OPTIONS.contains(name) { fail refused("22023", "unrecognized parameter \"$name\"") }
+        let text = setting_text(ast, o.value)
+        let value = try types.Value.parse(.Bool, text, types.NO_TYPMOD, types.Env.new(0, types.Zone.utc()))
+        if name == "check_option" {
+            if check_named(text).is_none() { fail detailed(refused("22023", "invalid value for enum option \"$name\": $text"), "Valid values are \"local\" and \"cascaded\".") }
+        } else if !(value is .Ok(_)) { fail refused("22023", "invalid value for boolean option \"$name\": $text") }
+        for k in 0..i { if ast.text(ast.setting(ast.item(given, k)).name) == name { fail refused("22023", "parameter \"$name\" specified more than once") } }
+        out = out.filter { x => !x.starts_with("$name=") }
+        out.push("$name=$text")
+    }
+    std.text.join(out, ",")
+}
+
+priv fn without_options(ast: sql.Ast, given: sql.List<sql.Setting>, had: str) -> str fails { expr.Error } {
+    let out: Vec<str> = if had.is_empty() { [] } else { had.split(",") }
+    for i in 0..given.len {
+        let o = ast.setting(ast.item(given, i))
+        if !(o.value is .None) { fail refused("42601", "RESET must not include values for parameters") }
+        let name = ast.text(o.name).to_owned()
+        out = out.filter { x => !x.starts_with("$name=") }
+    }
+    std.text.join(out, ",")
+}
+
+/// The query as it's kept. That of a recursive view has nothing around it in the statement.
+priv fn query_text(ast: sql.Ast, create: sql.CreateView) -> str {
+    let text = ast.text(sql.Text { at: create.from, len: create.to - create.from }).trim()
+    if !create.recursive { return text }
+    let .Table { name, .. } = ast.from(create.name).source else { return text }
+    let view = sql.quoted(ast.name(name, name.len - 1))
+    let columns: Vec<str> = []
+    for i in 0..create.columns.len { columns.push(sql.quoted(ast.name(create.columns, i))) }
+    let all = std.text.join(columns, ", ")
+    // The line's end is for a comment at the end of the text.
+    "WITH RECURSIVE $view ($all) AS ($text\n) SELECT $all FROM $view"
+}
+
+/// Finds all that the view's query names, and holds it so that it doesn't go meanwhile. Nothing if there was too little memory.
+priv fn Change.find_sources(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, x: Session, own: [sql.Id<sql.From>]) -> Option<Sources> fails { store.Stop, expr.Error } {
+    let sources = Sources { who: x.clone() }
+    let cache = Cache.new()
+    while sources.is_wanting(own) {
+        let mine = sources.own_name(own)
+        let found: Result<Table, expr.Error> = try { .Ok(if mine is .Some(id) { c.reader.find(s, mut w, v, x, ast, id, mut cache)? } else { c.reader.find_in_view(s, mut w, v, x, mut sources, mut cache)? }) } catch {
+            e: expr.Error => .Err(e)
+            _ => ?
+        }
+        let query: Option<expr.View> = .None
+        if found is .Ok(table) {
+            if mine is .Some(_) && !table.is_system() { c.lock(s, mut t, table.id, .Together)? }
+            if table.query.is_some() && sources.view_of(table.id).is_none() {
+                query = table.read_query(c.most)?
+                if query.is_none() { return .None }
+            }
+        }
+        sources.add(own, move found, .Unknown, move query)
+        if sources.weight > c.most { return .None }
+    }
+    .Some(sources)
+}
+
+/// What the view's query knows of the tables that it names.
+priv fn uses_of(sources: Sources, bound: BoundView) -> Vec<Use> {
+    let out: Vec<Use> = []
+    for x in sources.all {
+        if x.home != 0 { continue }
+        let .Ok(t) = x.table else { continue }
+        let columns: Vec<str> = []
+        for c in t.columns { columns.push(c.name.clone()) }
+        let read: Vec<u32> = []
+        for i in 0..t.columns.len() { if bound.notes.reads.contains((t.id, i.to_u32())) { read.push(i.to_u32()) } }
+        out.push(Use { table: t.id, schema: t.schema.clone(), name: t.name.clone(), columns, read })
+    }
+    out
+}
+
+/// The keys that it relies on, and the enums of what it reads.
+priv fn ViewBody.note_needs(mut body: ViewBody, sources: Sources, bound: BoundView) {
+    for x in sources.all {
+        let .Ok(t) = x.table else { continue }
+        if x.home != 0 { continue }
+        if bound.notes.keyed.contains(t.id) { for r in t.rules { if r.kind is .PrimaryKey && !body.keys.contains(r.id) { body.keys.push(r.id) } } }
+        for i in 0..t.columns.len() {
+            if !bound.notes.reads.contains((t.id, i.to_u32())) { continue }
+            if enum_in(t.columns[i].of) is .Some(e) && !body.kinds.contains(e) { body.kinds.push(e) }
+        }
+    }
+}
+
+fn Change.plan_create_view(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, create: sql.CreateView, x: Session) fails { store.Stop, expr.Error } {
+    let n = name_of(ast, create.name, x, true)?
+    let (schema, home) = schema_for(mut c.reader, s, mut w, v, n, x)?
+    let .Some(schema_id) = home else { fail detailed(refused("42501", "permission denied to create \"$schema.${n.name}\""), "System catalog modifications are currently disallowed.") }
+    c.must_make_in(s, mut w, v, schema_id, schema)?
+    c.lock(s, mut t, schema_id, .Together)?
+    c.hold_role(s, mut w, mut t, v, x, x.role)?
+    if c.stale { return }
+    let options = view_options(ast, create.options, "")?
+    let check: str = match create.check { .None => "", .Local => "check_option=local", .Cascaded => "check_option=cascaded" }
+    if !check.is_empty() {
+        if option_in(options, "check_option").is_some() { fail refused("22023", "parameter \"check_option\" specified more than once") }
+        options = if options.is_empty() { check } else { "$options,$check" }
+    }
+
+    let who = x.clone()
+    let own = ast.tables_named(create.query)
+    let .Some(sources) = c.find_sources(s, mut w, mut t, v, ast, x, own)? else {
+        c.take_room(s)?
+        s.give_memory(c.most)
+        return c.ask_for_more()
+    }
+    if c.stale || !c.know_names(s, mut w, mut t, v, ast, x, mut who)? { return }
+    for one in sources.all { if one.table is .Ok(table) { know_enums(mut who.env, table) } }
+    c.reader.show_enums(s, mut w, v, x, mut who.env.enums)?
+    sources.settle(who.env)?
+    who.env.most = c.most
+    c.take_room(s)?
+    let .Select { select } = ast.stmt(create.query) else { fail damaged("a view that isn't a query") }
+    let got = try bind_view(ast, select, sources.named(), sources.views, who.env)
+    s.give_memory(c.most)
+    if got is .Err(e) && e.code == "53200" { return c.ask_for_more() }
+    let bound = got?
+    // As for tables, Postgres looks twice and warns twice.
+    for warning in bound.warnings { c.notices.push(Notice { warning: true, code: "22023", message: warning.clone() }) }
+    check_names(ast, bound.notes.names)?
+    let columns = columns_for_view(ast, create.columns, bound.columns, who.env)?
+
+    let old: Option<Table> = .None
+    if c.reader.item(s, mut w, v, relation_key(schema_id, n.name))? is .Some(there) {
+        if !create.replace { fail refused("42P07", "relation \"${n.name}\" already exists") }
+        if !there.is_view() { fail refused("42809", "\"${n.name}\" is not a view") }
+        c.must_own(s, mut w, v, there.number(0)?, "view", n.name)?
+        let .Some(held) = c.hold_table(s, mut w, mut t, v, there.number(0)?, schema)? else { return }
+        // It can't read itself, not even through others.
+        for one in sources.all { if one.table is .Ok(table) && table.id == held.id { fail refused("42P17", "infinite recursion detected in rules for relation \"${n.name}\"") } }
+        check_replaced(held, columns, who.env)?
+        old = .Some(held)
+    } else {
+        let freed = c.free_type_name(s, mut w, mut t, v, schema_id, n.name, mut [n.name.clone()])? ?? fail type_has_name(n.name)
+        if c.stale { return }
+        c.tasks.append_move(freed)
+    }
+
+    let env = who.env
+    let query = Written { text: query_text(ast, create), now: env.now, zone: env.zone.name.clone(), order: env.order }
+    let .Some(kept) = expr.View.of(query.parse_whole()?) else { fail damaged("a view that isn't a query") }
+    if kept.tables().len() != own.len() { fail damaged("a view that reads something else once it's kept") }
+    query.learn_names_of(kept.tree(), env)
+    let body = ViewBody { query, uses: uses_of(sources, bound), through: bound.through.clone(), rule: if old is .Some(was) && was.query is .Some(b) { b.view().rule } else { c.id(s, 0)? } }
+    body.note_needs(sources, bound)
+
+    let id = if old is .Some(was) { was.id } else { c.id(s, 1)? }
+    let table = Table {
+        id, stamp: c.id(s, 2)?, schema_id, schema, name: n.name.clone(), usual: x.env.collation.clone(), tree: store.Tree { id: 0, root: 0 }, options, columns, rules: [], query: .Some(Box.new(body))
+    }
+    check_checking(table)?
+    if old is .Some(was) {
+        for i in 0..was.columns.len() {
+            table.columns[i].default = was.columns[i].default.clone()
+            table.columns[i].default_id = was.columns[i].default_id
+        }
+    }
+    table.take_enums(env)?
+    table.date_expressions(table.stamp)
+    if old is .Some(was) { return c.put_in_place(was, table, [])? }
+    check_size(table)?
+    c.give(s, mut w, mut t, v, x, table.id, .Table, schema_id, x.role)?
+    if c.stale { return }
+    for row in table.rows() { c.tasks.push(.Put(row.clone())) }
+}
+
+/// ALTER VIEW, and ALTER TABLE for a view. The defaults of its columns are changed as a table's.
+fn Change.alter_view(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, actions: sql.List<sql.Action>, old: Table, x: Session, counters: Counters) fails { store.Stop, expr.Error } {
+    let new = old.clone()
+    let is_of_columns = false
+    for i in 0..actions.len { is_of_columns = is_of_columns || ast.action(ast.item(actions, i)) is .SetDefault { .. } | .DropDefault { .. } }
+    for i in 0..actions.len {
+        match ast.action(ast.item(actions, i)) {
+            .SetOptions { options } => new.options = view_options(ast, options, new.options)?
+            .ResetOptions { options } => new.options = without_options(ast, options, new.options)?
+            .SetOwner { owner } => if !is_of_columns { c.set_owner(s, mut w, mut t, v, ast, old.id, PG_CLASS, owner, x)? }
+            .SetDefault { .. } | .DropDefault { .. } => ()
+            _ => fail detailed(refused("42809", "ALTER action cannot be performed on relation \"${old.name}\""), "This operation is not supported for views.")
+        }
+    }
+    check_checking(new)?
+    if is_of_columns { return c.alter_table(s, mut w, mut t, v, ast, actions, old, x, counters)? }
+    if new.options == old.options { return }
+    new.stamp = c.id(s, 0)?
+    c.put_in_place(old, new, [])?
+}
+
+// ---- what goes with it ----
+
+/// Adds the views that can't be there without this object, or without one of its columns if there's a `place`, and then all
+/// that read those.
+fn Change.follow_views(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, object: u32, place: Option<u32>, on: Entity, mut k: Cascade) fails { store.Stop, expr.Error } {
+    // Each comes twice: once to add those that read it, and then to be added itself.
+    let work: Vec<(u32, Entity, bool)> = []
+    for view in c.readers_of(s, mut w, v, object, place)? { work.push((view, on, false)) }
+    while (try work.pop()) is .Ok(next) {
+        let (view, needs, is_ready) = next
+        if is_ready {
+            k.views.push(view)
+            k.found.push((.View(view), needs))
+            continue
+        }
+        if k.gone.contains(view) || !k.seen.insert(view.to_u64()) { continue }
+        work.push((view, needs, true))
+        for other in c.readers_of(s, mut w, v, view, .None)? { work.push((other, .View(view), false)) }
+    }
+}
+
+/// The views whose queries read it, in the order they were made.
+fn Change.readers_of(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, object: u32, place: Option<u32>) -> Vec<u32> fails { store.Stop, expr.Error } {
+    let out: Vec<u32> = []
+    for (view, column, need) in c.reader.needs(s, mut w, v, object)? {
+        if !(need is .View) || out.contains(view) || place is .Some(p) && column != p + 1 { continue }
+        out.push(view)
+    }
+    out.sort()
+    out
+}
+
+fn Change.entity_of(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, table: u32) -> Entity fails { store.Stop, expr.Error } {
+    if c.reader.item(s, mut w, v, view_key(table))?.is_some() { .View(table) } else { .Table(table) }
+}
+
+/// Plans the end of the views that go along, which are held by now.
+fn Change.drop_views(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, k: Cascade) fails { store.Stop, expr.Error } {
+    for id in k.views {
+        c.forget_object(s, mut w, v, id)?
+        c.tasks.push(.DropTable { id, schema: c.schema_of(s, mut w, v, id)? })
+    }
+}
+
+/// All tables and views that a view reads, also through others.
+fn Change.tables_under(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, view: u32) -> Vec<(u32, Option<u32>)> fails { store.Stop, expr.Error } {
+    let out: Vec<(u32, Option<u32>)> = []
+    let next: u64 = 0
+    let from = view
+    loop {
+        if c.reader.table_at(s, mut w, v, from)? is .Some(t) && t.query is .Some(body) {
+            let whom: Option<u32> = if t.is_invoker() { .None } else { .Some(c.reader.owner_of(s, mut w, v, from)?) }
+            for u in body.view().uses { if u.table >= types.FIRST_OWN && !out.contains((u.table, whom)) { out.push((u.table, whom)) } }
+        }
+        if next == out.len() { return out }
+        from = out[next].0
+        next += 1
+    }
+}

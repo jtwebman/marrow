@@ -1,0 +1,330 @@
+/// MERGE, checked and ready to run any number of times.
+///
+/// It's a join of the table that changes with the source, and each of its rows picks one of the WHENs. What those do is done
+/// by the changes of an UPDATE or DELETE and by an INSERT, which are told their rows one by one.
+namespace run
+
+pub struct Combine {
+    pub params: Vec<types.Type>
+    pub warnings: Vec<str>
+    /// What its rows as values look like.
+    rows: Vec<types.RowShape>
+    target: Target
+    joined: Joined
+    /// The ON, for a row that others have changed since it was matched.
+    on: expr.Program
+    /// Which rows of the table are there for the user, for the same.
+    rule: Option<expr.Program>
+    whens: Vec<When>
+    edits: Vec<Edit>
+    adds: Vec<Add>
+    outputs: Option<Vec<Output>>
+    /// How many of `OTHERS` say whether the source has a row. They come right after the name of what's done.
+    marks: u64
+    /// What all of its programs ask.
+    asks: Vec<Ask>
+    /// As those of a `Query`.
+    own: Vec<(u32, Handed)>
+    shelves: Vec<Shelved>
+}
+
+struct When { kind: sql.MergeWhen.Kind, condition: Option<expr.Program>, does: Deed }
+
+/// What a WHEN does, and its place in `edits` or `adds`.
+@derive(Copy)
+enum Deed { Nothing, Edit { at: u64 }, Add { at: u64 } }
+
+/// `values` are for the columns of `insert`, which has no source of its own.
+struct Add { insert: Insert, values: Vec<expr.Program> }
+
+/// A MERGE whose names are known, but which isn't made yet.
+struct CheckedCombine {
+    aim: Aim
+    froms: expr.Froms
+    on: expr.Bound
+    /// Tables of the source: it has a row if any of these has.
+    surest: Vec<u32>
+    whens: Vec<CheckedWhen>
+    returned: Option<expr.Targets>
+    /// How many tables it has beside those of RETURNING.
+    base: u64
+    /// It reads columns of the table, so rows must be there for a SELECT.
+    reads: bool = false
+}
+
+struct CheckedWhen { kind: sql.MergeWhen.Kind, condition: Option<expr.Bound>, does: CheckedDeed }
+
+enum CheckedDeed {
+    Nothing
+    Delete
+    Update { set: Vec<Given> }
+    /// Without values it's DEFAULT VALUES. `.None` is DEFAULT.
+    Insert { into: Into, values: Option<Vec<Option<expr.Bound>>> }
+}
+
+/// Checks a MERGE. The binder is at a level of its own, where only the queries of its WITH are known.
+fn check_combine(mut b: expr.Binder, ast: sql.Ast, m: sql.Merge, move aim: Aim) -> CheckedCombine fails { expr.Error } {
+    check_order(ast, m)?
+    let table = expr.renamed(ast, m.table, aim.named())?
+    let alias = if table.alias is .Some(a) { a.clone() } else { table.name.clone() }
+    let froms = expr.Froms.new()
+    let sides = b.read_sides(mut froms, move table, m.source)?
+    b.see_side(sides, .Both)
+    let on = b.condition(m.on, .JoinOn)?
+    froms.join_sides(sides, joined_as(ast, m), on)
+    let returned: Option<expr.Targets> = .None
+    if m.returning.is_some() {
+        check_row_names(b, ast, m.returning)?
+        b.now.scope.returning = returning_tables(ast, m.table, aim, m.returning)?
+        let before = b.see_merged(sides, acts(ast, m, .BySource))
+        returned = check_returning(mut b, ast, m.returning)?
+        b.forget_returned(move before)
+    }
+    let whens: Vec<CheckedWhen> = []
+    for i in 0..m.whens.len {
+        let w = ast.merge_when(ast.item(m.whens, i))
+        b.see_side(sides, match w.kind { .Matched => .Both, .BySource => .Target, .ByTarget => .Source })
+        let condition: Option<expr.Bound> = if w.condition is .Some(x) { .Some(b.condition(x, .MergeWhen)?) } else { .None }
+        whens.push(CheckedWhen { kind: w.kind, condition, does: check_deed(mut b, ast, w.action, aim, alias)? })
+    }
+    CheckedCombine { aim, froms, on, surest: sides.surest.clone(), whens, returned, base: b.now.scope.tables.len() }
+}
+
+/// Refuses a WHEN that comes after one of its kind without a condition.
+priv fn check_order(ast: sql.Ast, m: sql.Merge) fails { expr.Error } {
+    for i in 0..m.with.len { if ast.with(ast.item(m.with, i)).recursive { fail refused("42601", "WITH RECURSIVE is not supported for MERGE statement") } }
+    for i in 0..m.whens.len {
+        for j in 0..i {
+            let before = ast.merge_when(ast.item(m.whens, j))
+            if before.condition.is_none() && before.kind == ast.merge_when(ast.item(m.whens, i)).kind { fail refused("42601", "unreachable WHEN clause specified after unconditional WHEN clause") }
+        }
+    }
+}
+
+/// Whether there's something to do for that kind of row.
+priv fn acts(ast: sql.Ast, m: sql.Merge, kind: sql.MergeWhen.Kind) -> bool {
+    for i in 0..m.whens.len {
+        let w = ast.merge_when(ast.item(m.whens, i))
+        if w.kind == kind && !(w.action is .Nothing) { return true }
+    }
+    false
+}
+
+/// Which rows without a match matter. The target is on the left.
+priv fn joined_as(ast: sql.Ast, m: sql.Merge) -> sql.JoinKind {
+    match (acts(ast, m, .BySource), acts(ast, m, .ByTarget)) {
+        (true, true) => .Full
+        (true, false) => .Left
+        (false, true) => .Right
+        (false, false) => .Inner
+    }
+}
+
+priv fn check_deed(mut b: expr.Binder, ast: sql.Ast, a: sql.MergeWhen.Action, aim: Aim, alias: str) -> CheckedDeed fails { expr.Error } {
+    let t = aim.table()
+    match a {
+        .Nothing => .Nothing
+        .Delete => .Delete
+        .Update { assigns } => {
+            let sets = check_sets(mut b, ast, assigns)?
+            .Update { set: place_sets(mut b, ast, sets, t, alias, 0)? }
+        }
+        .Insert { columns, overriding, values } => {
+            let into = Into { table: aim.named(), columns: insert_columns(ast, columns, t)?, is_named: columns.len > 0, sees: [], conflict: .None }
+            let .Some(items) = values else { return .Insert { into, values: .None } }
+            let (bound, given) = bind_row(mut b, ast, items, .ValuesRow)?
+            check_count(b, ast, bound, into)?
+            if !b.find_rows(bound, []).is_empty() { fail refused("0A000", "set-returning functions are not allowed in the INSERT of a MERGE") }
+            let list = fit_row(mut b, given, into, t)?
+            let is_default: Vec<bool> = []
+            for x in list { is_default.push(x.is_none()) }
+            let is_ignored = overridden(t, into.columns, is_default, overriding)?
+            for j in 0..list.len() { if is_ignored[j] { list[j] = .None } }
+            .Insert { into, values: .Some(list) }
+        }
+    }
+}
+
+/// Makes it ready to run. `t` is the tree of its level.
+fn CheckedCombine.compile(move c: CheckedCombine, mut t: expr.Tree, mut set: Setting) -> Combine fails { expr.Error } {
+    let CheckedCombine { aim, froms, on, surest, whens, returned: asked, base, reads } = c
+    let seen = returned_rows(base, asked.is_some())
+    seen.push((0, false))
+    let lens = aim.open(mut t, seen)?
+    let shape = aim.shape
+    set.target = .Some(shape.clone())
+    set.target_rows = aim.rows.clone()
+    set.rule_merged(mut t, shape.table, reads)?
+    // Rows that the view doesn't show aren't there for ON.
+    if lens is .Some(l) && t.seen_by(0, l)? is .Some(x) { t.add_condition(0, x) }
+    set.rule_tables(mut t, froms)?
+    let rule: Option<expr.Program> = if t.rule_of(0) is .Some(x) { .Some(t.compile(x, .Filter)?) } else { .None }
+    let target = Target.new(shape.table, mut set)?
+    let checks = aim.checks(lens, mut set)?
+    let returned = compile_returning(mut t, base, asked)?
+    let all: Vec<When> = []
+    let edits: Vec<Edit> = []
+    let adds: Vec<Add> = []
+    for w in move whens {
+        let condition: Option<expr.Program> = if w.condition is .Some(x) { .Some(t.compile(x, .Filter)?) } else { .None }
+        let does: Deed = match w.does {
+            .Nothing => .Nothing
+            .Delete => .Edit { at: edits.len() }
+            .Update { .. } => .Edit { at: edits.len() }
+            .Insert { .. } => .Add { at: adds.len() }
+        }
+        match w.does {
+            .Nothing => ()
+            .Delete => edits.push(told_edit(target, [], true, reads, returned, mut t, mut set)?)
+            .Update { set: given } => {
+                edits.push(told_edit(target, aim.place_given(given.clone(), .Merge, mut set)?, false, reads, returned, mut t, mut set)?)
+                edits[edits.len() - 1].target.guards.append_cloned(checks)
+            }
+            .Insert { into, values } => {
+                let at = Into { columns: aim.place_columns(if values is .Some(list) { into.columns[..list.len()].to_vec() } else { [] }, .Merge, mut set)?, ..into }
+                adds.push(told_insert(target, at, values, reads, returned, mut t, mut set)?)
+                adds[adds.len() - 1].insert.target.guards.append_cloned(checks)
+            }
+        }
+        all.push(When { kind: w.kind, condition, does })
+    }
+    let again = t.compile(on, .Filter)?
+    let others: Vec<expr.Place> = []
+    for table in surest { others.push(expr.presence_of(table)) }
+    let p = Places { others, base: base.to_u32(), marks: surest.len(), width: shape.table.columns.len().to_u32() }
+    p.gather(again)
+    for w in all { if w.condition is .Some(q) { p.gather(q) } }
+    for e in edits { for (_, q) in e.set { p.gather(q) } }
+    for a in adds { for q in a.values { p.gather(q) } }
+    if returned is .Some(r) { for q in r.values { p.gather(q) } }
+    let wanted: Vec<expr.Place> = []
+    for column in shape.key { wanted.push(expr.Place { table: 0, column }) }
+    if wanted.is_empty() { wanted.push(expr.Place { table: 0, column: ROW_NUMBER }) }
+    let key = wanted.len()
+    for x in p.others { wanted.push(x) }
+    let (steps, _) = steps_of(mut t, move froms, .None, set, wanted, [])?
+    let joined = Joined { steps: Steps.of(move steps, mut t, set)?, key, by: shape.by.clone(), has_number: shape.key.is_empty(), may_miss: true }
+    again.move_columns { x => p.beside_row(x) }
+    let outputs: Option<Vec<Output>> = if returned is .Some(r) { .Some(r.outputs.clone()) } else { .None }
+    let out = Combine { params: t.params.clone(), warnings: [], rows: [], target, joined, on: again, rule, whens: move all, edits: move edits, adds: move adds, outputs, marks: p.marks, asks: [], own: [], shelves: [] }
+    out.place_all(p)
+    out.asks = compile_asks(out.questions(), mut t, set)?
+    let (shelves, own) = shelves_of(mut t, set)?
+    out.shelves = shelves
+    out.own = own
+    out
+}
+
+/// One of its UPDATEs or DELETEs.
+priv fn told_edit(target: Target, given: Vec<Given>, deletes: bool, reads: bool, returned: Option<Returned>, mut t: expr.Tree, mut set: Setting) -> Edit fails { expr.Error } {
+    set.spend(target.weight())
+    let e = Edit { params: [], warnings: [], rows: [], deletes, target: target.clone(), joined: .None, path: whole_table(), filter: .None, set: [], generated: [], changed: [], moves: false, finds_first: false, returned: .None, errand: .Merges }
+    let table = target.shape.table
+    e.before = set.guards_for(table, if deletes { .Delete } else { .Update }, .Using, .Changed)?
+    if !deletes {
+        e.give(mut t, mut set, given.clone())?
+        e.target.guards = set.guards_for(table, .Update, .Check, .New)?
+        if reads { e.target.guards.append_move(set.guards_for(table, .Select, .Using, .New)?) }
+    }
+    e.returned = own_copy(returned, mut t)?
+    e
+}
+
+priv fn told_insert(target: Target, into: Into, values: Option<Vec<Option<expr.Bound>>>, reads: bool, returned: Option<Returned>, mut t: expr.Tree, mut set: Setting) -> Add fails { expr.Error } {
+    set.spend(target.weight())
+    let i = Insert { params: [], warnings: [], rows: [], target: target.clone(), source: Query.empty(), columns: [], defaults: [], on_demand: [], filter: .None, reads_itself: false, conflict: .None, returned: .None }
+    if values is .Some(list) { i.add_lists([list.clone()], Vec.filled(list.len(), false), into, mut t, mut set)? } else { i.source.source = .Lists { rows: [[]] } }
+    set.spend(t.spent)
+    i.add_defaults(mut set)?
+    // Whoever has the tree counts it.
+    set.regain(t.spent)
+    i.target.guards = set.guards_for(target.shape.table, .Insert, .Check, .New)?
+    // Only RETURNING shows the new row.
+    if reads && returned.is_some() { i.target.guards.append_move(set.guards_for(target.shape.table, .Select, .Using, .New)?) }
+    let whole = (move i).in_one_row()
+    let row: Vec<expr.Program> = []
+    if std.mem.replace(mut whole.source.source, .Nothing) is .Lists { rows } { for r in move rows { row.append_move(move r) } }
+    whole.returned = own_copy(returned, mut t)?
+    Add { insert: move whole, values: move row }
+}
+
+/// Each change works out RETURNING by itself.
+priv fn own_copy(returned: Option<Returned>, mut t: expr.Tree) -> Option<Returned> fails { expr.Error } {
+    let .Some(r) = returned else { return .None }
+    t.spend(r.weight())?
+    .Some(r.clone())
+}
+
+/// Where the programs find what they read. `others` are the places of the source that they need, which come with each row.
+priv struct Places { others: Vec<expr.Place>, base: u32, marks: u64, width: u32 }
+
+priv fn Places.gather(mut p: Places, q: expr.Program) {
+    let all: Vec<expr.Place> = []
+    q.add_columns(mut all)
+    for x in all { if x.table > 0 && x.table < p.base && !p.others.contains(x) { p.others.push(x) } }
+}
+
+/// The place among `OTHERS`, where the first is the name of what's done.
+priv fn Places.other(p: Places, x: expr.Place) -> u32 { if x.table >= p.base { 0 } else { found_at(p.others, x).column + 1 } }
+
+/// The place after RETURNING's three tables is what `merge_action` gives.
+priv fn Places.is_changed(p: Places, x: expr.Place) -> bool { x.table == 0 || x.table >= p.base && x.table < p.base + 3 }
+
+/// For a program that has the row of the table that changes, as those of an UPDATE do.
+priv fn Places.beside_row(p: Places, x: expr.Place) -> expr.Place {
+    if x.table == 0 { return x }
+    if p.is_changed(x) { expr.Place { table: x.table - p.base + 1, column: x.column } } else { expr.Place { table: OTHERS, column: p.other(x) } }
+}
+
+/// For one that has only the source.
+priv fn Places.alone(p: Places, x: expr.Place) -> expr.Place { expr.Place { table: 0, column: p.other(x) } }
+
+/// For the RETURNING of an INSERT, whose row has the source's values after its own. There's no old row.
+priv fn Places.after_new(p: Places, x: expr.Place) -> expr.Place {
+    if !p.is_changed(x) { return expr.Place { table: 0, column: p.width + p.other(x) } }
+    expr.Place { table: if x.table == p.base + 1 { 1 } else { 0 }, column: x.column }
+}
+
+priv fn Combine.place_all(mut c: Combine, p: Places) {
+    for i in 0..c.whens.len() {
+        let is_alone = c.whens[i].kind is .ByTarget
+        if std.mem.take(mut c.whens[i].condition) is .Some(q) {
+            if is_alone { q.move_columns { x => p.alone(x) } } else { q.move_columns { x => p.beside_row(x) } }
+            c.whens[i].condition = .Some(q)
+        }
+    }
+    for i in 0..c.edits.len() {
+        for k in 0..c.edits[i].set.len() { c.edits[i].set[k].1.move_columns { x => p.beside_row(x) } }
+        if std.mem.take(mut c.edits[i].returned) is .Some(r) {
+            for k in 0..r.values.len() { r.values[k].move_columns { x => p.beside_row(x) } }
+            r.base = 1
+            c.edits[i].returned = .Some(r)
+        }
+    }
+    for i in 0..c.adds.len() {
+        for k in 0..c.adds[i].values.len() { c.adds[i].values[k].move_columns { x => p.alone(x) } }
+        if std.mem.take(mut c.adds[i].insert.returned) is .Some(r) {
+            for k in 0..r.values.len() { r.values[k].move_columns { x => p.after_new(x) } }
+            r.base = 0
+            c.adds[i].insert.returned = .Some(r)
+        }
+    }
+}
+
+/// What its programs ask, but not those of the steps that find its rows.
+priv fn Combine.questions(c: Combine) -> Vec<expr.Question> {
+    let all: Vec<expr.Question> = []
+    add_questions(c.on.inputs(), mut all)
+    for w in c.whens { questions_of(w.condition, mut all) }
+    for e in c.edits { for q in e.questions() { if !all.contains(q) { all.push(q) } } }
+    for a in c.adds {
+        for q in a.values { add_questions(q.inputs(), mut all) }
+        if a.insert.returned is .Some(r) { for q in r.values { add_questions(q.inputs(), mut all) } }
+    }
+    all
+}
+
+fn Combine.has(c: Combine, kind: sql.MergeWhen.Kind) -> bool {
+    for w in c.whens { if w.kind == kind { return true } }
+    false
+}

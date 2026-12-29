@@ -35,6 +35,7 @@ fn Table.rows(t: Table) -> Vec<Put> {
         for k in 0..t.indexes[i].keys.len() { out.push(t.index_key_row(i, k)) }
     }
     for r in t.referrers { out.push(referrer_row(t.id, r)) }
+    out.append_move(t.view_rows())
     for p in t.policies { out.push(t.policy_row(p)) }
     out.append_move(t.type_need_rows())
     out.append_move(t.policy_need_rows())
@@ -82,12 +83,19 @@ fn Change.put_in_place(mut c: Change, old: Table, new: Table, makes: Vec<Task>) 
 fn Change.table_for(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session, n: Name, refusal: str) -> (u32, str) fails { store.Stop, expr.Error } {
     match look_up(mut c.reader, s, mut w, v, x, n)? {
         .Table { id, schema, .. } => (id, schema.clone())
+        .View { .. } => fail detailed(refused("42809", refusal), "This operation is not supported for views.")
         .Index { .. } => fail detailed(refused("42809", refusal), "This operation is not supported for indexes.")
         .Sequence { .. } => fail detailed(refused("42809", refusal), "This operation is not supported for sequences.")
         .System { schema, .. } => fail system_table(schema, n.name)
         .NoSchema => fail refused("3F000", "schema \"${n.schema ?? ""}\" does not exist")
         .Nothing => fail refused_at("42P01", "relation \"${n.shown()}\" does not exist", n.at)
     }
+}
+
+/// The same for what has columns: tables and views.
+fn Change.columns_of(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session, n: Name, refusal: str) -> (u32, str) fails { store.Stop, expr.Error } {
+    if look_up(mut c.reader, s, mut w, v, x, n)? is .View { id, schema, .. } { return (id, schema.clone()) }
+    c.table_for(s, mut w, v, x, n, refusal)?
 }
 
 /// What a name means after ALTER, or nothing if IF EXISTS lets it go.
@@ -101,6 +109,8 @@ fn Change.find_altered(mut c: Change, s: store.Store, mut w: store.Worker, v: st
         .System { schema, .. } => fail system_table(schema, n.name)
         .NoSchema => fail refused_at("3F000", "schema \"${n.schema ?? ""}\" does not exist", n.at)
         .Nothing => fail refused_at("42P01", "relation \"${n.shown()}\" does not exist", n.at)
+        .View { .. } if kind is .View => ()
+        _ if kind is .View => fail refused("42809", "\"${n.name}\" is not a view")
         .Sequence { .. } => ()
         _ => if kind is .Sequence { fail refused("42809", "\"${n.name}\" is not a sequence") }
     }
@@ -141,6 +151,12 @@ fn Change.plan_alter(mut c: Change, s: store.Store, mut w: store.Worker, mut t: 
             let .Some(table) = found else { return }
             if c.awaited.contains(id) { fail c.awaiting(s, mut w, v, id, "ALTER TABLE")? }
             c.alter_table(s, mut w, mut t, v, ast, actions, table, x, counters)?
+        }
+        .View { id, schema, .. } => {
+            if kind is .Index { fail refused("42809", "\"${n.name}\" is not an index") }
+            c.must_own(s, mut w, v, id, "view", n.name)?
+            let .Some(old) = c.hold_table(s, mut w, mut t, v, id, schema)? else { return }
+            c.alter_view(s, mut w, mut t, v, ast, actions, old, x, counters)?
         }
         .Index { id, table, schema, .. } => {
             c.must_own(s, mut w, v, table, "index", n.name)?
@@ -186,6 +202,18 @@ fn Change.alter_index(mut c: Change, s: store.Store, mut w: store.Worker, v: sto
     c.put_in_place(old, new, [])?
 }
 
+/// A view's query is kept as it was read, for the types its columns had then.
+fn Change.check_retyped(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, ast: sql.Ast, actions: sql.List<sql.Action>, old: Table, x: Session) fails { store.Stop, expr.Error } {
+    for i in 0..actions.len {
+        let .SetType { name, .. } = ast.action(ast.item(actions, i)) else { continue }
+        let .Some(place) = old.column(ast.text(name)) else { continue }
+        for view in c.readers_of(s, mut w, v, old.id, .Some(place))? {
+            let shown = c.called(s, mut w, v, x, .View(view))?
+            fail detailed(refused("0A000", "cannot alter type of a column used by a view or rule"), "rule _RETURN on $shown depends on column \"${old.columns[place.to_u64()].name}\"")
+        }
+    }
+}
+
 fn Change.alter_table(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, actions: sql.List<sql.Action>, old: Table, x: Session, counters: Counters) fails { store.Stop, expr.Error } {
     let owned: Vec<Owned> = []
     for (sequence, column, need) in c.reader.needs(s, mut w, v, old.id)? {
@@ -201,6 +229,7 @@ fn Change.alter_table(mut c: Change, s: store.Store, mut w: store.Worker, mut t:
     if !c.know_names(s, mut w, mut t, v, ast, x, mut who)? { return }
     c.hold_enums(s, mut t, old)?
     if c.stale { return }
+    c.check_retyped(s, mut w, v, ast, actions, old, x)?
     know_enums(mut who.env, old)
     c.reader.show_enums(s, mut w, v, x, mut who.env.enums)?
     let done = loop {
@@ -439,6 +468,7 @@ fn Change.plan_dropped(mut c: Change, s: store.Store, mut w: store.Worker, mut t
     let shown = c.shown(s, mut w, v, x, old.id, old.schema, old.name)?
     let leaving = Leaving.new()
     let defaults: std.BTreeMap<u32, Vec<u32>> = std.BTreeMap.new<u32, Vec<u32>>()
+    let k = Cascade.new(Set.new<u32>())
     for d in a.drops {
         let subject = "${d.what} table $shown"
         let also: Vec<Listed> = []
@@ -457,8 +487,16 @@ fn Change.plan_dropped(mut c: Change, s: store.Store, mut w: store.Worker, mut t
                 .Column { place } => also.push(Listed { what: "column ${sql.quoted(old.columns[place].name)} of table $shown", on: subject.clone() })
             }
         }
+        for place in d.columns { c.follow_views(s, mut w, v, old.id, .Some(place), .Column { table: old.id, place }, mut k)? }
+        for rule in d.rules { c.follow_views(s, mut w, v, rule, .None, .Rule { table: old.id, rule }, mut k)? }
+        for id in d.sequences { c.follow_views(s, mut w, v, id, .None, .Sequence(id), mut k)? }
+        also.append_move(c.list_found(s, mut w, v, x, k)?)
+        k.found = []
         c.tell_cascade(also, subject, d.cascade)?
     }
+    for view in k.views { c.lock(s, mut t, view, .Alone)? }
+    if c.stale { return }
+    c.drop_views(s, mut w, v, k)?
     for (table, rule) in a.untold { note_rule(mut leaving.told, table, rule) }
     for (table, _) in defaults.entries_cloned() { c.lock(s, mut t, table, .Alone)? }
     for id in a.sequences { c.lock(s, mut t, id, .Alone)? }
@@ -484,6 +522,7 @@ fn Change.plan_rename(mut c: Change, s: store.Store, mut w: store.Worker, mut t:
     if what is .Object(_) { return c.rename_relation(s, mut w, mut t, v, it, n.name, to)? }
     let (id, schema) = match it {
         .Table { id, schema, .. } => (id, schema)
+        .View { id, schema, .. } => (id, schema)
         .Index { .. } | .Sequence { .. } if what is .Policy { .. } => fail refused("42809", "\"${n.name}\" is not a table")
         .Index { .. } if what is .Column { .. } => fail unsupported("renaming an index's column", 0)
         .Index { .. } => fail refused("42704", "index \"${n.name}\" has no constraints")
@@ -539,6 +578,10 @@ fn Change.rename_relation(mut c: Change, s: store.Store, mut w: store.Worker, mu
             c.must_own(s, mut w, v, id, "table", from)?
             (id, home, schema.clone())
         }
+        .View { id, schema_id: home, schema, .. } => {
+            c.must_own(s, mut w, v, id, "view", from)?
+            (id, home, schema.clone())
+        }
         .Index { table, schema_id: home, schema, .. } => {
             c.must_own(s, mut w, v, table, "index", from)?
             (table, home, schema.clone())
@@ -584,9 +627,10 @@ fn Change.plan_set_schema(mut c: Change, s: store.Store, mut w: store.Worker, mu
     let n = name_of(ast, name, x, true)?
     let .Some(it) = c.find_altered(s, mut w, v, x, n, kind, if_exists)? else { return }
     if it is .Index { .. } { fail hinted(refused("42809", "cannot change schema of index \"${n.name}\""), "Change the schema of the table instead.") }
+    if it is .View { id, .. } { c.must_own(s, mut w, v, id, "view", n.name)? }
     if it is .Table { id, .. } { c.must_own(s, mut w, v, id, "table", n.name)? }
     if it is .Sequence { id, .. } { c.must_own(s, mut w, v, id, "sequence", n.name)? }
-    let table: Option<Table> = if it is .Table { id, schema: home, .. } { c.hold_table(s, mut w, mut t, v, id, home)? } else { .None }
+    let table: Option<Table> = if it is .Table { id, schema: home, .. } | .View { id, schema: home, .. } { c.hold_table(s, mut w, mut t, v, id, home)? } else { .None }
     if it is .Sequence { id, .. } { c.lock(s, mut t, id, .Alone)? }
     if c.stale { return }
     if is_system_schema(schema) { fail refused("0A000", "cannot move objects into or out of schema $schema") }
@@ -645,6 +689,7 @@ fn Change.rename_schema(mut c: Change, s: store.Store, mut w: store.Worker, mut 
     c.lock(s, mut t, id, .Alone)?
     if c.stale { return }
     let tables = c.reader.tables(s, mut w, v, id)?
+    tables.append_move(c.reader.views(s, mut w, v, id)?)
     for (table, _) in tables { c.lock(s, mut t, table, .Alone)? }
     let kinds = c.reader.types_in(s, mut w, v, id)?
     for (of, _) in kinds { c.lock(s, mut t, of, .Alone)? }

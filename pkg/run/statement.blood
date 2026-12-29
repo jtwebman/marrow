@@ -2,7 +2,7 @@
 namespace run
 
 /// A statement that's checked against the tables as some snapshot shows them.
-pub enum Plan { Query(Query), Insert(Insert), Edit(Edit) }
+pub enum Plan { Query(Query), Insert(Insert), Edit(Edit), Combine(Combine) }
 
 /// The tables that a statement names, for whoever looks them up.
 pub struct Names {
@@ -14,6 +14,13 @@ pub struct Names {
     pub sources: Vec<sql.Id<sql.From>>
     /// Those of them whose rows it locks.
     pub locked: Vec<sql.Id<sql.From>>
+}
+
+/// All that it changes.
+fn Names.changes(x: Names) -> Vec<sql.Id<sql.From>> {
+    let out = x.changed.clone()
+    if x.target is .Some(id) { out.push(id) }
+    out
 }
 
 /// How the statement must hold a table for what it does there, if reading isn't all.
@@ -33,6 +40,7 @@ pub fn names_in(ast: sql.Ast, stmt: sql.Id<sql.Stmt>) -> Names fails { expr.Erro
         .Insert { insert } => .Some(ast.insert(insert).into)
         .Update(u) => .Some(u.table)
         .Delete(d) => .Some(d.table)
+        .Merge { merge } => .Some(ast.merge(merge).table)
         .Copy(c) => {
             check_copy(ast, c)?
             if c.query is .Some(query) { return names_in(ast, query)? }
@@ -52,23 +60,6 @@ priv fn without(all: [sql.Id<sql.From>], one: sql.Id<sql.From>) -> Vec<sql.Id<sq
     out
 }
 
-/// A table that a statement reads, as it was found.
-pub struct Found { pub at: sql.Id<sql.From>, pub table: Result<catalog.Table, expr.Error>, pub rows: catalog.Rows = .Unknown }
-
-/// The tables that a statement reads, in the order they're written.
-pub struct Sources {
-    pub all: Vec<Found> = []
-    /// Which rows of the table that the statement changes are there.
-    pub target_rows: catalog.Rows = .Unknown
-    pub who: catalog.Session = catalog.Session.new("", "", types.Env.new(0, types.Zone.utc()))
-    priv weight: u64 = 0
-}
-
-fn Sources.add(mut x: Sources, at: sql.Id<sql.From>, move table: Result<catalog.Table, expr.Error>, move rows: catalog.Rows) {
-    if table is .Ok(t) { x.weight += t.weight() + rows.weight() }
-    x.all.push(Found { at, table: move table, rows })
-}
-
 /// What a statement is checked with.
 struct Setting {
     params: expr.Params
@@ -84,18 +75,26 @@ struct Setting {
     /// The one that it changes, if it can read that.
     target: Option<Shape>
     target_rows: catalog.Rows
+    /// What views say that columns of it get which an INSERT doesn't give.
+    presets: Vec<(u32, expr.Program)> = []
     /// Indexes that the statement's snapshot is too old for.
     blind: Vec<u32>
 }
 
-fn Setting.new(sources: Sources, params: expr.Params, env: types.Env, blind: [u32]) -> Setting fails { expr.Error } {
+fn Setting.new(sources: catalog.Sources, params: expr.Params, env: types.Env, blind: [u32]) -> Setting fails { expr.Error } {
     let set = Setting { params: params.clone(), env: env.clone(), named: [], shapes: [], rows: sources.all.map { x => x.rows.clone() }, systems: [], who: sources.who.clone(), target: .None, target_rows: .Unknown, blind: blind.to_vec() }
     // Names for the binder and shapes for the steps, twice each.
     if 4 * sources.weight > env.most { fail expr.out_of_memory() }
     set.spend(4 * sources.weight)
     for x in sources.all {
+        if x.table is .Ok(t) && x.view.is_some() {
+            set.named.push(expr.NamedTable { at: x.at, home: x.home, found: .Ok(x.named(t)), view: x.view })
+            set.shapes.push(.None)
+            set.systems.push(.None)
+            continue
+        }
         if x.table is .Ok(t) && t.is_system() {
-            set.named.push(expr.NamedTable { at: x.at, found: .Ok(t.named(.None)) })
+            set.named.push(expr.NamedTable { at: x.at, home: x.home, found: .Ok(x.named(t)) })
             set.shapes.push(.None)
             set.systems.push(.Some(t.clone()))
             continue
@@ -104,11 +103,11 @@ fn Setting.new(sources: Sources, params: expr.Params, env: types.Env, blind: [u3
         let shape: Result<Shape, expr.Error> = match x.table { .Ok(t) => try Shape.new(t), .Err(e) => .Err(e.clone()) }
         match shape {
             .Ok(found) => {
-                set.named.push(expr.NamedTable { at: x.at, found: .Ok(found.table.named(.None)) })
+                set.named.push(expr.NamedTable { at: x.at, home: x.home, found: .Ok(x.named(found.table)) })
                 set.shapes.push(.Some(found))
             }
             .Err(e) => {
-                set.named.push(expr.NamedTable { at: x.at, found: .Err(e) })
+                set.named.push(expr.NamedTable { at: x.at, home: x.home, found: .Err(e) })
                 set.shapes.push(.None)
             }
         }
@@ -123,6 +122,11 @@ fn Setting.regain(mut set: Setting, bytes: u64) { set.env.most += bytes }
 
 /// What gives a column its default.
 fn Setting.default_of(mut set: Setting, t: catalog.Table, column: u64) -> Option<expr.Program> fails { expr.Error } {
+    for (c, p) in set.presets {
+        if c.to_u64() != column { continue }
+        set.spend(p.weight())
+        return .Some(p.clone())
+    }
     let p = t.default_program(column, set.env.most)?
     if p is .Some(x) { set.spend(x.weight()) }
     p
@@ -147,43 +151,48 @@ fn Setting.shape(set: Setting, origin: expr.Origin) -> Option<Shape> {
 /// Call this once the target is known, before the others are looked up: Postgres finds these mistakes first.
 pub fn check_target(ast: sql.Ast, stmt: sql.Id<sql.Stmt>, target: catalog.Table) fails { expr.Error } {
     if target.is_system() { fail refused("42501", "permission denied: \"${target.name}\" is a system catalog") }
+    if target.query.is_some() && ast.stmt(stmt) is .Copy(c) && c.query.is_none() && c.into { fail refused("42809", "cannot copy to view \"${target.name}\"") }
     match ast.stmt(stmt) {
-        .Insert { insert } => { let _ = insert_columns(ast, ast.insert(insert), target)? }
+        .Insert { insert } => { let _ = insert_columns(ast, ast.insert(insert).columns, target)? }
         .Copy(c) => if c.query is .Some(query) { check_target(ast, query, target)? }
         _ => ()
     }
 }
 
 /// Checks a statement, and says what whoever runs it needs. `target` and `sources` are the tables that `names_in` told about. It doesn't read the indexes in `blind`.
-pub fn plan(ast: sql.Ast, stmt: sql.Id<sql.Stmt>, target: Option<catalog.Table>, sources: Sources, params: expr.Params, env: types.Env, blind: [u32]) -> (Plan, Vec<Need>) fails { expr.Error } {
+pub fn plan(ast: sql.Ast, stmt: sql.Id<sql.Stmt>, target: Option<catalog.Table>, sources: catalog.Sources, params: expr.Params, env: types.Env, blind: [u32]) -> (Plan, Vec<Need>) fails { expr.Error } {
     let set = Setting.new(sources, params, env, blind)?
     // Those of the binder: an INSERT takes from `set` while it's checked.
     let own = set.env.clone()
-    let b = expr.Binder.new(ast, expr.Scope {}, params, own)
+    let b = expr.Binder.over(ast, sources.views, expr.Scope {}, params, own)
     b.know(std.mem.take(mut set.named))
     let checked = check_parts(mut b, ast, stmt, sources, mut set)?
     let main: CheckedStatement = if ast.stmt(stmt) is .Select { select } { .Query { query: b.main_query(select, true)? } } else {
         let .Some(t) = target else { fail unsupported("this statement", 0) }
-        check_change(mut b, ast, stmt, Shape.new(t)?, sources.target_rows, mut set)?
+        let .Some(at) = ast.target_of(stmt) else { fail unsupported("this statement", 0) }
+        check_change(mut b, ast, stmt, aim_of(ast, stmt, at, t, sources.target_rows, sources, mut set)?)?
     }
-    let changes: Vec<Need> = []
-    for x in checked { if x.statement.need() is .Some(n) { changes.push(n.clone()) } }
-    if main.need() is .Some(n) { changes.push(n.clone()) }
-    let needs = needs_of(move changes, ast, stmt, sources, b.read)
+    let (changes, alone): (Vec<Need>, Vec<u64>) = ([], [])
+    for x in checked { x.statement.add_needs(b.read, mut changes, mut alone) }
+    main.add_needs(b.read, mut changes, mut alone)
+    let needs = needs_of(move changes, alone, ast, stmt, sources, b.read)
     let warnings = b.warnings.clone()
     let t = (move b).finish()?
+    let rows = std.mem.take(mut t.shapes)
+    t.spend(weight_of_rows(rows))?
     let parts = compile_parts(move checked, mut t, ast, sources, mut set)?
     let p = (move main).compile(mut t, ast, sources, mut set)?
     p.collect_shelves(move parts, t.shelf_count)
-    p.set_warnings(move warnings)
+    p.set_notes(move warnings, move rows)
     (p, needs)
 }
 
-priv fn Plan.set_warnings(mut p: Plan, move all: Vec<str>) {
+priv fn Plan.set_notes(mut p: Plan, move all: Vec<str>, move rows: Vec<types.RowShape>) {
     p = match std.mem.replace(mut p, .Query(Query.empty())) {
-        .Query(q) => .Query(Query { warnings: all, ..q })
-        .Insert(i) => .Insert(Insert { warnings: all, ..i })
-        .Edit(e) => .Edit(Edit { warnings: all, ..e })
+        .Query(q) => .Query(Query { warnings: all, rows, ..q })
+        .Insert(i) => .Insert(Insert { warnings: all, rows, ..i })
+        .Edit(e) => .Edit(Edit { warnings: all, rows, ..e })
+        .Combine(c) => .Combine(Combine { warnings: all, rows, ..c })
     }
 }
 
@@ -192,6 +201,7 @@ pub fn Plan.params(p: Plan) -> [types.Type] {
         .Query(q) => q.params
         .Insert(i) => i.params
         .Edit(e) => e.params
+        .Combine(c) => c.params
     }
 }
 
@@ -200,7 +210,23 @@ pub fn Plan.warnings(p: Plan) -> [str] {
         .Query(q) => q.warnings
         .Insert(i) => i.warnings
         .Edit(e) => e.warnings
+        .Combine(c) => c.warnings
     }
+}
+
+fn Plan.rows(p: Plan) -> [types.RowShape] {
+    match p {
+        .Query(q) => q.rows
+        .Insert(i) => i.rows
+        .Edit(e) => e.rows
+        .Combine(c) => c.rows
+    }
+}
+
+fn weight_of_rows(all: [types.RowShape]) -> u64 {
+    let sum: u64 = 0
+    for x in all { sum += x.weight() }
+    sum
 }
 
 /// What a plan may take while it's made, without asking: only one is made at a time.
@@ -212,6 +238,7 @@ pub fn Plan.outputs(p: Plan) -> Vec<Output> {
         .Query(q) => q.outputs.clone()
         .Insert(i) => if i.returned is .Some(r) { r.outputs.clone() } else { [] }
         .Edit(e) => if e.returned is .Some(r) { r.outputs.clone() } else { [] }
+        .Combine(c) => c.outputs.clone() ?? []
     }
 }
 
@@ -221,11 +248,12 @@ pub fn Plan.gives_rows(p: Plan) -> bool {
         .Query(_) => true
         .Insert(i) => i.returned.is_some()
         .Edit(e) => e.returned.is_some()
+        .Combine(c) => c.outputs.is_some()
     }
 }
 
-/// A plan at work. It has just the one of the three that suits the plan: making all of them would cost every lookup.
-pub struct Run { reader: Vec<Reader>, inserter: Vec<Inserter>, editor: Vec<Editor>, x: With, purse: Purse, shelves: Shelves, locks_rows: bool, before: Option<u32>, has_begun: bool, is_over: bool, count: u64 }
+/// A plan at work. It has just the one of the four that suits the plan: making all of them would cost every lookup.
+pub struct Run { reader: Vec<Reader>, inserter: Vec<Inserter>, editor: Vec<Editor>, combiner: Vec<Combiner>, x: With, purse: Purse, shelves: Shelves, locks_rows: bool, before: Option<u32>, has_begun: bool, is_over: bool, count: u64 }
 
 pub enum Outcome {
     /// `out` has rows. There may be more.
@@ -245,16 +273,18 @@ pub enum Outcome {
 pub fn Run.new(p: Plan, move x: With) -> Run fails { expr.Error } {
     let want = p.params().len()
     if x.params.len() != want { fail refused("08P01", "the statement needs $want parameters, but got ${x.params.len()}") }
+    if !p.rows().is_empty() { x.env.shapes = p.rows().to_vec() }
     let shelves = p.shelves().len
     // Each shelf has as much as the rest of the statement.
     x.most_memory /= shelves + 1
-    let r = Run { reader: [], inserter: [], editor: [], purse: Purse.new(x.most_memory), x, shelves: Shelves.new(shelves), locks_rows: false, before: .None, has_begun: false, is_over: false, count: 0 }
+    let r = Run { reader: [], inserter: [], editor: [], combiner: [], purse: Purse.new(x.most_memory), x, shelves: Shelves.new(shelves), locks_rows: false, before: .None, has_begun: false, is_over: false, count: 0 }
     // What its queries give has the other half.
     if p.asks_while_changing() { r.purse.most /= 2 }
     match p {
         .Query(_) => r.reader.push(Reader.new())
         .Insert(i) => r.inserter.push(Inserter.new(i, r.x, r.purse.most))
         .Edit(e) => r.editor.push(Editor.new(e, r.x, mut r.purse))
+        .Combine(c) => r.combiner.push(Combiner.new(c, r.x, mut r.purse))
     }
     r
 }
@@ -278,11 +308,12 @@ fn Plan.asks_while_changing(p: Plan) -> bool {
         .Query(_) => false
         .Insert(i) => i.returned is .Some(r) && !r.asks.is_empty() || i.conflict is .Some(c) && c.view().edit is .Some(e) && !e.asks.is_empty()
         .Edit(e) => !e.asks.is_empty()
+        .Combine(c) => !c.asks.is_empty()
     }
 }
 
 /// Whether it must tell its own changes from those that the transaction made before.
-priv fn Plan.needs_step(p: Plan) -> bool { p.has_parts() || p.asks_while_changing() || p is .Insert(i) && i.conflict is .Some(c) && c.view().edit.is_some() }
+priv fn Plan.needs_step(p: Plan) -> bool { p.has_parts() || p.asks_while_changing() || p is .Combine(_) || p is .Insert(i) && i.conflict is .Some(c) && c.view().edit.is_some() }
 
 /// Goes on until `out` is full, it's done or it can't. The same plan must be given every time. Only a statement that
 /// changes rows uses the transaction.
@@ -311,7 +342,7 @@ priv fn Run.attempt(mut r: Run, s: store.Store, mut w: store.Worker, mut t: stor
 /// Where a row breaks a rule, only the rule is known. The table is the one that changes, unless a part of the statement told
 /// its own.
 fn about_table(p: Plan, move about: Vec<expr.About>) -> Vec<expr.About> {
-    let t = match p { .Query(_) => return about, .Insert(i) => i.target.shape.table, .Edit(e) => e.target.shape.table }
+    let t = match p { .Query(_) => return about, .Insert(i) => i.target.shape.table, .Edit(e) => e.target.shape.table, .Combine(c) => c.target.shape.table }
     for i in 0..about.len() {
         if !about[i].table.is_empty() { continue }
         about[i].schema = t.schema.clone()
@@ -374,6 +405,11 @@ priv fn Run.go_on(mut r: Run, s: store.Store, mut w: store.Worker, mut t: store.
             r.count = r.editor[0].done
             more
         }
+        .Combine(c) => {
+            let more = r.combiner[0].step(s, mut w, mut t, sight, c.shelves, mut r.shelves, c, r.x, numbers, mut b, mut r.purse, mut out)?
+            r.count = r.combiner[0].done
+            more
+        }
     }
 }
 
@@ -393,6 +429,7 @@ pub fn Run.close(mut r: Run, s: store.Store) {
     for i in 0..r.reader.len() { r.reader[i].close(s, mut r.purse) }
     for i in 0..r.inserter.len() { r.inserter[i].close(s, mut r.purse) }
     for i in 0..r.editor.len() { r.editor[i].close(s, mut r.purse) }
+    for i in 0..r.combiner.len() { r.combiner[i].close(s, mut r.purse) }
     r.shelves.close(s)
     r.purse.close(s)
 }

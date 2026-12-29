@@ -6,7 +6,7 @@ Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their 
 ## Current state (2026-12-28)
 - Works: storage with crash safety, transactions with history, backups, SQL on several tables (joins, grouping, queries in queries, `UNION`, `WITH` and `WITH RECURSIVE`), numbers that count up, generated columns, text in the order of a language, dates, arrays, JSON, `COPY`, dump and load, the library, the shell, and a server that `psql` and the drivers and ORMs under `compat/` can use. Tested on Windows, Linux (x86-64 and ARM) and a Mac. The Mac's Docker is off, so ARM Linux wasn't in the last runs.
 - Next: step 6 (wider SQL) before connections and speed (step 5), the user's call.
-- 0.0.1 is out. For 0.0.2 so far: S2-8c (small files), S4-1f (memory of computed values), S6-2 (`GROUP BY`), S6-3 and S6-3c (queries in queries, `WITH`), S6-8 (sequences), S0-C (our own Blood) and most of S0-B. Also S6-4 (indexes). Also S4-3c (system tables). On branches: the rest of S6-2, S6-3b, and S4-3i (regular expressions).
+- 0.0.1 is out. For 0.2.0 so far: S2-8c (small files), S4-1f (memory of computed values), S6-2 (`GROUP BY`), S6-3 and S6-3c (queries in queries, `WITH`), S6-8 (sequences), S0-C (our own Blood) and most of S0-B. Also S6-4 (indexes). Also S4-3c (system tables). On branches: the rest of S6-2, S6-3b, and S4-3i (regular expressions).
 
 ## What comes first
 The user's test (2026-12-27): why does anyone have a database, what do they build with it, and what would most software engineers expect? So the order isn't Postgres's list of features but what an ordinary app needs. Take the first one here whose `deps` are done; after these, the order below.
@@ -25,10 +25,17 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 - status: done
 - deps: S0-E, S2-8d, S4-1g, S4-1h, S6-1, S6-8c, S6-10, S6-10a, S6-10b
 - note: the user's call (2026-12-27): a first release that people can install and try in development. A pre-release, because the file format still changes.
-- scope (2026-12-27): S2-8c (small files), S4-1f (memory of computed values), S6-4 (indexes) and S4-3i (regular expressions) go into 0.0.2, so that people can start trying it. The release notes say what that means for them.
+- scope (2026-12-27): S2-8c (small files), S4-1f (memory of computed values), S6-4 (indexes) and S4-3i (regular expressions) go into the release after it, 0.2.0, so that people can start trying it. The release notes say what that means for them.
 - do: programs for Windows (x86-64), Macs (ARM) and Linux (x86-64), built and tested on our own machines (the user's call, 2026-12-27: nothing runs on GitHub for now), with checksums. `curl .. | sh` for Macs and Linux, `irm .. | iex` for Windows, without administrator rights. The README says how to start, what works, what doesn't, and how to report a problem.
 - done when: the full set passes on all four systems, both installers are tried on a clean system, and `psql` works against what they install.
 - note: released on 2026-12-27: https://github.com/jtwebman/marrow/releases/tag/v0.0.1. `docs/building.md` says how. All 792 tests passed on Windows, Linux (x86-64 and ARM) and a Mac, and the published files were installed and used on each.
+
+### S0-I Release 0.2.0
+- status: doing
+- deps: S0-D
+- note: the user's call (2026-12-28): get everything we have into `main`, then get all tests passing, then release 0.2.0. So no new features until it's out. TLS (S6-13e) and moving to Blood's `dev` branch come right after it.
+- do: 1. merge `next`, `systables`, `views`, `view-changes`, domains and what else is finished, with quick tests. 2. Then, on one commit of `main` and one Blood: the full set on Windows, Linux and the Mac (ARM Linux if its Docker is on), long fuzzing and crash runs, the data race check, every `KIND` of `scripts/sql-diff.sh` and the other comparisons, and every driver and ORM under `compat/`. 3. Fix what that finds, and run again what a fix touches. 4. Write `docs/releases/0.2.0.md`, the README and the site, and build as in `docs/building.md`.
+- done when: all of that passes on the commit that's released, the installers are tried on clean systems, and the release says how many steps each driver and ORM passes.
 
 ### S0-H The Windows installer waits for other programs
 - status: todo
@@ -424,6 +431,12 @@ None right now.
 - deps: none
 - note: a recursion that changes more than 256 places has them cut short, and Blood then took a value that owns all it holds for something borrowed. Fixed in our fork with a test (`own-truncated-owned-writes`), and told on anomalyco/blood#8553, where someone else had met it. Groups fetch their own rows again, as first written.
 
+### S0-J Reading through what a call returned copies nothing
+- status: doing
+- deps: S0-C
+- do: in Blood, `rows(x)[i] == "y"`, `rows(x)[i].name.len()` and `whole(r).name.len()` each copied the whole text, and `.clone()` of one copied it twice, on 0.0.26 too. Our branch `lend-through-calls` lends them instead. Left: a list inside what the call returned (`whole(r).cells[0].len()`), where nothing proves yet that the list stays as it is between fetching the element and its use.
+- done when: none of these copies, reads that need their copy still have it, both are tested in Blood's suite, there's an issue with the diff, the fix is on the fork's `marrow` branch, and Marrow's queries are measured before and after.
+
 ### S0-B Fix what we worked around in Blood
 - status: todo
 - deps: S0-C
@@ -449,7 +462,10 @@ None right now.
 - done when: random patterns and texts match stock, stock's own regression patterns pass, and the parser and the matcher have fuzz tests.
 
 ### S4-3j Formatting numbers and dates
-- status: todo
+- status: doing
+- landed 2026-12-28: all four, with every pattern of the manual. How it works: `docs/queries.md`. `scripts/expr-diff.sh SEED COUNT patterns` compares random patterns, values and texts with stock, and every unit of `extract`, `date_part` and `date_trunc`, which only lacked `timetz` (S6-10f). That found a wrong answer, now fixed: `extract(ms from time '00:00:10')` was `1.000`.
+- to know: `types.Pattern` gives the pieces of a pattern one by one and keeps none. `types.pattern_room` says how much memory an answer takes. `.Pattern` in `types.Error` has a detail and a hint.
+- left: the full set, before it's `done`.
 - deps: S4-3h
 - do: `to_char`, `to_number`, `to_timestamp` and `to_date` with every pattern in the manual (9.8). `extract`, `date_part` and `date_trunc` come here too.
 - done when: random patterns and values match stock, and the pattern reader has a fuzz test.
@@ -592,7 +608,7 @@ Before step 5, because everything should work before we test connections and spe
 - deps: S6-3
 - do: `IN`, `EXISTS` and `NOT IN` as joins when nothing is found by key: today each row reads the whole table. Conditions go into queries in `FROM` that lock rows: Postgres then locks only the rows that meet them (the table of differences in `docs/queries.md` has it). Into others they go since S6-4b. An outer join becomes a plain one if an `EXISTS` in the `WHERE` drops the rows with nulls: then `FOR UPDATE` works on it too. Rows with big values are copied less on their way through `LATERAL` and queries in `FROM`. `(a, b) IN (SELECT ..)` compares each row with every row of the query (`Kind.Each` with `others`), even if the query needs nothing from outside: 10,000 with 10,000 are 100 million comparisons. Then aggregates of the query around.
 - landed: `EXISTS`, `IN`, `NOT IN` and the like in a `WHERE`, also of `UPDATE` and `DELETE`, are joins of their own kind (`pkg/expr/semi.blood`, `pkg/run/semi.blood`; how: "`EXISTS`, `IN` and their opposites as joins" in `docs/queries.md`). Two tables of a million rows without an index, on a busy machine: 5 to 7 seconds for the join, 7 to 10 for `EXISTS`, 5 to 7 for `NOT IN`; stock takes about 0.9 for each of them. An `EXISTS` or `IN` that drops an outer join's rows with nulls makes it a plain one, also for `FOR UPDATE`, through queries in `FROM` too. `(a, b) IN (SELECT ..)` is joined like one column, and `NOT IN` with columns that may be null takes up to three joins; where it can't be a join, the rows are looked up in order.
-- left: rows with big values (with S6-3i), conditions into queries that lock rows, aggregates of the query around. An `IN` below an `OR` or among the outputs keeps what the query gives in memory, and fails with `53200` if that's too much.
+- left: the full set of tests. Rows with big values landed with S6-3i, and the rest has tasks of its own: S6-3j, S6-3k and S6-3l.
 - done when: `EXISTS` over two tables of a million rows without an index takes about as long as the join.
 
 ### S6-3b Functions that give rows
@@ -619,18 +635,53 @@ Before step 5, because everything should work before we test connections and spe
 - done when: random documents and column definitions give the same rows as stock, and hostile documents are fuzzed.
 
 ### S6-3h Whole rows as values
-- status: doing
-- landed 2026-12-28, part 1: rows compared field by field (`pkg/expr/bind_row.blood`): `=`, `<`, `IN`, `BETWEEN`, `IS NULL`, `IS DISTINCT FROM`, and with a query's rows. `(a, b) < ($1, $2)` is a range of an index on `(a, b)`: a `Test` that `follows` narrows the one before it (`pkg/run/span.blood`). `KIND=composite scripts/sql-diff.sh` asks random ones. A row beside something that isn't written as a row is still refused, and so are rows in rows.
+- status: done
+- landed 2026-12-28, part 1: rows compared field by field (`pkg/expr/bind_row.blood`): `=`, `<`, `IN`, `BETWEEN`, `IS NULL`, `IS DISTINCT FROM`, and with a query's rows. `(a, b) < ($1, $2)` is a range of an index on `(a, b)`: a `Test` that `follows` narrows the one before it (`pkg/run/span.blood`). `KIND=composite scripts/sql-diff.sh` asks random ones.
+- landed 2026-12-28, part 2: rows are values (`types.Value.Row`). `ROW(..)`, `SELECT t FROM t`, `(t).a`, `(t).*`, `count(t)`, `array_agg(t)`, `row_to_json(t)`, `json_agg(t)`, `to_jsonb(t)`, `json_each(..)` among the outputs, rows in rows and in arrays, sorting, grouping and joining by them, `t IS NULL`, and their text and binary forms. How it works and what differs from stock: `docs/queries.md`, "Rows as values". `KIND=whole scripts/sql-diff.sh` asks random ones.
+- to know: a row's type is `.Record(n)`, whose `n` counts in the plan's `rows` (`types.RowShape`), so it means nothing outside its plan. The whole row of a table is made where it's used from the columns that are asked for; whether an outer join found one is the column `PRESENT` (`pkg/expr/bind_whole.blood`).
+- left: S6-3m.
 - deps: S6-3b
 - do: a type for rows: `SELECT json_each(d)`, `(json_each(d)).key`, `SELECT t FROM t`, `row_to_json(t)`, `json_agg(t)`, `count(t)`, `ROW(1, 2)`, comparing them, and how they're written as text and in binary.
 - done when: random queries with them give the same as stock.
 
-### S6-3i Long values that a join hands on
+### S6-3m What's left of rows as values
 - status: todo
+- deps: S6-3h
+- do: whole rows of `old` and `new` in `RETURNING`, `name(t)` as another way to write `t.name`, `UNION` and `CASE` of rows whose fields have different types, sorting rows by another collation, rows made in definitions (`Part.is_kept`: their shapes must be numbered with the statement's, and dumps must write them), and the whole row of a full join that's inside another outer join. Each gets `0A000` or, for `name(t)`, `42883` until then. Columns that hold rows need types that people make (`CREATE TYPE .. AS (..)`), so they aren't part of this.
+- done when: `KIND=whole` asks for them too and gives the same as stock.
+
+### S6-3n A query mustn't fail because there was more memory
+- status: todo
+- do: with 13 MB, `select table_name, column_name, is_updatable from information_schema.columns ..` after the statements of `THROUGH_CHANGED` (`pkg/marrow/through_tests.blood`) fails with `53200`, but works with 2 to 18 KB less. So something takes more where there's more, and doesn't give it back when the rest needs it. It needs about 1.8 MB beside 11.8 MB that are taken already. Find what takes it, and why a query about a few system tables needs that much.
+- done when: a test takes away a little more memory each time, and once a query fails it keeps failing.
+
+### S6-3i Long values that a join hands on
+- status: doing
 - deps: S6-1
+- landed (2026-12-28): a program reads long values where they are, and a join, a function in `FROM` or `LATERAL` hands one on once for each batch (`docs/queries.md`, "Big values"). In the Linux box, two rounds of one run, with others at work: 25 ms without `cardinality(a)` and 34 to 40 with it; stock 30 and 1,768 to 2,879.
+- open: "the same memory" doesn't hold to the letter. Each step that has the row at hand holds a copy, however many rows there are: 0.6 MB more than without `cardinality(a)` for an array of 300 KB, and up to 1.6 with a join. Less needs values that several rows can share, or working out before the join what needs one side only.
 - found (2026-12-28): `SELECT id, cardinality(a) FROM t, unnest(a) x` copies the whole array for each of its elements: 20,000 texts of 100 bytes didn't end within 30 seconds. Every join does that with a long value of either side that's asked for after it. The memory is counted and others get their turn, but it's slow.
 - do: hand on long values without a copy, or work out before the join what only needs one side.
 - done when: the query above takes about as long as without `cardinality(a)`, with the same memory.
+
+### S6-3j An `IN` that can't be a join, over many rows
+- status: todo
+- deps: S6-3e
+- found (2026-12-28): below an `OR`, or among the outputs, `x IN (SELECT ..)` keeps all that the query gives in memory, as an array that's put in order (`Machine.look_through` and `order_rows`, `pkg/expr/machine.blood`), and fails with `53200` if that's too much. In the Linux box with the settings it has by default, `SELECT count(*) FROM a WHERE id < 0 OR k IN (SELECT k FROM b)` failed for a million rows, and `(k, id) IN (SELECT k, id FROM b WHERE id < 200000)` for 200,000. It says so within half a second, and nothing is wrong afterwards, but stock answers. Rows of 300 bytes in the query take about 2 KB of memory each.
+- do: work the condition out in a join that keeps every left row and says whether it matched (a mark), with the nulls of `IN` and `NOT IN`, so that it's hashed and goes to the temporary file like any other. The `OR` then reads the mark. For outputs too. What's left in memory should take about what its values do.
+- done when: both queries above answer in about the time of the same `IN` without `OR`, within a join's memory, and random ones give the same rows as stock.
+
+### S6-3k Conditions into queries that lock rows
+- status: todo
+- deps: S6-3e
+- do: a condition around a query in `FROM` goes into it also if it locks rows, as in Postgres, which then locks only the rows that meet it (the table of differences in `docs/queries.md` has it). It can make an outer join in there a plain one too: today `FOR UPDATE` of a query over one with `ORDER BY` and a left join is refused with `0A000` where stock isn't (`KIND=locks scripts/sql-diff.sh 31 600`, the one that differs).
+- done when: random queries with several clients lock the same rows as stock, and its row in the table of differences is gone.
+
+### S6-3l Aggregates and the query around them
+- status: todo
+- deps: S6-3e
+- do: what S6-3e left over: queries in expressions whose aggregates belong to the query around them (`SELECT (SELECT sum(t.a)) FROM t`).
+- done when: random ones give the same as stock.
 
 ### S6-4 Indexes that aren't unique
 - status: done
@@ -677,16 +728,20 @@ Before step 5, because everything should work before we test connections and spe
 - note: `DO UPDATE` locks the row and then changes it, which makes two versions of each. That's for the speed tasks. Under repeatable read `DO NOTHING` waits for a row that's only locked, because how new it is only shows in the version before the lock, and a row that was locked after the snapshot gives `40001`. S2-10 ended both.
 
 ### S6-6c `ON CONFLICT DO SELECT`
-- status: todo
+- status: doing
 - deps: S6-6, S2-10
 - do: new in Postgres 19: gives back the row that's in the way, with `FOR UPDATE` and its kin if asked, and `WHERE`. It's refused with `0A000` until then.
 - done when: random statements give the same as stock, also while others change the same rows.
+- note: `pkg/run/peek.blood` reads the index and the row with one new snapshot, and locks with the `Claim` of `FOR UPDATE`; the `Editor` then does `WHERE` and `RETURNING` (`Errand.Selects`). `scripts/select_scripts.py` has the scripts. `docs/queries.md` has the rest under "`ON CONFLICT`".
+- note: waits for the same fix of Blood as S6-6d. Still to run then: `KIND=selects scripts/sql-diff.sh` through a real server.
 
-### S6-6b `MERGE`
-- status: todo
+### S6-6d `MERGE`
+- status: doing
 - deps: S6-6
 - do: `MERGE` with all its actions, `BY SOURCE` and `BY TARGET`, and `RETURNING merge_action()`.
 - done when: random statements give the same as stock, also while others change the same rows.
+- note: `pkg/expr/combined.blood` reads it, `pkg/run/combine.blood` plans it and `pkg/run/combiner.blood` runs it, with the `Editor` and `Inserter` of the other changes. Whole rows of `old` and `new` in `RETURNING` are still `0A000`, as everywhere. `docs/queries.md` has the rest under "`MERGE`".
+- note: waits for Blood to compile types nested deeper than 64: with `MERGE`, `pkg/front`, `pkg/session`'s tests and `apps/sql_diff` are refused. Still to run then: `KIND=merge scripts/sql-diff.sh`, `apps/sql_diff/change_tests.blood` (crashes), the tests of `pkg/session` and `pkg/front`, and new `answers.txt`.
 
 ### S6-6e `LISTEN` and `NOTIFY`
 - status: doing
@@ -795,16 +850,54 @@ Before step 5, because everything should work before we test connections and spe
 - done when: many threads never get the same one twice, each thread's go up, and the functions match stock.
 
 ### S6-9 Views
-- status: todo
+- status: doing
 - deps: S6-3
-- do: `CREATE VIEW`, simple ones that can be changed through, and what depends on what for `DROP .. CASCADE`.
+- do: `CREATE VIEW`, and what depends on what for `DROP .. CASCADE`. `docs/views.md` tells how.
+- how (2026-12-28): a view is a `catalog.Table` with a query, as the system views are. It keeps the query as a `Written` (its text, and what literals, sequences and types in it meant then), and for every table it names, in the order of the text, that table's number with the name and number of each column it saw. Whoever reads the view finds tables and columns by those numbers. So a rename changes nothing in it, a column added later doesn't show in its `*`, and whatever it uses can't be dropped without `CASCADE`. While the binder is in a view, `env` is the view's own.
+- how: `marrow dump` and `pg_get_viewdef` write the text with today's names: `*` spelled out, each table as `schema.name AS alias`, with a list of column names if one was renamed.
+- steps: 1. make, read, replace, drop, rename, comment. 2. What depends on what, `CASCADE`, `pg_depend` and `pg_rewrite`. 3. `pg_views`, `pg_get_viewdef`, dump and `marrow schema`.
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), through views too.
+
+### S6-9b Changing rows through a view
+- status: doing
+- note: works, and agrees with stock in 260 chosen statements (`pkg/marrow/through_tests.blood`). Random ones are `KIND=through`. Left: a check option, or `ON CONFLICT DO UPDATE`, on a view whose condition has a query (`0A000`).
+- deps: S6-9
+- do: `INSERT`, `UPDATE`, `DELETE`, `MERGE` and `ON CONFLICT` through simple views, also through views of views, `WITH CHECK OPTION`, defaults of a view's columns, `pg_relation_is_updatable` and `is_updatable`.
+- what stock does (asked, 19): a view can be changed if it reads one table or such a view and has no `WITH`, `DISTINCT`, `GROUP BY`, `HAVING`, `LIMIT`, `OFFSET`, `UNION`, aggregates, windows or functions that give rows; otherwise `55000 cannot update view "v"` with a detail that names the reason. A column that isn't one of the table's gets `0A000 cannot update column "a1" of view "v"`, two that are the same one `42601 multiple assignments`. The new row needn't show in the view, unless `CHECK OPTION` says so (`44000`, and it names the view whose condition fails; `CASCADED` covers those below, `LOCAL` only itself and those below that have one). `ON CONFLICT DO UPDATE` on a row that the view doesn't show is `55000`. `excluded` has the view's columns. `ON CONSTRAINT` doesn't find the table's constraints. `COPY .. FROM` into a view stays `42809`. A view's own default goes before the table's.
+- how: the binder gets the view as its target, as a query in FROM. Afterwards `Tree.merge`'s work is done in place: the table below takes the view's number instead of a new one (`Move.tables`), so the row that changes is still table 0, and `old`, `new` and `excluded` are treated alike. Again, while that table is itself a view. The view's `WHERE` joins the statement's. What's set is moved from the view's columns to the table's, by those outputs that are plain columns. Rights: the statement's on the view for its user, the same on the table below for the view's owner (`Need.reader`). Locks: both.
+- done when: random changes through views give the same rows and errors as stock (`KIND=views`).
+
+### S6-9c Names of objects as constants in a view
+- status: todo
+- deps: S6-9
+- do: `'people'::regclass` and the like in a view's query, a default and a check. They're `0A000` in a view, because the name would mean another object once that's renamed. Keep the object's number, write today's name in dumps, and let the object need the view.
+- done when: `KIND=views` has them, with renames, and nothing differs from stock.
 
 ### S6-10 Dates, times, intervals and bytes
 - status: done
 - deps: S4-2
 - do: `date`, `time`, `interval` and `bytea` with their operators and functions, `extract`, `date_trunc`, `date_bin`, `age`, `OVERLAPS`, `AT TIME ZONE`, `make_interval(days => 3)` and other named arguments, and all of it in keys, `COPY` and the drivers. Enums and domains are S6-10c.
 - done when: text and binary values match stock in both directions, and each parser has a fuzz test.
+
+### S6-8g Which number a row takes first
+- status: todo
+- deps: S6-8
+- note: found by random scripts, 2026-12-28, and older than JSON as rows. Stock works out a row's values from left to right and an identity number where its column stands, but after a value that fails. Here the row has taken its number by then, so a failed `INSERT` leaves a gap that stock doesn't have:
+  ```sql
+  CREATE TABLE t (k int UNIQUE, a int GENERATED ALWAYS AS IDENTITY, b serial, w text DEFAULT 'w');
+  CREATE SEQUENCE q CYCLE;
+  INSERT INTO t (a, b, w) VALUES (DEFAULT, DEFAULT, DEFAULT), (DEFAULT, currval('q'), DEFAULT) RETURNING *;  -- 55000 in both
+  INSERT INTO t (w) OVERRIDING SYSTEM VALUE VALUES ('v') RETURNING *;  -- stock: a = 2, b = 2; Marrow: a = 3, b = 2
+  ```
+- do: find stock's order for one row and for several, with defaults, identity and `serial`, and take numbers in the same one. Gaps are allowed in both, so this is no wrong answer, only a difference that random scripts keep meeting. If the right order costs speed, write it down in `docs/queries.md` and teach the comparison instead.
+- done when: this script gives the same as stock, or the docs say why not, and random scripts with failing defaults show no difference.
+
+### S6-10f `time with time zone`
+- status: todo
+- deps: S6-10
+- note: Postgres's own manual advises against the type, so few use it. Until then it's `0A000`.
+- do: the type `timetz` with its text and binary forms, casts, operators, `AT TIME ZONE`, `extract` and `date_part`, in keys, arrays and `COPY`, and `current_time`.
+- done when: `scripts/types-diff.sh` and `scripts/expr-diff.sh` cover it and match stock.
 
 ### S6-10c Enums and domains
 - status: doing
@@ -830,7 +923,11 @@ Before step 5, because everything should work before we test connections and spe
 - done when: each gives the same as stock for random documents, and reading one field of a 10 MB document reads only the pages it needs.
 
 ### S6-11 Window functions
-- status: todo
+- status: doing
+- landed 2026-12-28: `OVER`, `WINDOW`, every frame, the ranking functions, `lag`, `lead`, `first_value`, `last_value`, `nth_value`, and aggregates over windows. How: `docs/queries.md`, "Window functions".
+- landed 2026-12-28: rows that leave a frame are taken out of `count`, `sum`, `avg`, `min`, `max` and the like.
+- landed 2026-12-28: `row_number()`, `rank()` or `dense_rank()` `<= n` around a window query, and `LIMIT`, keep only the first rows while sorting (`pkg/run/heads.blood`).
+- left: `IGNORE NULLS` (`0A000` until then; it's written on the branch `changes-nulls` and waits for Blood issue 2264, types nested more than 64 deep), and `max` of a moving frame whose rows come in falling order.
 - deps: S6-2
 - do: `OVER`, `WINDOW`, every frame, and the built-in functions.
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), also with partitions that don't fit in memory.
@@ -858,7 +955,8 @@ Before step 5, because everything should work before we test connections and spe
 ### S6-13f The rest about roles
 - status: todo
 - deps: S6-13d
-- do: the views `pg_roles`, `pg_user`, `pg_shadow` and `pg_group`, because a user who isn't a superuser can't read `pg_authid`, and `\du` and many tools read `pg_roles`. Postgres's own roles, such as `pg_read_all_data` and `pg_database_owner`: granting one now says that the role doesn't exist. `ALTER DATABASE .. OWNER TO`.
+- note: the views `pg_roles`, `pg_user`, `pg_shadow` and `pg_group` are there (S6-14).
+- do: `GRANT` on system tables and their views, which is `0A000` now; pgbouncer is often given `pg_shadow`. `information_schema` shows a user who isn't a superuser only what they have a right to. `\du`. Postgres's own roles, such as `pg_read_all_data` and `pg_database_owner`: granting one now says that the role doesn't exist. `ALTER DATABASE .. OWNER TO`.
 - done when: `\du` works for every user, and scripts with these say the same as stock.
 
 ### S6-13e TLS
@@ -873,8 +971,8 @@ Before step 5, because everything should work before we test connections and spe
 - note: the user's idea (2026-12-27), off unless a table asks for it. Apps with many customers in one table rely on it, and so does what's built for Supabase, so the syntax is Postgres's.
 - do: `CREATE`, `ALTER` and `DROP POLICY`, `ENABLE` and `FORCE ROW LEVEL SECURITY`, permissive and restrictive rules, `USING` and `WITH CHECK`, `current_setting` and `set_config` for who's asking, and `GRANT` and `REVOKE` for single columns. A rule such as `tenant_id = current_setting('app.tenant')` uses an index. An error, a constraint, a plan that's kept, `COPY`, `RETURNING`, a rollup or a function that fails must not tell of rows that a client may not see, apart from what Postgres's manual says can't be helped, which our docs repeat. Say so when a rule doesn't hold for the table's owner, which surprises people in Postgres.
 - done when: with random rules, roles and queries, each client gets exactly what a query with the rule written out by hand gives, and changes only what it may.
-- done so far: the rules themselves (`pkg/catalog/policy.blood`), and that everything goes by them (`pkg/catalog/ruled.blood`, `pkg/run/ruled.blood`): queries, changes, `RETURNING`, `ON CONFLICT`, `FOR UPDATE`, `COPY`, kept plans, `row_security`, errors. `KIND=rules scripts/sql-diff.sh` compares random rules, roles and statements with stock, and `pkg/marrow/rows_tests.blood` runs statements with and without hidden rows, where any difference is a leak.
-- left: queries in rules (after S6-3, by its numbers for tables), the view `pg_policies` (after `systables`), and the same for `MERGE`, `DO SELECT` and views' own tables when they meet this: `Setting.must_be_ruled` refuses them until then.
+- done so far: the rules themselves (`pkg/catalog/policy.blood`), and that everything goes by them (`pkg/catalog/ruled.blood`, `pkg/run/ruled.blood`): queries, changes, `MERGE`, `RETURNING`, `ON CONFLICT`, `FOR UPDATE`, `COPY`, kept plans, `row_security`, errors. `KIND=rules scripts/sql-diff.sh` compares random rules, roles and statements with stock, and `pkg/marrow/rows_tests.blood` runs statements with and without hidden rows, where any difference is a leak.
+- left: queries in rules (after S6-9, with its numbers for tables), also in what a new row must hold to, whole rows as values in rules (they need one list of shapes for the statement and its rules, and a way to write them in dumps), the view `pg_policies` (after `systables`), and the same for views' own tables when they meet this: `Setting.must_be_ruled` refuses them until then.
 
 ### S6-13c Request context: which user and which trace a query is for
 - status: todo
@@ -898,7 +996,8 @@ Before step 5, because everything should work before we test connections and spe
 - done when: `\d` of one table takes as long with 10,000 tables as with 10.
 
 ### S6-14 System tables for ORMs and `\d`, `EXPLAIN`
-- status: todo
+- status: doing (systables)
+- done so far: the system views and `information_schema`, written as queries of our own over the system tables (`pkg/catalog/system_views.sql`, `docs/system-tables.md`).
 - deps: S4-3c, S6-3, S6-9
 - do: What `psql`'s `\d` family, `pg_dump`, SQLAlchemy, Django and the apps of S4-2d ask for. `EXPLAIN` shows our own plans.
 - done when: each of those runs its own checks or migrations against Marrow.
@@ -1037,6 +1136,7 @@ After step 6. No benchmarks and no connection tests before it.
 ### S5-1 Race stock Postgres **DECISION**
 - status: todo
 - deps: S3-6, S4-4, S4-5, S4-6, S2-9, step 6
+- found (2026-12-28, a rough sample on a busy machine, `docs/speed.md`): stock is 2 to 5 times faster at nearly everything. Look first at a small join by key (0.7 ms) and at a lookup over the network (0.1 ms, where the library needs 2 us): both are what every app does most.
 - do: run every ACID and low-resource test, then `pgbench` lookups and writes at 1, 8 and 32 clients with full durability on, against stock Postgres 19.
 - done when: the results are in `docs/speed.md`, and the choice to carry on or tune more is in `plan.md`.
 

@@ -4,12 +4,26 @@ namespace run
 struct Conflict {
     /// The places of those indexes among the target's, in order.
     arbiters: Vec<u32>
-    /// What DO UPDATE does. The row that couldn't go in is `OTHERS`. For DO NOTHING there's none.
+    /// What DO UPDATE does. The row that couldn't go in is `OTHERS`. For DO NOTHING there's none, and that of DO SELECT
+    /// changes nothing.
     edit: Option<Edit>
+    /// How DO SELECT locks the row, if it does.
+    mark: Option<Marked>
 }
 
-/// The clause of an INSERT, and the table that it's about.
-struct AskedConflict { id: sql.Id<sql.OnConflict>, into: sql.Id<sql.From>, target: Target }
+/// The clause of an INSERT, and where that names its table.
+struct AskedConflict { id: sql.Id<sql.OnConflict>, into: sql.Id<sql.From> }
+
+/// What an INSERT does besides adding rows.
+struct Ends {
+    conflict: Option<CheckedConflict>
+    returned: Option<expr.Targets>
+    /// How many tables the statement has beside those of RETURNING.
+    base: u64
+    target: Target
+    aim: Aim
+    lens: Option<expr.Lens>
+}
 
 /// What's known of the clause once its names are checked.
 struct CheckedConflict {
@@ -20,8 +34,26 @@ struct CheckedConflict {
     /// Whether it's DO UPDATE, and the columns of the constraint that it's about, if it names one.
     updates: bool
     rule: Vec<u32>
-    /// DO UPDATE's own WHERE.
+    /// Whether it's DO SELECT, and whether that locks the row.
+    selects: bool
+    locks: bool
+    /// The WHERE of DO UPDATE or DO SELECT.
     condition: Option<expr.Bound>
+}
+
+/// The tables of its tree that are rows of the table.
+fn CheckedConflict.rows(c: CheckedConflict) -> Vec<(u32, bool)> {
+    let out: Vec<(u32, bool)> = [(c.places.target, false)]
+    if c.places.excluded != c.places.target { out.push((c.places.excluded, false)) }
+    out
+}
+
+/// The same about the columns of the table, where it was about those of a view.
+fn CheckedConflict.placed(move c: CheckedConflict, aim: Aim, mut set: Setting) -> CheckedConflict fails { expr.Error } {
+    let out = c
+    for i in 0..out.keys.len() { if out.keys[i].column is .Some(at) { out.keys[i].column = aim.place(at) } }
+    out.set = aim.place_given(std.mem.take(mut out.set), .Update, mut set)?
+    out
 }
 
 /// Whether it says which columns it's about, so that it finds out about rows that have the same there.
@@ -30,21 +62,24 @@ fn CheckedConflict.names_columns(c: CheckedConflict) -> bool { !c.keys.is_empty(
 struct ConflictKey { column: Option<u32>, value: Option<expr.Bound>, sought: catalog.Sought }
 
 /// Checks its expressions. The source of the INSERT comes before, and RETURNING after.
-fn check_conflict(mut b: expr.Binder, ast: sql.Ast, into: Into) -> Option<CheckedConflict> fails { expr.Error } {
+fn check_conflict(mut b: expr.Binder, ast: sql.Ast, into: Into, aim: Aim) -> Option<CheckedConflict> fails { expr.Error } {
     let .Some(asked) = into.conflict else { return .None }
     let c = ast.conflict(asked.id)
-    if c.target is .Any && c.action is .Update { .. } {
-        fail expr.Error { hint: "For example, ON CONFLICT (column_name).", ..refused_at("42601", "ON CONFLICT DO UPDATE requires inference specification or constraint name", ast.position(c.at)) }
+    let what = if c.action is .Select { .. } { "SELECT" } else { "UPDATE" }
+    if c.target is .Any && !(c.action is .Nothing) {
+        fail expr.Error { hint: "For example, ON CONFLICT (column_name).", ..refused_at("42601", "ON CONFLICT DO $what requires inference specification or constraint name", ast.position(c.at)) }
     }
-    let t = asked.target.shape.table
-    let named = expr.renamed(ast, asked.into, t.named(.None))?
+    if c.action is .Select { .. } && into.sees.is_empty() { fail refused_at("42601", "ON CONFLICT DO SELECT requires a RETURNING clause", ast.position(c.at)) }
+    let t = aim.table()
+    let named = expr.renamed(ast, asked.into, aim.named())?
     let alias = if named.alias is .Some(a) { a.clone() } else { named.name.clone() }
     let (target, before) = b.see_only(move named)
     let place = target.tables[0]
-    let out = CheckedConflict { keys: [], filter: .None, places: expr.InTheWay { target: place, excluded: place }, set: [], updates: c.action is .Update { .. }, rule: [], condition: .None }
+    let out = CheckedConflict { keys: [], filter: .None, places: expr.InTheWay { target: place, excluded: place }, set: [], updates: c.action is .Update { .. }, selects: c.action is .Select { .. }, locks: c.action is .Select { strength: .Some(_), .. }, rule: [], condition: .None }
+    if c.target is .Constraint { name } && aim.view.is_some() { fail refused("42704", "constraint \"${ast.text(name)}\" for table \"${t.name}\" does not exist") }
     if c.target is .Constraint { name } { for r in t.rules { if r.name == ast.text(name) { out.rule = r.columns.clone() } } }
     if c.target is .Keys { keys, filter } {
-        for i in 0..keys.len { out.keys.push(check_conflict_key(mut b, ast, ast.key(ast.item(keys, i)), t)?) }
+        for i in 0..keys.len { out.keys.push(check_conflict_key(mut b, ast, ast.key(ast.item(keys, i)), t, place)?) }
         if filter is .Some(f) { out.filter = .Some(b.condition(f, .IndexWhere)?) }
     }
     if c.action is .Update { assigns, filter } {
@@ -53,16 +88,22 @@ fn check_conflict(mut b: expr.Binder, ast: sql.Ast, into: Into) -> Option<Checke
         if filter is .Some(f) { out.condition = .Some(b.condition(f, .Where)?) }
         out.set = place_sets(mut b, ast, sets, t, alias, out.places.target)?
     }
+    if c.action is .Select { filter, .. } {
+        out.places = b.see_excluded(target)?
+        if filter is .Some(f) { out.condition = .Some(b.condition(f, .Where)?) }
+    }
     b.see_again(move before)
     .Some(out)
 }
 
-priv fn check_conflict_key(mut b: expr.Binder, ast: sql.Ast, k: sql.Key, t: catalog.Table) -> ConflictKey fails { expr.Error } {
+priv fn check_conflict_key(mut b: expr.Binder, ast: sql.Ast, k: sql.Key, t: catalog.Table, place: u32) -> ConflictKey fails { expr.Error } {
     match k.of {
         .Column(name) => {
             let text: str = ast.text(name).to_owned()
             let column = t.column(text) ?? fail refused_at("42703", "column \"$text\" does not exist", ast.position(k.at))
-            ConflictKey { column: .Some(column), value: .None, sought: catalog.sought(ast, k, t.columns[column].of, t.usual)? }
+            // In a view it can be an expression.
+            let value: Option<expr.Bound> = if t.query.is_some() { .Some(b.column(expr.Place { table: place, column }, k.at)) } else { .None }
+            ConflictKey { column: .Some(column), value, sought: catalog.sought(ast, k, t.columns[column].of, t.usual)? }
         }
         .Expr(e) => {
             let x = b.settle(b.value(e, .IndexKey)?)?
@@ -72,14 +113,14 @@ priv fn check_conflict_key(mut b: expr.Binder, ast: sql.Ast, k: sql.Key, t: cata
     }
 }
 
-/// Finds the indexes, and makes the change that DO UPDATE is. `base` is how many tables the statement has beside those of
-/// RETURNING, and `returned` what that gives.
-fn make_conflict(mut t: expr.Tree, ast: sql.Ast, checked: Option<CheckedConflict>, into: Into, base: u64, returned: Option<Returned>, mut set: Setting) -> Option<Box<Conflict>> fails { expr.Error } {
+/// Finds the indexes, and makes the change that DO UPDATE is, or what DO SELECT does instead. `returned` is what RETURNING
+/// gives.
+fn make_conflict(mut t: expr.Tree, ast: sql.Ast, into: Into, ends: Ends, returned: Option<Returned>, mut set: Setting) -> Option<Box<Conflict>> fails { expr.Error } {
     let .Some(asked) = into.conflict else { return .None }
-    let .Some(x) = checked else { return .None }
-    let target = asked.target
+    let .Some(x) = ends.conflict else { return .None }
+    let target = ends.target
     let c = ast.conflict(asked.id)
-    let out = Conflict { arbiters: [], edit: .None }
+    let out = Conflict { arbiters: [], edit: .None, mark: .None }
     match c.target {
         .Any => for i in 0..target.indexes.len() { if target.indexes[i].is_unique { out.arbiters.push(i.to_u32()) } }
         .Constraint { name } => out.arbiters.push(target.arbiter_named(ast.text(name).to_owned())?)
@@ -89,22 +130,34 @@ fn make_conflict(mut t: expr.Tree, ast: sql.Ast, checked: Option<CheckedConflict
             t.spent = spent
         }
     }
-    if !(c.action is .Update { .. }) { return .Some(Box.new(out)) }
-    let e = Edit { params: [], warnings: [], deletes: false, target: target.clone(), joined: .None, path: whole_table(), filter: .None, set: [], generated: [], changed: [], moves: false, finds_first: false, returned: .None }
+    if c.action is .Nothing { return .Some(Box.new(out)) }
+    let e = Edit { params: [], warnings: [], rows: [], deletes: false, target: target.clone(), joined: .None, path: whole_table(), filter: .None, set: [], generated: [], changed: [], moves: false, finds_first: false, returned: .None }
     e.give(mut t, mut set, x.set.clone())?
     if x.condition is .Some(f) { e.filter = .Some(t.compile(f, .Filter)?) }
     // It names what it's about, so it reads that.
     let table = target.shape.table
-    e.before = set.guards_for(table, .Update, .Using, true)?
-    e.before.append_move(set.guards_for(table, .Select, .Using, true)?)
-    e.target.guards = set.guards_for(table, .Update, .Check, false)?
-    e.target.guards.append_move(set.guards_for(table, .Select, .Using, false)?)
+    if x.updates || x.locks { e.before = set.guards_for(table, .Update, .Using, .InTheWay)? }
+    e.before.append_move(set.guards_for(table, .Select, .Using, .InTheWay)?)
+    e.before.append_move(ends.aim.sight(ends.lens, mut set)?)
+    if x.updates {
+        e.target.guards = set.guards_for(table, .Update, .Check, .New)?
+        e.target.guards.append_move(set.guards_for(table, .Select, .Using, .New)?)
+        e.target.guards.append_move(ends.aim.checks(ends.lens, mut set)?)
+    }
     if returned is .Some(r) {
         t.spend(r.weight())?
         e.returned = .Some(r.clone())
     }
-    e.read_excluded(x.places, base.to_u32())
+    e.read_excluded(x.places, ends.base.to_u32())
     e.asks = compile_asks(e.questions(), mut t, set)?
+    if c.action is .Select { strength, .. } {
+        e.errand = .Selects
+        if strength is .Some(how) {
+            let m = Marked.alone(target.shape, strength_of(how), set.env.most)?
+            t.spend(m.weight())?
+            out.mark = .Some(m)
+        }
+    }
     out.edit = .Some(e)
     .Some(Box.new(out))
 }

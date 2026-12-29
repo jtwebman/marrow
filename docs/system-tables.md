@@ -7,19 +7,23 @@ Tools find out what tables there are by asking Postgres's own tables: `pg_class`
 - About the database's own objects: `pg_class`, `pg_attribute`, `pg_index`, `pg_constraint`, `pg_attrdef`, `pg_sequence`, `pg_enum`, `pg_depend`, `pg_policy`, `pg_namespace`, `pg_database`, `pg_authid` and `pg_collation`.
 - The same in every database: `pg_proc`, `pg_am`, `pg_opclass` and others. They only list what Marrow has. `pg_type` has the enums too, and the array of each.
 - Always empty, because Marrow has no such things yet: `pg_trigger`, `pg_inherits` and others.
-- Not yet: views on them such as `pg_tables` and `pg_roles`, and `information_schema`. They get `0A000`.
+- The views `pg_tables`, `pg_indexes`, `pg_sequences`, `pg_roles`, `pg_user`, `pg_views`, `pg_stat_user_tables` and others, and those of `information_schema` that tools ask for: `tables`, `columns`, `table_constraints`, `key_column_usage`, `referential_constraints` and more. Those about things that Marrow doesn't have, such as triggers and routines, are there and empty.
+- Any other system table or view gets `0A000`.
 
 ## How it works
 
 - `scripts/system-tables.sh` writes `pkg/catalog/stock_tables.blood` from stock Postgres: the columns of each table, and the rows that never change.
 - `catalog.SystemScan` (`pkg/catalog/system_scan.blood`) goes through the catalog one object at a time and makes its rows (`system_rows.blood`). It keeps its place, so when it has to wait for a page or an old version, it goes on from there.
+- A system view is a query over the system tables, as in Postgres. We wrote ours in `pkg/catalog/system_views.sql`. `scripts/system-tables.sh views` runs each of them in stock, stops if one gives other rows than stock's own view, and writes `stock_views.blood` with stock's names and types of the columns.
+- A statement that names a view gets the view's query as if it stood there in parentheses. The names in it are looked up on their own, so a table or a `WITH` query called `pg_class` doesn't change what `pg_tables` shows. Views can be made of views, up to 32 deep, and a statement can read 256 of them.
 - To the rest of a query, a system table is like a query in `FROM`: a step that gives rows, which are then filtered, joined and sorted as always.
 - `WHERE attrelid = 'users'::regclass` and its like read just that one table (`Table.numbered`). A join on such a number reads the system table once, and not once for each row.
 - Memory is counted before it's used, also what it takes to write out a default or a condition.
 
 ## What differs from Postgres
 
-- Nobody can change them. `INSERT`, `UPDATE` and `DELETE` get `42501`, where Postgres lets a superuser break the database.
+- Nobody can change them. `INSERT`, `UPDATE` and `DELETE` get `42501`, where Postgres lets a superuser break the database, and has other codes for its views.
+- `information_schema` gives its columns' plain types (`varchar`, `int4`, `name`), which is also what a client of Postgres is told, and not the domains `sql_identifier` and so on.
 - Numbers of objects differ. Those of Postgres's own tables, types and functions are the same.
 - Columns for things that Marrow doesn't have are 0, null or false: sizes in pages, access rights, toast tables, `relfrozenxid`, and the type that each table has in Postgres (`reltype`). `reltuples` is -1, "not counted".
 - `adbin`, `conbin`, `indexprs`, `indpred`, `polqual` and `polwithcheck` hold the expression as SQL, and not Postgres's inner form. `pg_get_expr` gives the same text as in Postgres.

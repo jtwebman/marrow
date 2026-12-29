@@ -1,0 +1,350 @@
+/// Window functions: what they're given, and the rows that each of them looks at.
+namespace expr
+
+@derive(Copy, Eq)
+pub enum WindowFunction {
+    RowNumber
+    Rank
+    DenseRank
+    PercentRank
+    CumeDist
+    Ntile
+    Lag
+    Lead
+    First
+    Last
+    Nth
+    /// An aggregate of the rows in the frame, which `Tree.totals_for` knows by this number.
+    Total(u32)
+}
+
+/// Whether what it gives depends on the frame.
+pub fn WindowFunction.has_frame(f: WindowFunction) -> bool { f is .First | .Last | .Nth | .Total(_) }
+
+pub struct WindowCall {
+    pub does: WindowFunction
+    pub args: Vec<Bound>
+    pub ignores_nulls: bool
+    /// The place of its window among the query's.
+    pub window: u32
+}
+
+pub struct Window {
+    pub partition: Vec<Bound>
+    pub order: Vec<WindowKey>
+    pub frame: WindowFrame
+}
+
+@derive(Copy)
+pub struct WindowKey { pub value: Bound, pub order: types.SortOrder }
+
+@derive(Copy)
+pub struct WindowFrame { pub unit: sql.Frame.Unit, pub start: FrameEnd, pub end: FrameEnd, pub without: sql.Frame.Without }
+
+@derive(Copy)
+pub enum FrameEnd { First, Before(Bound), Current, After(Bound), Last }
+
+fn WindowFrame.usual() -> WindowFrame { WindowFrame { unit: .Range, start: .First, end: .Current, without: .Nothing } }
+
+/// What's given of a frame's end, if that's so many rows or values away.
+pub fn FrameEnd.offset(e: FrameEnd) -> Option<Bound> { if e is .Before(x) | .After(x) { .Some(x) } else { .None } }
+
+fn Window.nodes(w: Window) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for x in w.partition { out.push(x.node) }
+    for k in w.order { out.push(k.value.node) }
+    for e in [w.frame.start, w.frame.end] { if e.offset() is .Some(x) { out.push(x.node) } }
+    out
+}
+
+/// What Postgres says instead of allowing one, or "".
+priv fn no_windows(p: Part) -> str {
+    match p {
+        .Target | .OrderBy => ""
+        .Having => "window functions are not allowed in HAVING"
+        .Window => "window functions are not allowed in window definitions"
+        p => no_aggregates(p).replace("aggregate functions", "window functions")
+    }
+}
+
+// ---- windows ----
+
+/// Reads the WINDOW of a query. Each may start from one before it.
+fn Binder.read_windows(mut b: Binder, all: sql.List<sql.Window>) fails { Error } {
+    for i in 0..all.len {
+        let w = b.ast.window(b.ast.item(all, i))
+        let name: str = if w.name is .Some(n) { b.ast.text(n).to_owned() } else { "" }
+        if b.window_named(name).is_some() { fail b.error("42P20", "window \"$name\" is already defined", w.at) }
+        let at = b.make_window(w, false)?
+        b.now.named_windows.push((name, at))
+    }
+}
+
+priv fn Binder.window_named(b: Binder, name: str) -> Option<u32> {
+    for (known, at) in b.now.named_windows { if known == name { return .Some(at) } }
+    .None
+}
+
+priv fn Binder.find_window(b: Binder, name: str, at: u32) -> u32 fails { Error } { b.window_named(name) ?? fail b.error("42704", "window \"$name\" does not exist", at) }
+
+/// What an OVER means, by its place among the query's windows.
+priv fn Binder.window_over(mut b: Binder, id: sql.Id<sql.Window>) -> u32 fails { Error } {
+    let w = b.ast.window(id)
+    if w.name is .Some(n) { return b.find_window(b.ast.text(n).to_owned(), w.at)? }
+    b.make_window(w, true)?
+}
+
+priv fn Binder.make_window(mut b: Binder, w: sql.Window, is_over: bool) -> u32 fails { Error } {
+    let out = Window { partition: [], order: [], frame: WindowFrame.usual() }
+    if w.base is .Some(n) {
+        let name: str = b.ast.text(n).to_owned()
+        let base = b.now.windows[b.find_window(name, w.at)?].clone()
+        if w.partition.len > 0 { fail b.error("42P20", "cannot override PARTITION BY clause of window \"$name\"", w.at) }
+        if w.order_by.len > 0 && !base.order.is_empty() { fail b.error("42P20", "cannot override ORDER BY clause of window \"$name\"", w.at) }
+        if b.now.framed_windows.contains(b.find_window(name, w.at)?) {
+            let e = b.error("42P20", "cannot copy window \"$name\" because it has a frame clause", w.at)
+            fail if is_over && w.order_by.len == 0 && w.frame.is_none() { hinted(move e, "Omit the parentheses in this OVER clause.") } else { e }
+        }
+        out.partition = base.partition.clone()
+        out.order = base.order.clone()
+    }
+    for i in 0..w.partition.len {
+        let raw = b.ast.item(w.partition, i)
+        let x = b.window_value(raw)?
+        if x.of is .Some(of) && !b.compares(of, false, b.ast.start(raw))? { fail b.no_equality(of, b.ast.start(raw)) }
+        if !out.partition.view_of().any({ y => is_same(b.now.all, y.node, x.node) }) { out.partition.push(x) }
+    }
+    for i in 0..w.order_by.len {
+        let k = b.ast.sort(b.ast.item(w.order_by, i))
+        let start = b.ast.start(k.expr)
+        let x = b.window_value(k.expr)?
+        if x.of is .Some(of) && !b.compares(of, true, start)? { fail b.unsorted(of, start) }
+        let descending = b.is_backwards(k)?
+        let nulls_first = match k.nulls { .Default => descending, .First => true, .Last => false }
+        if !out.order.view_of().any({ y => is_same(b.now.all, y.value.node, x.node) }) { out.order.push(WindowKey { value: x, order: types.SortOrder { descending, nulls_first } }) }
+    }
+    if w.frame is .Some(f) { out.frame = b.read_frame(f, out.order, w.at)? }
+    for i in 0..b.now.windows.len() { if w.frame.is_none() && !b.now.framed_windows.contains(i.to_u32()) && b.is_same_window(b.now.windows[i], out) { return i.to_u32() } }
+    let at = b.now.windows.len().to_u32()
+    if w.frame.is_some() { let _ = b.now.framed_windows.insert(at) }
+    b.now.windows.push(out)
+    at
+}
+
+priv fn Binder.is_same_window(b: Binder, x: Window, y: Window) -> bool {
+    if x.partition.len() != y.partition.len() || x.order.len() != y.order.len() { return false }
+    for i in 0..x.partition.len() { if !b.is_repeated(.Some(x.partition[i].node), .Some(y.partition[i].node)) { return false } }
+    for i in 0..x.order.len() { if x.order[i].order != y.order[i].order || !b.is_repeated(.Some(x.order[i].value.node), .Some(y.order[i].value.node)) { return false } }
+    true
+}
+
+/// Something that a window's rows go by.
+priv fn Binder.window_value(mut b: Binder, id: sql.Id<sql.Expr>) -> Bound fails { Error } {
+    let part = b.now.part
+    b.now.part = .Window
+    let node = b.expr(id)?
+    b.now.part = part
+    b.settle(b.close(node))?
+}
+
+// ---- frames ----
+
+priv fn unit_name(u: sql.Frame.Unit) -> str { match u { .Range => "RANGE", .Rows => "ROWS", .Groups => "GROUPS" } }
+
+priv fn Binder.read_frame(mut b: Binder, f: sql.Frame, order: [WindowKey], at: u32) -> WindowFrame fails { Error } {
+    let is_far = f.start is .Before(_) | .After(_) || f.end is .Before(_) | .After(_)
+    if f.unit is .Range && is_far && order.len != 1 { fail b.error("42P20", "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column", at) }
+    if f.unit is .Groups && order.is_empty() { fail b.error("42P20", "GROUPS mode requires an ORDER BY clause", at) }
+    WindowFrame { unit: f.unit, start: b.read_frame_end(f.start, f.unit, order)?, end: b.read_frame_end(f.end, f.unit, order)?, without: f.without }
+}
+
+priv fn Binder.read_frame_end(mut b: Binder, e: sql.Frame.End, unit: sql.Frame.Unit, order: [WindowKey]) -> FrameEnd fails { Error } {
+    match e {
+        .First => .First
+        .Current => .Current
+        .Last => .Last
+        .Before(by) => .Before(b.read_offset(by, unit, order)?)
+        .After(by) => .After(b.read_offset(by, unit, order)?)
+    }
+}
+
+/// How far away a frame's end is. It's the same for all rows.
+priv fn Binder.read_offset(mut b: Binder, id: sql.Id<sql.Expr>, unit: sql.Frame.Unit, order: [WindowKey]) -> Bound fails { Error } {
+    let (part, column, within) = (b.now.part, b.now.column, b.now.within)
+    b.now.part = .Frame
+    b.now.column = .None
+    b.now.within = 0
+    let node = b.expr(id)?
+    b.now.part = part
+    if b.now.column is .Some(first) { fail b.error("42P10", "argument of ${unit_name(unit)} must not contain variables", b.at(first)) }
+    b.now.column = column
+    b.now.within = within
+    if unit is .Range {
+        let far = b.range_offset(node, order[0].value.of ?? .Text, b.ast.start(id))?
+        return b.close(far)
+    }
+    let .Some(whole) = b.coerce(node, .Int8, types.NO_TYPMOD, .Assignment, sql.NOWHERE)? else { fail b.wrong_argument(unit_name(unit), .Int8, node) }
+    b.close(whole)
+}
+
+/// The offset as the type that goes with the column's.
+priv fn Binder.range_offset(mut b: Binder, id: u32, of: types.Type, at: u32) -> u32 fails { Error } {
+    let given = b.node(id).of
+    let want: types.Type = match of {
+        .Int2 | .Int4 | .Int8 => if given is .None { of } else { .Int8 }
+        .Float4 | .Float8 => .Float8
+        .Numeric => .Numeric
+        .Date | .Time | .Timestamp | .Timestamptz | .Interval => .Interval
+        _ => fail b.error("0A000", "RANGE with offset PRECEDING/FOLLOWING is not supported for column type ${b.name_of(of)}", at)
+    }
+    let .Some(ready) = b.coerce(id, want, types.NO_TYPMOD, .Implicit, sql.NOWHERE)? else {
+        let e = b.error("0A000", "RANGE with offset PRECEDING/FOLLOWING is not supported for column type ${b.name_of(of)} and offset type ${b.shown_type(given)}", at)
+        fail hinted(move e, "Cast the offset value to an appropriate type.")
+    }
+    if !(of is .Int2 | .Int4) || want == types.Type.Int8 { return ready }
+    b.coerce(ready, .Int8, types.NO_TYPMOD, .Implicit, sql.NOWHERE)? ?? ready
+}
+
+// ---- calls ----
+
+/// `f(..) OVER ..`
+fn Binder.window_call(mut b: Binder, c: sql.Call, over: sql.Id<sql.Window>, at: u32) -> u32 fails { Error } {
+    let name: str = b.ast.name(c.function, c.function.len - 1).to_owned()
+    let shown = b.dotted(c.function)
+    let (before, rows) = (b.now.window_at, b.now.rows_at)
+    b.now.window_at = .None
+    let (args, names) = b.call_args(c, name, [])?
+    let filter = b.call_filter(c)?
+    let inner = b.now.window_at
+    b.now.window_at = before
+    if c.function.len == 2 && b.ast.name(c.function, 0) != "pg_catalog" {
+        b.check_schema(c.function, at)?
+        name = ""
+    }
+    let s = b.function(name, shown, args, names, c.variadic, at)?
+    if !(s.kind is 'w' | 'a') { fail b.error("42809", "OVER specified, but $shown is not a window function nor an aggregate function", at) }
+    if s.kind == 'a' && !is_aggregate(name) { fail b.cannot("aggregate $shown", at) }
+    if c.distinct { fail b.error("0A000", "DISTINCT is not implemented for window functions", at) }
+    if c.order_by.len > 0 { fail b.error("0A000", "aggregate ORDER BY is not implemented for window functions", at) }
+    if s.kind == 'a' && c.nulls != .Default { fail b.error("42809", "aggregate functions do not accept RESPECT/IGNORE NULLS", at) }
+    if s.kind == 'w' && c.star { fail b.error("42809", "$shown(*) specified, but $shown is not an aggregate function", at) }
+    if s.kind == 'w' && filter.is_some() { fail b.error("0A000", "FILTER is not implemented for non-aggregate window functions", at) }
+    if inner is .Some(place) { fail b.error("42P20", "window function calls cannot be nested", place) }
+    if b.now.rows_at is .Some(place) && b.now.rows_at != rows { fail hinted(b.error("0A000", "window function calls cannot contain set-returning function calls", place), MOVE_ROWS) }
+    let refused = no_windows(b.now.part)
+    if !refused.is_empty() { fail b.error("42P20", refused, at) }
+    let (given, gives) = b.window_args(s, name, shown, c, args, at)?
+    let does: WindowFunction = match name {
+        _ if s.kind == 'a' => .Total(b.add_total(name, given, gives, [], [], false, filter))
+        "row_number" => .RowNumber
+        "rank" => .Rank
+        "dense_rank" => .DenseRank
+        "percent_rank" => .PercentRank
+        "cume_dist" => .CumeDist
+        "ntile" => .Ntile
+        "lag" => .Lag
+        "lead" => .Lead
+        "first_value" => .First
+        "last_value" => .Last
+        "nth_value" => .Nth
+        _ => fail b.cannot("window function $shown", at)
+    }
+    if c.nulls != .Default && !(does is .Lag | .Lead | .First | .Last | .Nth) { fail b.error("0A000", "function $shown does not allow RESPECT/IGNORE NULLS", sql.NOWHERE) }
+    if c.nulls is .Ignored { fail b.cannot("IGNORE NULLS", at) }
+    let window = b.window_over(over)?
+    b.now.window_at = .Some(at)
+    let call = WindowCall { does, args: [], ignores_nulls: c.nulls is .Ignored, window }
+    for id in given { call.args.push(b.close(id)) }
+    let own = given.len().to_u32()
+    if filter is .Some(id) { given.push(id) }
+    given.append_move(b.now.windows[window].nodes())
+    let number = b.same_window_call(call) ?? {
+        b.now.window_calls.push(call)
+        b.now.window_calls.len() - 1
+    }
+    b.add(.Window { number: number.to_u32(), args: put_ids(mut b.now.all, given), own }, gives, if own == 0 { at } else { leftmost(at, b.at(given[0])) })
+}
+
+/// Its arguments as the types that it takes, and what it gives.
+priv fn Binder.window_args(mut b: Binder, s: Shape, name: str, shown: str, c: sql.Call, args: [u32], at: u32) -> (Vec<u32>, types.Type) fails { Error } {
+    if s.kind == 'a' {
+        b.check_aggregate(s, name, shown, c, args, at)?
+        return b.given_to(s, shown, args, at)?
+    }
+    if s.args.contains(UNSETTLED) || s.result == UNSETTLED { fail b.error("42804", "could not determine polymorphic type because input has type unknown", sql.NOWHERE) }
+    b.given_to(s, shown, args, at)?
+}
+
+/// The same one written twice is worked out once, unless its answer can differ.
+priv fn Binder.same_window_call(b: Binder, x: WindowCall) -> Option<u64> {
+    for i in 0..b.now.window_calls.len() {
+        let y = b.now.window_calls[i]
+        if x.does != y.does || x.window != y.window || x.ignores_nulls != y.ignores_nulls || x.args.len() != y.args.len() { continue }
+        let is_same = true
+        for k in 0..x.args.len() { is_same = is_same && b.is_repeated(.Some(x.args[k].node), .Some(y.args[k].node)) }
+        if is_same { return .Some(i) }
+    }
+    .None
+}
+
+/// Every expression in the query's windows, also in those that nobody uses.
+fn Binder.window_values(b: Binder) -> Vec<Bound> {
+    let out: Vec<Bound> = []
+    for w in b.now.windows {
+        out.append_move(w.partition.clone())
+        for k in w.order { out.push(k.value) }
+    }
+    out
+}
+
+// ---- once everything was read ----
+
+/// The table that stands for all window functions, as `ROWS_TABLE` does for those that give rows.
+pub const WINDOW_TABLE: u32 = 4_294_967_293
+
+/// The window functions in these expressions, by their columns in `WINDOW_TABLE`.
+pub fn Tree.windows_in(t: Tree, roots: [Bound]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let left: Vec<u32> = []
+    for x in roots { left.push(x.node) }
+    while (try left.pop()) is .Ok(id) {
+        let kind = t.all.nodes[id].kind
+        if kind is .Window { number, .. } && !out.contains(number) { out.push(number) }
+        if kind is .Let { value, .. } { left.push(value) }
+        left.append_move(arguments(t.all, kind))
+    }
+    out.sort()
+    out
+}
+
+/// Which outputs of an inner query are the number or the rank of a row, and nothing else.
+pub fn Tree.ranks_of(t: Tree, at: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let q = t.inner[at].query.targets.values.view_of()
+    for i in 0..q.len {
+        let .Window { number, .. } = t.inner[at].tree.all.nodes[q[i].node].kind else { continue }
+        if t.inner[at].tree.window_calls[number].does is .RowNumber | .Rank | .DenseRank { out.push(i.to_u32()) }
+    }
+    out
+}
+
+pub fn Tree.window_call(t: Tree, number: u32) -> WindowCall { t.window_calls[number].clone() }
+
+pub fn Tree.window(t: Tree, at: u32) -> Window { t.windows[at].clone() }
+
+/// Whether two expressions are the same, and are so for every row.
+pub fn Tree.is_same_value(t: Tree, x: Bound, y: Bound) -> bool { is_same(t.all, x.node, y.node) }
+
+fn Tree.window_node(t: Tree, number: u32) -> Option<u32> {
+    for i in 0..t.all.nodes.len() { if t.all.nodes[i].kind is .Window { number: n, .. } && n == number { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// Whether adding a row asks for something, such as the next number of a sequence.
+pub fn Totals.inquires(t: Totals) -> bool {
+    for p in t.programs { if p.inquires() { return true } }
+    false
+}
+
+/// Makes aggregates read other columns, as `Program.read_from` does.
+pub fn Totals.read_from(mut t: Totals, to: (Input) -> Place) { for i in 0..t.programs.len() { t.programs[i].read_from { x => to(x) } } }

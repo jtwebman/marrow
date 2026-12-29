@@ -2,7 +2,38 @@
 namespace expr
 
 /// A table that a statement names, as whoever looked it up found it.
-pub struct NamedTable { pub at: sql.Id<sql.From>, pub found: Result<Table, Error> }
+///
+/// `home` is the query that names it: 0 for the statement, and from 1 on a place in the binder's `views`. `view` is the place
+/// there of its own query, if it's a view.
+pub struct NamedTable { pub at: sql.Id<sql.From>, pub home: u32 = 0, pub found: Result<Table, Error>, pub view: Option<u32> = .None }
+
+/// The query of a view.
+pub struct View {
+    priv ast: sql.Ast
+    priv stmt: sql.Id<sql.Stmt>
+    priv query: sql.Id<sql.Select>
+    /// What its literals and names mean, if that's not the same as for the statement.
+    priv env: Option<Box<types.Env>> = .None
+}
+
+/// `ast` must have just one SELECT.
+pub fn View.of(move ast: sql.Ast) -> Option<View> {
+    if ast.statements.len() != 1 { return .None }
+    let stmt = ast.statements[0].stmt
+    let .Select { select: query } = ast.stmt(stmt) else { return .None }
+    .Some(View { ast, stmt, query })
+}
+
+pub fn View.weight(v: View) -> u64 { std.mem.size_of<View>() + v.ast.weight() }
+pub fn View.read_with(mut v: View, move env: types.Env) { v.env = .Some(Box.new(env)) }
+pub fn View.tables(v: View) -> Vec<sql.Id<sql.From>> { v.ast.tables_named(v.stmt) }
+/// What its FROM names first.
+pub fn View.first_table(v: View) -> Option<sql.Id<sql.From>> {
+    if v.ast.select(v.query).body is .Query { sources, .. } && sources.len > 0 { .Some(v.ast.item(sources, 0)) } else { .None }
+}
+pub fn View.tree(v: View) -> view sql.Ast { v.ast }
+/// Those of its tables whose rows its own FOR UPDATE locks.
+pub fn View.locked(v: View) -> Vec<sql.Id<sql.From>> { v.ast.tables_locked(v.stmt) }
 
 /// Where the rows of a table in the scope come from.
 @derive(Copy, Eq)
@@ -74,7 +105,7 @@ pub fn Binder.read_from(mut b: Binder, mut f: Froms, list: sql.List<sql.From>) f
     }
 }
 
-priv fn Binder.read_item(mut b: Binder, mut f: Froms, id: sql.Id<sql.From>) -> (u32, Item) fails { Error } {
+fn Binder.read_item(mut b: Binder, mut f: Froms, id: sql.Id<sql.From>) -> (u32, Item) fails { Error } {
     let from = b.ast.from(id)
     if !(from.source is .Join { .. }) && f.count == MOST_SOURCES { fail broken("54001", "a statement can read at most $MOST_SOURCES tables", 0) }
     match from.source {
@@ -108,15 +139,70 @@ priv fn Binder.read_item(mut b: Binder, mut f: Froms, id: sql.Id<sql.From>) -> (
 }
 
 /// A table that was looked up, with the names that this FROM gives it.
-priv fn Binder.named_table(b: Binder, id: sql.Id<sql.From>) -> Table fails { Error } {
+priv fn Binder.named_table(mut b: Binder, id: sql.Id<sql.From>) -> Table fails { Error } {
+    let t = b.table_named(id)?
+    renamed(b.ast, id, move t)?
+}
+
+/// The same without the alias.
+fn Binder.table_named(mut b: Binder, id: sql.Id<sql.From>) -> Table fails { Error } {
     for i in 0..b.named.len() {
-        if b.named[i].at.at != id.at { continue }
-        match b.named[i].found {
-            .Ok(t) => return renamed(b.ast, id, Table { origin: .Stored { at: i.to_u32() }, ..t.clone() })?
+        if b.named[i].at.at != id.at || b.named[i].home != b.home { continue }
+        let t: Table = match b.named[i].found {
+            .Ok(t) => t.clone()
             .Err(e) => fail e.clone()
         }
+        let .Some(view) = b.named[i].view else { return Table { origin: .Stored { at: i.to_u32() }, ..t } }
+        let at = b.view_query(view)?
+        let columns = b.now.inner[at].columns.clone()
+        if columns.len() != t.columns.len() { fail broken("XX000", "the view \"${t.name}\" has other columns than its query", 0) }
+        for k in 0..columns.len() { columns[k].name = t.columns[k].name.clone() }
+        return Table { origin: .Query { at: at.to_u32() }, view_at: .Some(i.to_u32()), columns, ..t }
     }
     fail b.cannot("this query", b.ast.from(id).at)
+}
+
+/// How deep views can be made of views, and how many of them a statement can read.
+priv const MOST_DEEP: u64 = 32
+
+/// Checks a view's query, which sees nothing of the one that reads it.
+priv fn Binder.view_query(mut b: Binder, view: u32) -> u64 fails { Error } {
+    if b.homes.len() == MOST_DEEP { fail broken("54001", "views can be at most $MOST_DEEP deep", 0) }
+    if b.views_read == MOST_SOURCES { fail broken("54001", "a statement can read at most $MOST_SOURCES views", 0) }
+    b.views_read += 1
+    let (outside, building) = (std.mem.take(mut b.outside), std.mem.take(mut b.building))
+    b.homes.push(b.home)
+    b.home = view + 1
+    b.settle_in(b.home)
+    let at = b.inner_query(b.views[view].query, false, true)?
+    b.home = b.homes.pop() ?? 0
+    b.settle_in(b.home)
+    b.outside = outside
+    b.building = building
+    at
+}
+
+/// Reads on in the statement or in a view.
+priv fn Binder.settle_in(mut b: Binder, home: u32) {
+    if home == 0 {
+        b.ast = b.main
+        b.env = b.main_env
+        return
+    }
+    b.ast = b.views[home - 1].ast
+    b.env = if b.views[home - 1].env is .Some(own) { own.view() } else { b.main_env }
+}
+
+/// The columns of a view that's being made, and whether rows can be changed through it.
+pub fn Binder.view_columns(mut b: Binder, id: sql.Id<sql.Select>) -> (Vec<Column>, Through) fails { Error } {
+    let at = b.inner_query(id, false, true)?
+    (b.now.inner[at].columns.clone(), through(b.ast, id, b.now.inner[at]))
+}
+
+/// The query of a view that this query names in its FROM, as a place in the binder's `views`.
+fn view_named(named: Vec<NamedTable>, home: u32, id: sql.Id<sql.From>) -> Option<u32> {
+    for x in named { if x.at.at == id.at && x.home == home { return x.view } }
+    .None
 }
 
 /// Gives a table the alias it has in a FROM.
@@ -132,7 +218,11 @@ fn with_alias(ast: sql.Ast, move t: Table, given: Option<sql.Alias>) -> Table fa
     if a.columns.len.to_u64() > there.len() {
         fail broken("42P10", "table \"$alias\" has ${there.len()} columns available but ${a.columns.len} columns specified", 0)
     }
-    for i in 0..a.columns.len { t.columns[there[i]].name = ast.name(a.columns, i).to_owned() }
+    for i in 0..a.columns.len {
+        let c = there[i]
+        if t.id != 0 { t.columns[c].own_name = .Some(t.columns[c].name.clone()) }
+        t.columns[c].name = ast.name(a.columns, i).to_owned()
+    }
     t.alias = .Some(alias)
     t
 }
@@ -168,6 +258,9 @@ pub fn Targets.add(mut t: Targets, name: str, x: Bound) {
 pub struct SortItem { pub at: Option<u64>, pub value: Bound, pub order: types.SortOrder }
 
 /// A query whose parts are checked.
+/// Only rows for which an output is no more than `most`, or less, are wanted.
+pub struct Bar { pub output: u64, pub most: Program, pub is_below: bool }
+
 pub struct Checked {
     pub targets: Targets
     /// `.None` if it's at most one table, and that's the scope's first.
@@ -180,6 +273,8 @@ pub struct Checked {
     pub rows: Option<RowsFrom>
     /// The nodes of all functions that give rows, for `Tree.rows_among`. They count even if nobody reads their outputs.
     pub sets: Vec<u32>
+    /// It has window functions.
+    pub has_windows: bool = false
     pub filter: Option<Bound>
     pub having: Option<Bound>
     /// Without a GROUP BY there are none, though there may be aggregates.
@@ -191,6 +286,10 @@ pub struct Checked {
     pub shared: u64
     pub limit: Option<Bound>
     pub offset: Option<Bound>
+    /// What the query around it asks of its ranks.
+    pub bars: Vec<Bar> = []
+    /// Only its first rows are wanted, though it has no LIMIT.
+    pub is_cut: bool = false
 }
 
 pub fn Checked.new(move targets: Targets) -> Checked {
@@ -247,6 +346,11 @@ pub fn Binder.check_targets(mut b: Binder, targets: sql.List<sql.Target>, part: 
             }
             continue
         }
+        b.open(part)
+        if b.star_of(t.expr)? is .Some(all) {
+            for (name, node) in all { out.add(name, b.close(node)) }
+            continue
+        }
         let v = b.value(t.expr, part)?
         out.origins.push(b.origin(v))
         out.values.push(v)
@@ -265,7 +369,8 @@ pub fn Binder.refuse_parts(b: Binder, s: sql.Select) fails { Error } {
 /// Checks everything after the FROM. Outputs that nothing gave a type become text if they're `settled`.
 pub fn Binder.check_rest(mut b: Binder, id: sql.Id<sql.Select>, settled: bool) -> Checked fails { Error } {
     let s = b.ast.select(id)
-    let .Query { targets, filter, having, group_by, distinct_groups, .. } = s.body else { fail unsupported("this query", 0) }
+    let .Query { targets, filter, having, group_by, distinct_groups, windows, .. } = s.body else { fail unsupported("this query", 0) }
+    b.read_windows(windows)?
     let c = Checked.new(b.check_targets(targets, .Target)?)
     let names = c.targets.names.clone()
     let values = c.targets.values.clone()
@@ -276,18 +381,22 @@ pub fn Binder.check_rest(mut b: Binder, id: sql.Id<sql.Select>, settled: bool) -
     c.shared = b.check_distinct(id, names, mut values, mut c.sort)?
     b.check_limits(s, mut c)?
     if settled { for i in 0..values.len() { values[i] = b.settle(values[i])? } }
+    let grounds = b.window_values()
     let total = c.having is .Some(_)
+    for v in grounds { if v.has_aggregates { total = true } }
     for v in values { if v.has_aggregates { total = true } }
     for k in c.sort { if k.value.has_aggregates { total = true } }
     if total || group_by.len > 0 {
         let all = values.clone()
         for k in c.sort { if k.at is .None { all.push(k.value) } }
         if c.having is .Some(h) { all.push(h) }
+        all.append_move(grounds)
         let g = b.group(keys, sets, distinct_groups, all)?
         if !g.by.is_empty() || !g.sets.is_empty() { c.groups = .Some(g) }
     }
     c.is_total = total || group_by.len > 0
     c.sets = b.find_rows(values, c.sort)
+    c.has_windows = !b.now.window_calls.is_empty()
     b.refuse_aggregates_in_round()?
     let width = values.len()
     for k in c.sort { if k.at is .None { width += 1 } }
@@ -307,7 +416,7 @@ pub fn Binder.check_sort(mut b: Binder, sorts: sql.List<sql.Sort>, names: [str],
     for i in 0..sorts.len {
         let k = b.ast.sort(b.ast.item(sorts, i))
         let (at, x) = b.sorted_value(k.expr, names, mut values, "ORDER BY")?
-        if x.of is .Some(of) && !of.has_order() { fail b.unsorted(of, b.ast.start(k.expr)) }
+        if x.of is .Some(of) && !b.compares(of, true, b.ast.start(k.expr))? { fail b.unsorted(of, b.ast.start(k.expr)) }
         let descending = b.is_backwards(k)?
         let nulls_first = match k.nulls { .Default => descending, .First => true, .Last => false }
         out.push(SortItem { at, value: x, order: types.SortOrder { descending, nulls_first } })
@@ -359,7 +468,7 @@ fn Binder.keys_in(mut b: Binder, item: sql.Id<sql.Expr>, names: [str], mut value
         b.check_group_by(bound)?
         let x = b.settle(bound)?
         if at is .Some(n) { values[n] = x }
-        if x.of is .Some(of) && !of.has_equality() { fail b.error("42883", "could not identify an equality operator for type ${b.env.name_of(of)}", b.ast.start(id)) }
+        if x.of is .Some(of) && !b.compares(of, false, b.ast.start(id))? { fail b.no_equality(of, b.ast.start(id)) }
         out.push(keys.len().to_u32())
         keys.push(x)
     }
@@ -452,8 +561,8 @@ priv fn Binder.sorts_by(b: Binder, sort: [SortItem], at: Option<u64>, x: Bound) 
     false
 }
 
-fn Binder.must_equal(b: Binder, x: Bound) fails { Error } {
-    if x.of is .Some(of) && !of.has_equality() { fail b.error("42883", "could not identify an equality operator for type ${b.env.name_of(of)}", b.at(x.node)) }
+fn Binder.must_equal(mut b: Binder, x: Bound) fails { Error } {
+    if x.of is .Some(of) && !b.compares(of, false, b.at(x.node))? { fail b.no_equality(of, b.at(x.node)) }
 }
 
 // ---- VALUES ----
