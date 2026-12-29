@@ -592,7 +592,7 @@ Before step 5, because everything should work before we test connections and spe
 - deps: S6-3
 - do: `IN`, `EXISTS` and `NOT IN` as joins when nothing is found by key: today each row reads the whole table. Conditions go into queries in `FROM` that lock rows: Postgres then locks only the rows that meet them (the table of differences in `docs/queries.md` has it). Into others they go since S6-4b. An outer join becomes a plain one if an `EXISTS` in the `WHERE` drops the rows with nulls: then `FOR UPDATE` works on it too. Rows with big values are copied less on their way through `LATERAL` and queries in `FROM`. `(a, b) IN (SELECT ..)` compares each row with every row of the query (`Kind.Each` with `others`), even if the query needs nothing from outside: 10,000 with 10,000 are 100 million comparisons. Then aggregates of the query around.
 - landed: `EXISTS`, `IN`, `NOT IN` and the like in a `WHERE`, also of `UPDATE` and `DELETE`, are joins of their own kind (`pkg/expr/semi.blood`, `pkg/run/semi.blood`; how: "`EXISTS`, `IN` and their opposites as joins" in `docs/queries.md`). Two tables of a million rows without an index, on a busy machine: 5 to 7 seconds for the join, 7 to 10 for `EXISTS`, 5 to 7 for `NOT IN`; stock takes about 0.9 for each of them. An `EXISTS` or `IN` that drops an outer join's rows with nulls makes it a plain one, also for `FOR UPDATE`, through queries in `FROM` too. `(a, b) IN (SELECT ..)` is joined like one column, and `NOT IN` with columns that may be null takes up to three joins; where it can't be a join, the rows are looked up in order.
-- left: rows with big values, with S6-3i. The rest has tasks of its own: S6-3j, S6-3k and S6-3l.
+- left: the full set of tests. Rows with big values landed with S6-3i, and the rest has tasks of its own: S6-3j, S6-3k and S6-3l.
 - done when: `EXISTS` over two tables of a million rows without an index takes about as long as the join.
 
 ### S6-3b Functions that give rows
@@ -626,8 +626,10 @@ Before step 5, because everything should work before we test connections and spe
 - done when: random queries with them give the same as stock.
 
 ### S6-3i Long values that a join hands on
-- status: todo
+- status: doing
 - deps: S6-1
+- landed (2026-12-28): a program reads long values where they are, and a join, a function in `FROM` or `LATERAL` hands one on once for each batch (`docs/queries.md`, "Big values"). In the Linux box, two rounds of one run, with others at work: 25 ms without `cardinality(a)` and 34 to 40 with it; stock 30 and 1,768 to 2,879.
+- open: "the same memory" doesn't hold to the letter. Each step that has the row at hand holds a copy, however many rows there are: 0.6 MB more than without `cardinality(a)` for an array of 300 KB, and up to 1.6 with a join. Less needs values that several rows can share, or working out before the join what needs one side only.
 - found (2026-12-28): `SELECT id, cardinality(a) FROM t, unnest(a) x` copies the whole array for each of its elements: 20,000 texts of 100 bytes didn't end within 30 seconds. Every join does that with a long value of either side that's asked for after it. The memory is counted and others get their turn, but it's slow.
 - do: hand on long values without a copy, or work out before the join what only needs one side.
 - done when: the query above takes about as long as without `cardinality(a)`, with the same memory.

@@ -256,6 +256,7 @@ Joins do the same between their steps. Each has a purse of its own for the rows 
 
 - **Reading:** a program finds the long values of its row, or of both rows of a pair, where they are (`Machine.lend`, `expr.AtHand`). Only what it gives out is a copy, and so is an argument of a function with several.
 - **Handing on:** if the row that a join, a function in `FROM` or `LATERAL` gives out has the same long value as the row before it, the batch only notes that (`Batch.repeat`, `pkg/run/batch.blood`). Whoever reads the batch goes through it with `turn_to`, which brings the value down from row to row. Such rows don't fill a batch either, so there's one copy for each batch of them, of up to 256 rows. This goes through any number of joins.
+- **Memory:** each step that has the row at hand holds one copy, so it depends on how many steps there are and not on the rows. With an array of 300 KB beside 3,000 rows, a query that asks for it holds 0.6 to 1.6 MB more than one that doesn't.
 - **Grouping:** what's the same in a whole group, `t.body` in `SELECT t.id, t.body, count(*) .. GROUP BY t.id`, is sorted with the group's first row only.
 - **Still copied for each row:** long values of the side that a join holds, if that has more than one row, those that aggregates read (`sum(length(t.body))`) on their way through the sort, and what a query in `FROM` that can't be merged gives out.
 
