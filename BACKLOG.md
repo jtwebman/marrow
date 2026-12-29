@@ -447,6 +447,14 @@ None right now.
 - do: `oid`, `name`, `"char"`, `real` and `xid`: text, binary and stored forms, keys, casts, operators and totals, as in stock.
 - done when: `types-diff.sh`, `expr-diff.sh` and `sql-diff.sh` find no difference with them among the types.
 
+### S0-M Random tests that spend their time beside the query
+- status: todo (after 0.2.0)
+- deps: S6-3i
+- do: make the helper work in `apps/sql_diff` cheaper. `Crowd.shake` does some of what helper threads do after every stop, and with 0 bytes of memory for sorts there's a stop for each block of the temporary file. In a profile of one slow query of seed 750002, 87% of the time went there and 11% to the query. `History.spill` alone took about half: it locks every slot, also when there's hardly anything to spill.
+- done when: seed 750020 of `long values that steps hand on are the ones that short ones would be` takes less than 100 s on a quiet machine, and the helper work still comes after stops of every kind, at odd moments. A test shows that, or fewer stops with helper work would only look faster.
+- to know: until then run random seeds of `apps/sql_diff` with `BLOOD_TEST_TIMEOUT_MS=400000`, as `scripts/check.sh` does with `--timeout 400`. With the usual 30 s some run out of time.
+- note: measured 2026-12-29 in the Linux box with nothing of ours beside it, about 20 s of building included: 750020 254 s, 750002 71 s, seed 1 23 s.
+
 ### S0-C Build with our own fixes to Blood
 - status: done
 - deps: none
