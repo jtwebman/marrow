@@ -30,7 +30,8 @@ FIXED = {
     # Those that the rows of the others name.
     "pg_proc": f"""oid in (select unnest(array[typinput, typoutput, typreceive, typsend, typmodin, typmodout, typanalyze, typsubscript]::oid[]) from pg_type
         where typname::text = any (array{TYPES + PSEUDO}) and typnamespace = 11 union all select amhandler from pg_am union all
-        select lanvalidator from pg_language where lanname = 'internal')""",
+        select lanvalidator from pg_language where lanname = 'internal' union all
+        select oid from pg_proc where proname in ('enum_in', 'enum_out', 'enum_recv', 'enum_send', 'domain_in', 'domain_recv'))""",
     "pg_am": "amname in ('heap', 'btree')",
     "pg_language": "lanname = 'internal'",
     "pg_tablespace": "true",

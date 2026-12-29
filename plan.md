@@ -95,6 +95,15 @@ The user wants to hear of each of these when it's made, and can change any of th
 - **A column that's dropped keeps its place, and its old values keep their room** until their rows are written again, as in Postgres. So it's instant. Tools find `attisdropped`, and dropped columns count towards the 1600.
 - **Renaming a schema gives each of its tables a new version,** because sessions remember tables with their schemas' names. It locks them for a moment.
 - **Comments of one object take at most 1 MB together** (`54000`), and `COMMENT ON DATABASE` is refused.
+- **Domains** (S6-10c, 2026-12-28). Where they differ from Postgres, and why:
+  - A domain over an enum compares like the enum, and an array of a domain like an array of the type below. Postgres says that there's no operator, which nobody can want.
+  - A parameter declared as a domain is described as the type below it, as columns are in Postgres too. Drivers then know how to send it. It's checked all the same.
+  - An array of a domain that's over an array is refused (`0A000`), because our arrays can't have arrays inside. Hardly anyone makes one.
+  - A domain and everything that it's made of take at most 1 MB (`54000`), as an enum's labels do, because each session that uses it keeps all of that in memory.
+  - Rows from before a rule can always be deleted, and their old index entries go without asking the rule again. As in Postgres, a domain's rules don't count when an expression has to give the same answer always.
+  - A dump writes sequences before types: a domain's default can count with one, and no sequence needs a type.
+  - The rows of a JSON document are checked as they're read, so a query that stops early (`LIMIT`) isn't told of a value that breaks a rule further on. Postgres reads all of them first.
+  - `ALTER TABLE .. DROP COLUMN` of a `serial` column whose sequence a domain's default uses is refused (`0A000`) until the default is changed. The domain could be in any other table.
 - **`marrow schema` is a function in the database,** `marrow_schema()`, and the command only asks for it. So a file, a server and any driver tell the same, and an AI that's only connected through a driver can ask too.
 - **Views** (S6-9, `docs/views.md`). A view keeps the words it was written with, and beside them the number of every table and type it reads. Postgres keeps only a tree of numbers and prints it back in its own layout, so authors lose their comments and formatting.
   - An object's name as a constant in a view, such as `'people'::regclass`, is refused until S6-9c. The name would silently mean another object after a rename.

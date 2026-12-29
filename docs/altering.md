@@ -75,9 +75,10 @@ Adding or dropping a primary key, and the columns above. The rows go from the ol
 
 ## Another type
 
-- **Values that are stored in the same bytes** need no new rows, only a new definition: `varchar(10)` to a longer one or to `text`, `numeric(6,2)` to `numeric(8,2)`, or a time with more digits. `USING a::varchar(20)`, which some migration tools always write, counts as nothing if the column's words would do.
+- **Values that are stored in the same bytes** need no new rows, only a new definition: `varchar(10)` to a longer one or to `text`, `numeric(6,2)` to `numeric(8,2)`, a time with more digits, or a domain to what it's over. `USING a::varchar(20)`, which some migration tools always write, counts as nothing if the column's words would do.
 - **Otherwise every row is written again,** with what `USING` gives or the value cast as an `INSERT` would. `USING` sees the old row, with columns that the same statement drops or changes too.
 - **Checks, indexes and constraints that use the column are read again,** from the words that Postgres shows for them: `CHECK (b > 0)` on a `numeric` column becomes `b > 0::numeric::float8` when that gets the type `float8`. If the words make no sense with the new type, the statement is refused. Checks are proven again, even if no row changes, since they may mean something else now.
+- **A domain with rules** reads every row, and all of them must keep to the rules. One without a value gives `23502` if the domain is `NOT NULL`. The domain can't change meanwhile. A column without a default gets the domain's for new rows.
 - **Foreign keys** must have types that can still be compared, on both sides. Those that refer to the column are proven again once its rows are written, with the other table held so that nobody changes it.
 - **The default** keeps its words. A bare `'5'` has the old type, so it's refused if that can't be cast.
 - An identity column's sequence gets the new type. A `serial`'s keeps its own, as in Postgres.

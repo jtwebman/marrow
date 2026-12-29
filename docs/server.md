@@ -42,7 +42,7 @@ psql "host=192.168.1.20 dbname=app user=ann"
 - **Whoever makes a table, sequence, schema or type owns it.** `OWNER TO`, `REASSIGN OWNED` and `DROP OWNED` work as in Postgres, and a user who still owns something can't be dropped (`2BP01`).
 - **`SET ROLE`, `SET SESSION AUTHORIZATION`** and their `RESET`, `SET LOCAL` and `set_config` work too, and end with the transaction or savepoint as other settings do. `current_user` changes with the next statement, not within the one that calls `set_config`.
 - **Users can be members of others** (`GRANT ann TO bob`, `CREATE ROLE .. IN ROLE`), with `ADMIN`, `INHERIT` and `SET` as in Postgres 19. `pg_has_role` and `pg_auth_members` tell. Two sessions that do this at once wait for each other, so they can't make a circle, which they can in Postgres.
-- **`GRANT` and `REVOKE` work as in Postgres** for tables, their columns, sequences, schemas, types and the database, also for `ALL TABLES IN SCHEMA`, with `WITH GRANT OPTION`, `GRANTED BY`, `CASCADE` and `PUBLIC`. So does `ALTER DEFAULT PRIVILEGES`. `relacl` and its like show the rights, and `has_table_privilege` and its like answer by them.
+- **`GRANT` and `REVOKE` work as in Postgres** for tables, their columns, sequences, schemas, types, domains and the database, also for `ALL TABLES IN SCHEMA`, with `WITH GRANT OPTION`, `GRANTED BY`, `CASCADE` and `PUBLIC`. So does `ALTER DEFAULT PRIVILEGES`. `relacl` and its like show the rights, and `has_table_privilege` and its like answer by them.
 - **Where rights differ from Postgres:**
   - Rights on Postgres's own tables, schemas (`public` aside) and types, on functions, on system columns such as `ctid`, on a sequence's columns and on the type of a table's rows can't be changed (`0A000`).
   - If you revoke a right on a table that you may not revoke, you're warned once, not once more for each column. If you may revoke only some, `REVOKE ALL` revokes those, where Postgres can refuse with `permission denied for column "tableoid"`.
@@ -70,6 +70,8 @@ A user that isn't a superuser may do with their own tables what they like, and w
 - **`PUBLIC` may use the schema `public` but not make tables there,** as in Postgres since version 15: `GRANT CREATE ON SCHEMA public TO app`.
 - **`CREATEROLE`** lets a user make roles and manage those they made, but give nobody more than they have. Unlike in Postgres, **only a superuser can remove the last password**, because without any, programs on this computer get in by any name.
 - **As long as nobody has a password, rights protect nothing** from programs on this computer, since they can log in by any name. The same goes for whoever can open the file: the library, `marrow app.db` and `marrow dump` are always the owner. They don't log in, so settings of a user or the database don't count there. A program that uses the library can hold itself back with `SET ROLE`.
+- **Enums and domains take `USAGE`** from whoever builds on them: a column, another domain, a view with a column of one, or a check, a default, a generated column, an index, a policy or a view that names one. Reading and writing such columns, and casts in queries, take nothing, as in Postgres. Unlike there, an expression that uses an enum or a domain without naming it (`check (state = 'new')`) takes no `USAGE`.
+- **Whoever owns a domain hears nothing of others' values.** If a new check fails with an error for a value in a table that they may not read, the message names only the column. Postgres shows the value.
 - **A bit stricter than Postgres:** a query in `WITH` that nobody reads takes its rights too. In a transaction that keeps to an old snapshot, `USAGE` on a schema goes by that snapshot, and all else by what's true now.
 
 ### Rules about rows
@@ -103,7 +105,7 @@ Forgetting a check should be a refusal and not a hole, so there are few places t
 - **`Need.reader`** is the view that reads the table, if there is one: then the rights of the view's owner count, unless it has `security_invoker`. For the view itself those of whoever runs the query do.
 - **A plan is checked each time that it runs,** unless nothing in the catalog has changed since the last time. Don't keep an answer about rights anywhere else.
 - **Changes to the catalog** ask in `pkg/catalog/guard.blood` before they lock anything. `Change.plan` refuses a statement of a user that isn't a superuser if it asked nothing.
-- **An error that shows a row's values** fills in `expr.Error.telling`, which says what one must be allowed to read for that.
+- **An error that shows a row's values** fills in `expr.Error.telling`, which says what one must be allowed to read for that, and in `message` what to say instead if the message itself shows one.
 - **Whatever plans a way to a table's rows** calls `Setting.must_be_ruled` (`pkg/run/ruled.blood`), which fails if the table has rules that nobody added. New rows go by `Target.guards`. Then add statements to `SPYING` in `pkg/marrow/rows_tests.blood`, which runs each with and without hidden rows and wants the same answer, and to `scripts/rule_scripts.py`.
 - **Then add the statement to `WAYS_IN` or `OWNERS_ONLY`** in `pkg/marrow/rights_tests.blood`, which tries it without each of its rights, and to `scripts/grant_scripts.py`, which compares it with stock.
 

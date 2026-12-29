@@ -8,10 +8,12 @@ priv enum Thing {
     /// One of Postgres's own tables.
     Stock { place: u64 }
     Schema { id: u32, name: str }
-    /// `is_ready` once defaults that are only null are gone, which stock has no rows for.
-    Table { table: Table, how: expr.Spelling, is_ready: bool }
+    Table { table: Table, how: expr.Spelling }
     Sequence { sequence: Sequence }
+    /// An enum.
     Type { of: OwnType }
+    /// From its shape, with what its arrays are called.
+    Domain { of: Table, array: str, how: expr.Spelling }
     Collation { id: u32, collation: types.Collation }
     /// The comments on an object and its columns.
     Remarks { object: u32, remarks: Vec<Remark> }
@@ -87,7 +89,8 @@ pub fn SystemScan.new(id: u32, who: Session, only: Option<u32>) -> SystemScan {
     let stages: Vec<Stage> = if only is .Some(one) { [.One { id: one }] } else {
         match table {
             "pg_class" | "pg_attribute" => [.Sequences { after: 0 }, .Tables { after: 0 }, .Stock { next: 0 }]
-            "pg_index" | "pg_constraint" | "pg_attrdef" | "pg_policy" | "pg_rewrite" => [.Tables { after: 0 }]
+            "pg_index" | "pg_attrdef" | "pg_policy" | "pg_rewrite" => [.Tables { after: 0 }]
+            "pg_constraint" => [.Types { after: 0 }, .Tables { after: 0 }]
             "pg_depend" => [.Sequences { after: 0 }, .Types { after: 0 }, .Tables { after: 0 }]
             "pg_type" => [.Types { after: 0 }, .Fixed { from: 0 }]
             "pg_enum" => [.Types { after: 0 }]
@@ -113,7 +116,7 @@ priv const MOST_ROOM: u64 = 1 << 30
 pub const SCAN_ROOM: u64 = 64 << 10
 
 /// About how many bytes it takes beside the row.
-pub fn SystemScan.weight(x: SystemScan) -> u64 { SCAN_ROOM + x.reader.weight() + x.facts.rights_weight() + match x.thing { .Some(.Table { table, .. }) => table.weight() + x.room, .Some(.Type { of }) => of.of.weight(), _ => 0 } }
+pub fn SystemScan.weight(x: SystemScan) -> u64 { SCAN_ROOM + x.reader.weight() + x.facts.rights_weight() + match x.thing { .Some(.Table { table, .. }) => table.weight() + x.room, .Some(.Domain { of, .. }) => of.weight() + x.room, .Some(.Type { of }) => of.weight(), _ => 0 } }
 
 /// The next row. If it stops, call it again: it goes on from there.
 pub fn SystemScan.next(mut x: SystemScan, s: store.Store, mut w: store.Worker, v: store.View) -> Scanned fails { store.Stop, expr.Error } {
@@ -125,7 +128,7 @@ pub fn SystemScan.next(mut x: SystemScan, s: store.Store, mut w: store.Worker, v
             x.given = 0
             x.room = LITTLE_ROOM
             if x.thing is .Some(thing) { x.count = x.facts.count(x.place, thing) }
-            if x.thing is .Some(.Table { .. }) || x.facts.rights_weight() > 0 { return .Heavier }
+            if x.thing is .Some(.Table { .. } | .Domain { .. }) || x.facts.rights_weight() > 0 { return .Heavier }
             continue
         }
         match try x.prepared() {
@@ -145,10 +148,13 @@ pub fn SystemScan.next(mut x: SystemScan, s: store.Store, mut w: store.Worker, v
 
 /// The next row of what gives them now.
 priv fn SystemScan.prepared(mut x: SystemScan) -> Option<Vec<types.Value>> fails { expr.Error } {
-    if x.thing is .Some(.Table { table, how, is_ready }) && (!is_ready || how.most != x.room) {
-        let (t, h) = (table.clone(), expr.Spelling { most: x.room, ..how.clone() })
-        if !is_ready { t.drop_null_defaults(h)? }
-        let ready: Thing = .Table { table: t, how: h, is_ready: true }
+    if x.thing is .Some(.Table { table, how }) && how.most != x.room {
+        let ready: Thing = .Table { table: table.clone(), how: expr.Spelling { most: x.room, ..how.clone() } }
+        x.count = x.facts.count(x.place, ready)
+        x.thing = .Some(ready)
+    }
+    if x.thing is .Some(.Domain { of, array, how }) && how.most != x.room {
+        let ready: Thing = .Domain { of: of.clone(), array: array.clone(), how: expr.Spelling { most: x.room, ..how.clone() } }
         x.count = x.facts.count(x.place, ready)
         x.thing = .Some(ready)
     }
@@ -157,10 +163,6 @@ priv fn SystemScan.prepared(mut x: SystemScan) -> Option<Vec<types.Value>> fails
     let values = x.facts.row(x.place, thing, x.given, x.who)?
     x.given += 1
     .Some(values)
-}
-
-priv fn Table.drop_null_defaults(mut t: Table, how: expr.Spelling) fails { expr.Error } {
-    for i in 0..t.columns.len() { if t.columns[i].default_id != 0 && t.default_text(i, how)?.is_none() { t.columns[i].default_id = 0 } }
 }
 
 /// Turns to the next object, if this stage has one.
@@ -223,7 +225,7 @@ priv fn SystemScan.table_thing(mut x: SystemScan, s: store.Store, mut w: store.W
     let .Some(table) = x.reader.kept_table(s, mut w, v, id, "")? else { return .None }
     let how = x.reader.spelling(s, mut w, v, x.who, table)?
     x.know_rights(s, mut w, v, id)?
-    .Some(.Table { table, how, is_ready: false })
+    .Some(.Table { table, how })
 }
 
 priv fn SystemScan.sequence_thing(mut x: SystemScan, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Option<Thing> fails { store.Stop, expr.Error } {
@@ -258,6 +260,11 @@ priv fn SystemScan.role_thing(mut x: SystemScan, s: store.Store, mut w: store.Wo
 
 priv fn SystemScan.type_thing(mut x: SystemScan, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Option<Thing> fails { store.Stop, expr.Error } {
     x.know_rights(s, mut w, v, id)?
+    if x.reader.shape_at(s, mut w, v, id)? is .Some(d) {
+        let own = x.reader.read_type(s, mut w, v, id)? ?? fail damaged("type $id is missing")
+        let how = x.reader.domain_spelling(s, mut w, v, x.who, d)?
+        return .Some(.Domain { of: d.clone(), array: own.array(), how })
+    }
     if x.reader.own_type(s, mut w, v, id)? is .Some(of) { .Some(.Type { of }) } else { .None }
 }
 
@@ -276,6 +283,7 @@ priv fn SystemScan.find(mut x: SystemScan, s: store.Store, mut w: store.Worker, 
     }
     if x.reader.item(s, mut w, v, sequence_key(id))?.is_some() { return x.sequence_thing(s, mut w, v, id)? }
     let table = if x.reader.item(s, mut w, v, home_key(id))? is .Some(home) { home.number(0)? } else { id }
+    if types.Type.from_oid(table) is .Some(.Domain(_)) && x.reader.read_type(s, mut w, v, table)?.is_some() { return x.type_thing(s, mut w, v, table)? }
     x.table_thing(s, mut w, v, table)?
 }
 

@@ -74,16 +74,20 @@ where pg_has_role(a.oid, 'USAGE')
 -- information_schema.attributes
 
 -- information_schema.check_constraints
-select current_database(), n.nspname, k.conname, case k.contype when 'c' then pg_get_expr(k.conbin, k.conrelid) else a.attname::text || ' IS NOT NULL' end
-from pg_constraint k join pg_namespace n on n.oid = k.connamespace join pg_class c on c.oid = k.conrelid left join pg_attribute a on a.attrelid = k.conrelid and a.attnum = k.conkey[1]
-where k.contype in ('c', 'n') and k.conrelid <> 0
-    and pg_has_role(c.relowner, 'USAGE')
+select current_database(), n.nspname, k.conname, case k.contype when 'c' then pg_get_expr(k.conbin, k.conrelid) else coalesce(a.attname::text, 'VALUE') || ' IS NOT NULL' end
+from pg_constraint k join pg_namespace n on n.oid = k.connamespace left join pg_class c on c.oid = k.conrelid left join pg_type t on t.oid = k.contypid
+    left join pg_attribute a on a.attrelid = k.conrelid and a.attnum = k.conkey[1]
+where k.contype in ('c', 'n') and pg_has_role(coalesce(c.relowner, t.typowner), 'USAGE')
 
 -- information_schema.collations
 select current_database(), n.nspname, c.collname, 'NO PAD'
 from pg_collation c join pg_namespace n on n.oid = c.collnamespace where c.collencoding in (-1, 6)
 
 -- information_schema.column_domain_usage
+select current_database(), tn.nspname, t.typname, current_database(), n.nspname, c.relname, a.attname
+from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace
+    join pg_type t on t.oid = a.atttypid join pg_namespace tn on tn.oid = t.typnamespace
+where a.attnum > 0 and not a.attisdropped and c.relkind in ('r', 'v', 'f', 'p') and t.typtype = 'd' and pg_has_role(t.typowner, 'USAGE')
 
 -- information_schema.column_privileges
 select distinct g.rolname, coalesce(t.rolname, 'PUBLIC'), current_database(), c.nspname, c.relname, a.attname, p.name
@@ -104,24 +108,30 @@ from (select c.oid, 0 as place, n.nspname, c.relname, c.relowner, i.item
     join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped and (c.place = 0 or a.attnum = c.place)
 where strpos(x.may, p.letter) > 0 and (pg_has_role(g.oid, 'USAGE') or t.oid is null or pg_has_role(t.oid, 'USAGE'))
 
+-- information_schema.column_udt_usage
+select current_database(), bn.nspname, b.typname, current_database(), n.nspname, c.relname, a.attname
+from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace join pg_type t on t.oid = a.atttypid
+    join pg_type b on b.oid = case t.typtype when 'd' then t.typbasetype else t.oid end join pg_namespace bn on bn.oid = b.typnamespace
+where a.attnum > 0 and not a.attisdropped and c.relkind in ('r', 'v', 'f', 'p') and pg_has_role(b.typowner, 'USAGE')
+
 -- information_schema.columns
 select current_database(), n.nspname, c.relname, a.attname, a.attnum
     , case when a.attgenerated = '' then pg_get_expr(d.adbin, d.adrelid) end
-    , case when a.attnotnull then 'NO' else 'YES' end
-    , case when t.typelem <> 0 and t.typlen = -1 then 'ARRAY' when t.typnamespace = 11 then format_type(a.atttypid, null) else 'USER-DEFINED' end
-    , case when a.atttypid in (1042, 1043) and a.atttypmod <> -1 then a.atttypmod - 4 when a.atttypid in (1560, 1562) and a.atttypmod <> -1 then a.atttypmod end
-    , case when a.atttypid in (25, 1042, 1043) then case when a.atttypmod = -1 or a.atttypid = 25 then 1073741824 else (a.atttypmod - 4) * 4 end end
-    , case a.atttypid when 21 then 16 when 23 then 32 when 20 then 64 when 700 then 24 when 701 then 53
-        when 1700 then case when a.atttypmod <> -1 then ((a.atttypmod - 4) >> 16) & 65535 end end
-    , case when a.atttypid in (20, 21, 23, 700, 701) then 2 when a.atttypid = 1700 then 10 end
-    , case when a.atttypid in (20, 21, 23) then 0 when a.atttypid = 1700 and a.atttypmod <> -1 then (a.atttypmod - 4) & 65535 end
-    , case when a.atttypid = 1082 then 0 when a.atttypid in (1083, 1114, 1184, 1266) then case when a.atttypmod < 0 then 6 else a.atttypmod end
-        when a.atttypid = 1186 then case when a.atttypmod < 0 or a.atttypmod & 65535 = 65535 then 6 else a.atttypmod & 65535 end end
-    , case when a.atttypid = 1186 and format_type(a.atttypid, a.atttypmod) like 'interval %' then upper(substr(format_type(a.atttypid, a.atttypmod), 10)) end
+    , case when a.attnotnull or t.typnotnull then 'NO' else 'YES' end
+    , case when b.typelem <> 0 and b.typlen = -1 then 'ARRAY' when b.typnamespace = 11 then format_type(b.oid, null) else 'USER-DEFINED' end
+    , case when b.oid in (1042, 1043) and greatest(a.atttypmod, t.typtypmod) <> -1 then greatest(a.atttypmod, t.typtypmod) - 4 when b.oid in (1560, 1562) and greatest(a.atttypmod, t.typtypmod) <> -1 then greatest(a.atttypmod, t.typtypmod) end
+    , case when b.oid in (25, 1042, 1043) then case when greatest(a.atttypmod, t.typtypmod) = -1 or b.oid = 25 then 1073741824 else (greatest(a.atttypmod, t.typtypmod) - 4) * 4 end end
+    , case b.oid when 21 then 16 when 23 then 32 when 20 then 64 when 700 then 24 when 701 then 53
+        when 1700 then case when greatest(a.atttypmod, t.typtypmod) <> -1 then ((greatest(a.atttypmod, t.typtypmod) - 4) >> 16) & 65535 end end
+    , case when b.oid in (20, 21, 23, 700, 701) then 2 when b.oid = 1700 then 10 end
+    , case when b.oid in (20, 21, 23) then 0 when b.oid = 1700 and greatest(a.atttypmod, t.typtypmod) <> -1 then (greatest(a.atttypmod, t.typtypmod) - 4) & 65535 end
+    , case when b.oid = 1082 then 0 when b.oid in (1083, 1114, 1184, 1266) then case when greatest(a.atttypmod, t.typtypmod) < 0 then 6 else greatest(a.atttypmod, t.typtypmod) end
+        when b.oid = 1186 then case when greatest(a.atttypmod, t.typtypmod) < 0 or greatest(a.atttypmod, t.typtypmod) & 65535 = 65535 then 6 else greatest(a.atttypmod, t.typtypmod) & 65535 end end
+    , case when b.oid = 1186 and format_type(b.oid, greatest(a.atttypmod, t.typtypmod)) like 'interval %' then upper(substr(format_type(b.oid, greatest(a.atttypmod, t.typtypmod)), 10)) end
     , null, null, null, null
     , case when k.nspname is not null then current_database() end, k.nspname, k.collname
-    , null, null, null
-    , current_database(), tn.nspname, t.typname
+    , case t.typtype when 'd' then current_database() end, case t.typtype when 'd' then tn.nspname end, case t.typtype when 'd' then t.typname end
+    , current_database(), bn.nspname, b.typname
     , null, null, null, null
     , a.attnum, 'NO'
     , case when a.attidentity in ('a', 'd') then 'YES' else 'NO' end
@@ -132,6 +142,7 @@ select current_database(), n.nspname, c.relname, a.attname, a.attnum
     , case when c.relkind in ('r', 'p') or c.relkind in ('v', 'f') and pg_column_is_updatable(c.oid, a.attnum, false) then 'YES' else 'NO' end
 from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace
     join pg_type t on t.oid = a.atttypid join pg_namespace tn on tn.oid = t.typnamespace
+    join pg_type b on b.oid = case t.typtype when 'd' then t.typbasetype else t.oid end join pg_namespace bn on bn.oid = b.typnamespace
     left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
     left join (select o.oid, o.collname, m.nspname from pg_collation o join pg_namespace m on m.oid = o.collnamespace where m.nspname <> 'pg_catalog' or o.collname <> 'default') k
         on k.oid = a.attcollation
@@ -157,8 +168,36 @@ where k.contype in ('p', 'u', 'f') and c.relkind in ('r', 'p')
     and pg_has_role(c.relowner, 'USAGE')
 
 -- information_schema.domain_constraints
+select current_database(), m.nspname, k.conname, current_database(), n.nspname, t.typname
+    , case when k.condeferrable then 'YES' else 'NO' end, case when k.condeferred then 'YES' else 'NO' end
+from pg_constraint k join pg_namespace m on m.oid = k.connamespace join pg_type t on t.oid = k.contypid join pg_namespace n on n.oid = t.typnamespace
+where (pg_has_role(t.typowner, 'USAGE') or has_type_privilege(t.oid, 'USAGE'))
+
+-- information_schema.domain_udt_usage
+select current_database(), bn.nspname, b.typname, current_database(), n.nspname, t.typname
+from pg_type t join pg_namespace n on n.oid = t.typnamespace join pg_type b on b.oid = t.typbasetype join pg_namespace bn on bn.oid = b.typnamespace
+where t.typtype = 'd' and pg_has_role(b.typowner, 'USAGE')
 
 -- information_schema.domains
+select current_database(), n.nspname, t.typname
+    , case when t.typelem <> 0 and t.typlen = -1 then 'ARRAY' when b.typnamespace = 11 then format_type(b.oid, null) else 'USER-DEFINED' end
+    , case when b.oid in (1042, 1043) and t.typtypmod <> -1 then t.typtypmod - 4 when b.oid in (1560, 1562) and t.typtypmod <> -1 then t.typtypmod end
+    , case when b.oid in (25, 1042, 1043) then case when t.typtypmod = -1 or b.oid = 25 then 1073741824 else (t.typtypmod - 4) * 4 end end
+    , null, null, null
+    , case when k.nspname is not null then current_database() end, k.nspname, k.collname
+    , case b.oid when 21 then 16 when 23 then 32 when 20 then 64 when 700 then 24 when 701 then 53
+        when 1700 then case when t.typtypmod <> -1 then ((t.typtypmod - 4) >> 16) & 65535 end end
+    , case when b.oid in (20, 21, 23, 700, 701) then 2 when b.oid = 1700 then 10 end
+    , case when b.oid in (20, 21, 23) then 0 when b.oid = 1700 and t.typtypmod <> -1 then (t.typtypmod - 4) & 65535 end
+    , case when b.oid = 1082 then 0 when b.oid in (1083, 1114, 1184, 1266) then case when t.typtypmod < 0 then 6 else t.typtypmod end
+        when b.oid = 1186 then case when t.typtypmod < 0 or t.typtypmod & 65535 = 65535 then 6 else t.typtypmod & 65535 end end
+    , case when b.oid = 1186 and format_type(b.oid, t.typtypmod) like 'interval %' then upper(substr(format_type(b.oid, t.typtypmod), 10)) end
+    , null, t.typdefault, current_database(), bn.nspname, b.typname
+    , null, null, null, null, 1
+from pg_type t join pg_namespace n on n.oid = t.typnamespace join pg_type b on b.oid = t.typbasetype join pg_namespace bn on bn.oid = b.typnamespace
+    left join (select o.oid, o.collname, m.nspname from pg_collation o join pg_namespace m on m.oid = o.collnamespace where m.nspname <> 'pg_catalog' or o.collname <> 'default') k
+        on k.oid = t.typcollation
+where t.typtype = 'd' and (pg_has_role(t.typowner, 'USAGE') or has_type_privilege(t.oid, 'USAGE'))
 
 -- information_schema.element_types
 select current_database(), n.nspname, c.relname, 'TABLE', a.attnum
@@ -172,6 +211,18 @@ from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on
     left join (select o.oid, o.collname, m.nspname from pg_collation o join pg_namespace m on m.oid = o.collnamespace where m.nspname <> 'pg_catalog' or o.collname <> 'default') k
         on k.oid = a.attcollation
 where a.attnum > 0 and not a.attisdropped and c.relkind in ('r', 'v', 'f', 'p') and t.typlen = -1
+union all
+select current_database(), n.nspname, d.typname, 'DOMAIN', 1
+    , case when e.typnamespace = 11 then format_type(e.oid, null) else 'USER-DEFINED' end
+    , null, null, null, null, null
+    , case when k.nspname is not null then current_database() end, k.nspname, k.collname
+    , null, null, null, null, null, null
+    , current_database(), en.nspname, e.typname, null, null, null, null, 'a1'
+from pg_type d join pg_namespace n on n.oid = d.typnamespace
+    join pg_type t on t.oid = d.typbasetype join pg_type e on e.oid = t.typelem join pg_namespace en on en.oid = e.typnamespace
+    left join (select o.oid, o.collname, m.nspname from pg_collation o join pg_namespace m on m.oid = o.collnamespace where m.nspname <> 'pg_catalog' or o.collname <> 'default') k
+        on k.oid = d.typcollation
+where d.typtype = 'd' and t.typlen = -1
 
 -- information_schema.enabled_roles
 select rolname from pg_authid where pg_has_role(oid, 'USAGE')
