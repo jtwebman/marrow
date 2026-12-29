@@ -537,7 +537,7 @@ priv fn check_answer(x: Answer, asked: str, seed: u64) needs { std.test.Asserts 
 
 /// Which story to play.
 @derive(Copy)
-priv enum Play { Random { odds: Odds }, Refusals, Cancels, Naps, Queue, Chances, Choices, Unsupported, Garbage { seed: u64 }, SlowClient, Turns, Crowd, FullHouse, Leaver, Heirs, Hears, Portals, Promises, NamesGiven, Lookalikes, Fetches { seed: u64 }, Origins, Copies, Limits, Stops, Sorts, Fresh, Ends, Rules, Passwords, Habits, Public, Heavy { mb: u64 }, Enough, Burdens { seed: u64, mb: u64 }, LongRows, Starved, FailedPortals, Remains }
+priv enum Play { Random { odds: Odds }, Refusals, Cancels, Naps, Queue, GivesBack, Chances, Choices, Unsupported, Garbage { seed: u64 }, SlowClient, Turns, Crowd, FullHouse, Leaver, Heirs, Hears, Portals, Promises, NamesGiven, Lookalikes, Fetches { seed: u64 }, Origins, Copies, Limits, Stops, Sorts, Fresh, Ends, Rules, Passwords, Habits, Public, Heavy { mb: u64 }, Enough, Burdens { seed: u64, mb: u64 }, LongRows, Starved, FailedPortals, Remains }
 
 @derive(Copy)
 priv struct Odds { faults: std.sim.NetFaults, cancels: bool, leaves: bool }
@@ -694,6 +694,7 @@ priv fn run_town(f: Front, move helpers: Option<session.Helpers>, seed: u64, pla
         .Cancels => cancels(f, mut t)?
         .Naps => naps(f, mut t)?
         .Queue => queue(f, mut t)?
+        .GivesBack => gives_back(f, mut t)?
         .Chances => chances(f, mut t)?
         .Choices => choices(f, mut t)?
         .Limits => limits(f, mut t)?
@@ -2406,6 +2407,102 @@ priv fn half_changed(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std
     hang_up(c.fd)
 }
 
+/// What A does first, what B does, and what A does then, so that it gives back something that it held.
+const GIVE_BACKS: [(str, str, str, str); 24] = [
+    ("a deferred check", "delete from parents where id = 1", "begin; delete from kids where id = 10; insert into kids values (10, 1); commit", "select id from kids where id = 10 for key share")
+    ("SET CONSTRAINTS", "delete from parents where id = 1", "begin; delete from kids where id = 10; insert into kids values (10, 1); set constraints all immediate", "select id from kids where id = 10 for key share")
+    ("a key that waits", "", "begin; delete from kids where id = 10; insert into kids values (10, 1)", "select id from kids where id = 10 for key share")
+    ("a key that's skipped", "", "begin; delete from kids where id = 10; insert into kids values (10, 1)", "select id from kids where id = 10 for key share skip locked")
+    ("a key that's skipped by LIMIT", "", "begin; delete from kids where id = 10; insert into kids values (10, 1)", "select id from kids order by id limit 1 for key share skip locked")
+    ("a row whose entry waits", "", "begin; insert into codes values (1, 1)", "select id from parents where id = 1 for update")
+    ("a row whose entry is skipped", "", "begin; insert into codes values (1, 1)", "select id from parents where id = 1 for update skip locked")
+    ("a row whose entry is skipped by LIMIT", "", "begin; insert into codes values (1, 1)", "select id from parents order by id limit 1 for update skip locked")
+    ("a row whose entry is refused", "savepoint s", "begin; insert into codes values (1, 1)", "select id from parents where id = 1 for update nowait")
+    ("a circle by an entry", "", "begin; insert into codes values (1, 1); update jobs set n = 0 where id = 1", "select id from parents where id = 1 for update")
+    ("a circle by a key", "", "begin; delete from kids where id = 10; insert into kids values (10, 1); update jobs set n = 0 where id = 1", "select id from kids where id = 10 for key share")
+    ("DO SELECT and an entry", "", "begin; insert into codes values (1, 1)", "insert into parents values (1, 7) on conflict (id) do select for update returning id")
+    ("DO UPDATE and an entry", "", "begin; insert into codes values (1, 1); delete from codes", "insert into parents values (1, 7) on conflict (id) do update set code = 8")
+    ("DO SELECT and a row that moves", "", "begin; update parents set id = 5 where id = 1", "insert into parents values (1, 7) on conflict (id) do select for update returning id")
+    ("DO SELECT and a code that moves", "", "begin; update parents set code = 5 where id = 1", "insert into parents values (9, 1) on conflict (code) do select for update returning id")
+    ("DO UPDATE and a code that moves", "", "begin; update parents set code = 5 where id = 1", "insert into parents values (9, 1) on conflict (code) do update set code = 8")
+    ("DO NOTHING and a code that's deleted", "", "begin; delete from parents where id = 2", "insert into parents values (8, 8), (9, 2) on conflict do nothing")
+    ("a new child whose parent comes back", "", "begin; update parents set code = 5 where id = 1; update parents set code = 1 where id = 1", "insert into codes values (2, 1)")
+    ("a circle by a new child", "", "begin; update parents set code = 5 where id = 1; update parents set code = 1 where id = 1; update jobs set n = 0 where id = 1", "insert into codes values (2, 1)")
+    ("ROLLBACK TO after a change", "", "", "savepoint s; update jobs set n = 1 where id = 3; rollback to s")
+    ("ROLLBACK TO after holding a row", "", "", "savepoint s; select id from jobs where id = 3 for update; rollback to s")
+    ("ROLLBACK TO a change that's waited for", "savepoint s; update jobs set n = 1 where id = 3", "begin; update jobs set n = 2 where id = 3", "rollback to s")
+    ("ROLLBACK TO a row that's waited for", "savepoint s; select id from jobs where id = 3 for update", "begin; update jobs set n = 2 where id = 3", "rollback to s")
+    ("ROLLBACK TO a statement that failed", "savepoint s", "", "update jobs set n = 1 / (id - 4) where id in (3, 4)")
+]
+
+priv fn Town.pass_all(mut t: Town, f: Front, mut a: Client, mut b: Client, mut c: Client, turns: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let r = std.rand.seeded(3)
+    for _ in 0..turns {
+        t.turn(f, mut r)?
+        a.act(mut r)
+        b.act(mut r)
+        c.act(mut r)
+    }
+}
+
+priv fn Client.is_told(c: Client, from: u64) -> bool { c.answers[from..].any { x => x.codes.contains("40P01") } }
+
+/// C waits for A because of job 1 all the time. Whatever A gives back meanwhile, that isn't forgotten: once A wants job 2, which C
+/// has, one of them hears of it.
+priv fn gives_back(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let (a, b, c) = (visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ME)?)
+    let made = t.answer(f, mut a, "create table jobs (id int primary key, n int); create table parents (id int primary key, code int unique); create table kids (id int primary key, parent int references parents deferrable initially deferred); create table codes (id int primary key, code int references parents (code))")?
+    assert made.codes.is_empty()
+    let wrong: Vec<str> = []
+    for (name, first, other, then) in GIVE_BACKS {
+        assert t.answer(f, mut a, "delete from kids; delete from codes; delete from parents; delete from jobs; insert into parents values (1, 1), (2, 2); insert into kids values (10, 1); insert into jobs select i, 0 from generate_series(1, 4) i")?.codes.is_empty()
+        let (at_a, at_b, at_c) = (a.answers.len(), b.answers.len(), c.answers.len())
+        assert t.answer(f, mut a, "begin; update jobs set n = 1 where id = 1; $first")?.codes.is_empty()
+        if other != "" { b.ask(other) }
+        t.pass_all(f, mut a, mut b, mut c, 400)?
+        let b_waits = b.waits
+        assert t.answer(f, mut c, "begin; update jobs set n = 3 where id = 2")?.codes.is_empty()
+        c.ask("update jobs set n = 3 where id = 1")
+        t.pass_all(f, mut a, mut b, mut c, 400)?
+        assert c.waits
+        a.ask(then)
+        t.pass_all(f, mut a, mut b, mut c, 800)?
+        if a.waits {
+            // Only B can be in the way. If it waits itself, that's a circle.
+            if b.waits { wrong.push("$name: both wait") }
+            if other != "" && !b.waits { let _ = t.answer(f, mut b, "commit")? }
+            t.pass_all(f, mut a, mut b, mut c, 800)?
+        }
+        if !a.waits && a.answers[a.answers.len() - 1].status == 'E' && first.starts_with("savepoint") { assert t.answer(f, mut a, "rollback to s")?.status == 'T' }
+        if first.starts_with("savepoint") && b_waits && b.waits { wrong.push("$name: B wasn't told that it can go on") }
+        if !a.waits && !a.is_told(at_a) {
+            if !c.waits { wrong.push("$name: C goes on too early") }
+            if a.answers[a.answers.len() - 1].status != 'T' { wrong.push("$name: A failed by itself, with ${a.answers[a.answers.len() - 1].codes}") }
+            a.ask("update jobs set n = 2 where id = 2")
+            t.pass_all(f, mut a, mut b, mut c, 800)?
+            if a.waits && c.waits || !(a.is_told(at_a) || c.is_told(at_c)) { wrong.push("$name: A and C wait for each other") }
+        }
+        // Whoever still waits is told to stop, so that the next case can begin.
+        for turn in 0u64..3 {
+            if a.waits { ask_to_cancel(a, true) }
+            if b.waits { ask_to_cancel(b, true) }
+            if c.waits { ask_to_cancel(c, true) }
+            t.pass_all(f, mut a, mut b, mut c, 400)?
+            if turn < 2 {
+                if !a.waits { a.ask("rollback") }
+                if !b.waits { b.ask("rollback") }
+                if !c.waits { c.ask("rollback") }
+                t.pass_all(f, mut a, mut b, mut c, 400)?
+            }
+        }
+        assert !a.waits && !b.waits && !c.waits && at_b <= b.answers.len()
+    }
+    std.test.assert_eq(std.text.join(wrong, "\n"), wrong.len(), 0)
+    hang_up(a.fd)
+    hang_up(b.fd)
+    hang_up(c.fd)
+}
+
 /// Clients that take jobs from a table, and that wait for each other's rows.
 priv fn queue(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
     let (a, b, c) = (visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ME)?)
@@ -3854,6 +3951,10 @@ test "whoever sleeps or waits for an advisory lock holds nobody up, and can alwa
 
 test "whoever waits for a row that FOR UPDATE holds goes on once it's free, and no more rows are held than were asked for" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Queue)? }
+}
+
+test "whatever a transaction gives back before it ends, who waits for it is neither forgotten nor left asleep" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .GivesBack)? }
 }
 
 test "random numbers, UUIDs and the time come to every client, however it asks" {
