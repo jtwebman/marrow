@@ -6,7 +6,7 @@ Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their 
 ## Current state (2026-12-28)
 - Works: storage with crash safety, transactions with history, backups, SQL on several tables (joins, grouping, queries in queries, `UNION`, `WITH` and `WITH RECURSIVE`), numbers that count up, generated columns, text in the order of a language, dates, arrays, JSON, `COPY`, dump and load, the library, the shell, and a server that `psql` and the drivers and ORMs under `compat/` can use. Tested on Windows, Linux (x86-64 and ARM) and a Mac. The Mac's Docker is off, so ARM Linux wasn't in the last runs.
 - Next: step 6 (wider SQL) before connections and speed (step 5), the user's call.
-- 0.0.1 is out. For 0.0.2 so far: S2-8c (small files), S4-1f (memory of computed values), S6-2 (`GROUP BY`), S6-3 and S6-3c (queries in queries, `WITH`), S6-8 (sequences), S0-C (our own Blood) and most of S0-B. Also S6-4 (indexes). Also S4-3c (system tables). On branches: the rest of S6-2, S6-3b, and S4-3i (regular expressions).
+- 0.0.1 is out. For 0.2.0 so far: S2-8c (small files), S4-1f (memory of computed values), S6-2 (`GROUP BY`), S6-3 and S6-3c (queries in queries, `WITH`), S6-8 (sequences), S0-C (our own Blood) and most of S0-B. Also S6-4 (indexes). Also S4-3c (system tables). On branches: the rest of S6-2, S6-3b, and S4-3i (regular expressions).
 
 ## What comes first
 The user's test (2026-12-27): why does anyone have a database, what do they build with it, and what would most software engineers expect? So the order isn't Postgres's list of features but what an ordinary app needs. Take the first one here whose `deps` are done; after these, the order below.
@@ -25,10 +25,17 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 - status: done
 - deps: S0-E, S2-8d, S4-1g, S4-1h, S6-1, S6-8c, S6-10, S6-10a, S6-10b
 - note: the user's call (2026-12-27): a first release that people can install and try in development. A pre-release, because the file format still changes.
-- scope (2026-12-27): S2-8c (small files), S4-1f (memory of computed values), S6-4 (indexes) and S4-3i (regular expressions) go into 0.0.2, so that people can start trying it. The release notes say what that means for them.
+- scope (2026-12-27): S2-8c (small files), S4-1f (memory of computed values), S6-4 (indexes) and S4-3i (regular expressions) go into the release after it, 0.2.0, so that people can start trying it. The release notes say what that means for them.
 - do: programs for Windows (x86-64), Macs (ARM) and Linux (x86-64), built and tested on our own machines (the user's call, 2026-12-27: nothing runs on GitHub for now), with checksums. `curl .. | sh` for Macs and Linux, `irm .. | iex` for Windows, without administrator rights. The README says how to start, what works, what doesn't, and how to report a problem.
 - done when: the full set passes on all four systems, both installers are tried on a clean system, and `psql` works against what they install.
 - note: released on 2026-12-27: https://github.com/jtwebman/marrow/releases/tag/v0.0.1. `docs/building.md` says how. All 792 tests passed on Windows, Linux (x86-64 and ARM) and a Mac, and the published files were installed and used on each.
+
+### S0-I Release 0.2.0
+- status: doing
+- deps: S0-D
+- note: the user's call (2026-12-28): get everything we have into `main`, then get all tests passing, then release 0.2.0. So no new features until it's out. TLS (S6-13e) and moving to Blood's `dev` branch come right after it.
+- do: 1. merge `next`, `systables`, `views`, `view-changes`, domains and what else is finished, with quick tests. 2. Then, on one commit of `main` and one Blood: the full set on Windows, Linux and the Mac (ARM Linux if its Docker is on), long fuzzing and crash runs, the data race check, every `KIND` of `scripts/sql-diff.sh` and the other comparisons, and every driver and ORM under `compat/`. 3. Fix what that finds, and run again what a fix touches. 4. Write `docs/releases/0.2.0.md`, the README and the site, and build as in `docs/building.md`.
+- done when: all of that passes on the commit that's released, the installers are tried on clean systems, and the release says how many steps each driver and ORM passes.
 
 ### S0-H The Windows installer waits for other programs
 - status: todo
@@ -812,7 +819,8 @@ Before step 5, because everything should work before we test connections and spe
 - done when: Random queries give the same rows and errors as stock Postgres 19 (`sql-diff.sh`), through views too.
 
 ### S6-9b Changing rows through a view
-- status: todo
+- status: doing
+- note: works, and agrees with stock in 260 chosen statements (`pkg/marrow/through_tests.blood`). Random ones are `KIND=through`. Left: a check option, or `ON CONFLICT DO UPDATE`, on a view whose condition has a query (`0A000`).
 - deps: S6-9
 - do: `INSERT`, `UPDATE`, `DELETE`, `MERGE` and `ON CONFLICT` through simple views, also through views of views, `WITH CHECK OPTION`, defaults of a view's columns, `pg_relation_is_updatable` and `is_updatable`.
 - what stock does (asked, 19): a view can be changed if it reads one table or such a view and has no `WITH`, `DISTINCT`, `GROUP BY`, `HAVING`, `LIMIT`, `OFFSET`, `UNION`, aggregates, windows or functions that give rows; otherwise `55000 cannot update view "v"` with a detail that names the reason. A column that isn't one of the table's gets `0A000 cannot update column "a1" of view "v"`, two that are the same one `42601 multiple assignments`. The new row needn't show in the view, unless `CHECK OPTION` says so (`44000`, and it names the view whose condition fails; `CASCADED` covers those below, `LOCAL` only itself and those below that have one). `ON CONFLICT DO UPDATE` on a row that the view doesn't show is `55000`. `excluded` has the view's columns. `ON CONSTRAINT` doesn't find the table's constraints. `COPY .. FROM` into a view stays `42809`. A view's own default goes before the table's.
