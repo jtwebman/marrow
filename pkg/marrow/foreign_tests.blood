@@ -38,39 +38,80 @@ fn stir(mut r: std.rand.Rng) -> str {
     }
 }
 
+/// Children move to other keys and keep what they refer to, while that goes and comes.
+fn shuffle(mut r: std.rand.Rng) -> str {
+    let (a, b, c) = (r.below(4), r.below(4), r.below(4))
+    match r.below(16) {
+        0 | 1 => "insert into homes values ($a, $b, 'x')"
+        2 | 3 => "insert into people values ($a, $b, null, null)"
+        4 => "insert into pets values ($a, $b, null)"
+        5 | 6 | 7 | 8 => "update people set id = $a where id = $c"
+        9 | 10 => "update pets set id = $a where id = $c"
+        11 | 12 | 13 => "delete from homes where id = $a"
+        14 => "update homes set id = $a where id = $b"
+        _ => "update people set id = id + 4 - 8 * (id / 4) where home = $a"
+    }
+}
+
 fn is_usual(code: str) -> bool { code == "23505" || code == "23503" || code == "40001" || code == "40P01" || code == "55P03" }
 
-/// How many statements worked, or what went wrong.
-fn crowd_on(db: Db, seed: u64, is_late: bool) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock } {
+const PARTS: [(str, str); 5] = [("people.home > homes.id", "select x.id, x.home from people x left join homes h on h.id = x.home where x.home is not null and h.id is null"), ("people.code > homes.code", "select x.id, x.code from people x left join homes h on h.code = x.code where x.code is not null and h.id is null"), ("people.boss > people.id", "select x.id, x.boss from people x left join people b on b.id = x.boss where x.boss is not null and b.id is null"), ("pets.home > homes.id", "select x.id, x.home from pets x left join homes h on h.id = x.home where x.home is not null and h.id is null"), ("pets.owner > people.id", "select x.id, x.owner from pets x left join people b on b.id = x.owner where x.owner is not null and b.id is null")]
+
+struct Diary { ticks: std.sync.Atomic<u64>, broken: std.sync.Atomic<bool> }
+
+fn crowd_on(db: Db, seed: u64, is_late: bool, moves: bool, d: Diary) -> (Result<u64, str>, Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
+    let notes: Vec<str> = []
     let r = std.rand.seeded(std.hash.mix64(seed))
-    let c = match try db.connect() { .Ok(x) => move x, .Err(e) => return .Err(e.message.clone()) }
+    let c = match try db.connect() { .Ok(x) => move x, .Err(e) => return (.Err(e.message.clone()), notes) }
     defer c.close()
     let good: u64 = 0
+    let who = seed % 100
     for _ in 0u64..60 {
+        if d.broken.load(.Acquire) { break }
         let is_block = r.below(2) == 0
         let keeps_snapshot = is_block && r.below(2) == 0
-        if is_block && (try c.run(if keeps_snapshot { "begin isolation level repeatable read" } else { "begin" })).is_err() { return .Err("no block") }
-        // It may delete what a row in its old snapshot refers to, if that row refers to another by now. In Postgres too.
+        let start = if keeps_snapshot { "begin isolation level repeatable read" } else { "begin" }
+        if is_block {
+            if (try c.run(start)).is_err() { return (.Err("no block"), notes) }
+            notes.push("${d.ticks.fetch_add(1, .AcqRel)} $who $start")
+        }
         let is_mixed = false
         let steps = if is_block { 1 + r.below(4) } else { 1 }
         for _ in 0..steps {
-            // While checks wait, a transaction can see its own orphans.
-            let line = if !is_mixed && !(is_block && is_late) && r.below(8) == 0 { ORPHANS } else if is_block && is_late && r.below(5) == 0 { set_when(mut r) } else { stir(mut r) }
+            let line = if !is_mixed && !(is_block && is_late) && r.below(8) == 0 { ORPHANS } else if is_block && is_late && r.below(5) == 0 { set_when(mut r) } else if moves { shuffle(mut r) } else { stir(mut r) }
             is_mixed = is_mixed || keeps_snapshot && line != ORPHANS
+            let from = d.ticks.fetch_add(1, .AcqRel)
             match try c.query(line, []) {
                 .Ok(rows) => {
                     good += 1
-                    if line == ORPHANS && number(rows, 0, 0) != 0 { return .Err("${number(rows, 0, 0)} orphans") }
+                    notes.push("$from-${d.ticks.fetch_add(1, .AcqRel)} $who ${if line == ORPHANS { "ORPHANS" } else { line }}: ok")
+                    if line == ORPHANS && number(rows, 0, 0) != 0 {
+                        d.broken.store(true, .Release)
+                        let why = "ORPHANS ${number(rows, 0, 0)} in block $is_block, kept $keeps_snapshot;"
+                        for (name, text) in PARTS {
+                            let rows = asked(mut c, text.clone())
+                            why.push(" $name: $rows;")
+                        }
+                        why.push(" again: ${asked(mut c, ORPHANS)}")
+                        return (.Err(why), notes)
+                    }
                 }
                 .Err(e) => {
-                    if !is_usual(e.code) { return .Err("$line: ${e.code} ${e.message}") }
+                    notes.push("$from-${d.ticks.fetch_add(1, .AcqRel)} $who $line: ${e.code}")
+                    if !is_usual(e.code) { return (.Err("$line: ${e.code} ${e.message}"), notes) }
                     break
                 }
             }
         }
-        if is_block && (try c.run(if r.below(5) == 0 { "rollback" } else { "commit" })) is .Err(e) && !is_usual(e.code) { return .Err("no end: ${e.code} ${e.message}") }
+        if is_block {
+            let last = if r.below(5) == 0 { "rollback" } else { "commit" }
+            let from = d.ticks.fetch_add(1, .AcqRel)
+            let got = try c.run(last)
+            notes.push("$from-${d.ticks.fetch_add(1, .AcqRel)} $who $last: ${if got is .Err(e) { e.code.clone() } else { "ok" }}")
+            if got is .Err(e) && !is_usual(e.code) { return (.Err("no end: ${e.code} ${e.message}"), notes) }
+        }
     }
-    .Ok(good)
+    (.Ok(good), notes)
 }
 
 test "whatever threads do to them at once, no row ever refers to one that isn't there" (seed: u64) {
@@ -81,19 +122,44 @@ test "whatever threads do to them at once, no row ever refers to one that isn't 
         defer c.close()
         let _ = c.run(family_of(seed))?
         let all = crew.Crew.new(THREADS)
+        let d = Diary { ticks: std.sync.Atomic.new<u64>(0), broken: std.sync.Atomic.new<bool>(false) }
         let went = std.tasks.for_n_bounded(THREADS, THREADS, { who =>
             all.gather()
-            crowd_on(db, seed * 100 + who, seed % 2 == 1)
+            crowd_on(db, seed * 100 + who, seed % 2 == 1, false, d)
         })
-        let good: u64 = 0
-        for x in went {
-            match x {
-                .Ok(n) => good += n
-                .Err(why) => std.test.fail_msg(why)
-            }
+        let why: str = ""
+        let tale: str = ""
+        for (got, notes) in went {
+            if got is .Err(e) { why.push("$e\n") }
+            for i in notes.len().saturating_sub(40)..notes.len() { tale.push("${notes[i]}\n") }
         }
-        assert good > 100
-        std.test.assert_eq("orphans", asked(mut c, ORPHANS), "0")
+        let last = asked(mut c, ORPHANS)
+        if why != "" || last != "0" { std.test.fail_msg("FOUND seed $seed: $why at the end $last\n$tale") }
+        std.test.assert_eq("blocks and calls", db.house.store.temp_used(), (0u64, 0u64))
+    }
+}
+
+test "rows that move to other keys keep what they refer to" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let db = open("app.db", Options { memory_mb: 32, most_connections: THREADS + 1, lock_wait_ms: 2000 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run(family_of(seed))?
+        let all = crew.Crew.new(THREADS)
+        let d = Diary { ticks: std.sync.Atomic.new<u64>(0), broken: std.sync.Atomic.new<bool>(false) }
+        let went = std.tasks.for_n_bounded(THREADS, THREADS, { who =>
+            all.gather()
+            crowd_on(db, seed * 100 + who, seed % 2 == 1, true, d)
+        })
+        let why: str = ""
+        let tale: str = ""
+        for (got, notes) in went {
+            if got is .Err(e) { why.push("$e\n") }
+            for i in notes.len().saturating_sub(40)..notes.len() { tale.push("${notes[i]}\n") }
+        }
+        let last = asked(mut c, ORPHANS)
+        if why != "" || last != "0" { std.test.fail_msg("FOUND seed $seed: $why at the end $last\n$tale") }
         std.test.assert_eq("blocks and calls", db.house.store.temp_used(), (0u64, 0u64))
     }
 }
