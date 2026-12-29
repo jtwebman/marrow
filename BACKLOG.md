@@ -73,6 +73,19 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 - done when: both have tests, and a page damaged for good costs its own rows and not the whole database, or `docs/storage.md` says why it must.
 - note: tested with real threads and 40 seeds of the data race check, and through the server on the simulated network. If replaying the log needs a damaged page, opening still refuses: the log then has the only copy of confirmed changes (`docs/storage.md`).
 
+### S4-1o Notice clients that vanished
+- status: todo
+- deps: S4-1
+- found (2026-12-29): the server never turns on TCP keepalive, as Postgres always does. A client whose computer or network goes away in a transaction keeps its locks until `transaction_timeout` ends it, 10 minutes unless set otherwise; that works, also with a client that's really gone (measured with a limit of 4 s: free after 4.1 s at most). Outside a transaction nothing ends its connection, so it takes one of the `--connections` until the server stops, unless `idle_session_timeout` is set. macOS also loses the news of some ordinary leaves: 21 of 400 in plain Python without Marrow, when a client closed with data still on its way. Linux lost none of 400.
+- do: `SO_KEEPALIVE` on each connection, and `tcp_keepalives_idle`, `_interval`, `_count` and `tcp_user_timeout` as in Postgres. Blood's `std.sys.Net` can't set these, so that comes first, in Blood.
+- done when: a client whose packets are dropped (a firewall rule in the Linux box) is gone after the time that was set, and its locks with it.
+
+### S4-3k The right error for a parameter that nobody gave
+- status: todo
+- deps: S4-1
+- found (2026-12-29): a simple query with `$1` whose text a driver has also prepared gets `08P01` and not `42P02`. The message is from `Run.new` in `pkg/run/statement.blood`.
+- done when: both ways of asking give `42P02`, with a test over the protocol.
+
 ### S0-E `marrow dump` and `marrow load`
 - status: done
 - deps: S4-3f

@@ -100,13 +100,16 @@ def main():
             why = Counter()
             if len(a) == len(b):
                 for k, (x, y) in enumerate(zip(a, b)):
+                    # A transaction has failed when one of its statements has.
+                    if k and x.startswith("status ") and y.startswith("status ") and why and "" not in why:
+                        continue
                     s = statements[min(k, len(statements) - 1)]
                     # In binary, 1.50 and 1.5 can't be told to be equal here, so which came first is left to the text runs.
                     if not alike(s, x, y) and not (how and rows_sorted(x) == rows_sorted(y)):
                         why[allowed(s, x, y, said, sent) or ""] += 1
             else:
-                last = [z for z in b if z.startswith("err")]
-                why[allowed(text, "", last[-1], said, sent) or "" if last else ""] += 1
+                last, first = [z for z in b if z.startswith("err")], [z for z in a if z.startswith("err")]
+                why[allowed(text, "", last[-1], said, sent) or "" if last else allowed(text, first[-1], b[0], said, sent) or "" if first else ""] += 1
             if not why:
                 continue
             if "" not in why:

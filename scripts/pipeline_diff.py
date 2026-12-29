@@ -4,6 +4,7 @@ every difference in what they say. Run it through scripts/serve-diff.sh.
 pipeline_diff.py SEED COUNT STOCK_PORT OURS_PORT
 """
 import random
+import re
 import socket
 import struct
 import sys
@@ -262,7 +263,7 @@ def main():
             wrong += 1
             if wrong <= 12:
                 at = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
-                print("\n".join(shown[-24:]), "\n  same:", *a[max(0, at - 3) : at], "\n  stock:", *(x[:400] for x in a[at : at + 4]), "\n  ours: ", *(x[:400] for x in b[at : at + 4]), "\n", sep="\n         ")
+                print("\n".join(shown[-80:]), "\n  same:", *a[max(0, at - 3) : at], "\n  stock:", *(x[:400] for x in a[at : at + 4]), "\n  ours: ", *(x[:400] for x in b[at : at + 4]), "\n", sep="\n         ")
             break
     print("%d messages in %d scripts, %d scripts differ" % (sent, count, wrong), dict(reasons), "equal:", dict(kinds))
     sys.exit(1 if wrong else 0)
@@ -290,10 +291,24 @@ def reason(a, b, show):
     if any(m.startswith("s ") for m in a[:at]) and any("returning" in s for s in show):
         return "a change whose rows were only taken in part"
     # Stock works out what it can while it binds, and all rows before it sorts them. We do when they're read.
-    if x.startswith("E ") and y[:2] in ("2 ", "D "):
+    if x.startswith("E ") and y[:2] in ("2 ", "D ", "T "):
         return "a mistake found sooner"
     if "must be called before any query" in x and y.startswith("C b'BEGIN"):
         return "a BEGIN that's given a parameter, which counts as a query"
+    # We say that there's no such type.
+    missing = re.match(r"E CXX000 \| Mcache lookup failed for type (\d+)$", x)
+    if missing and y == f"E C42704 | Mtype with OID {missing[1]} does not exist" or x.startswith(("1 ", "E ")) and re.match(r"E C42704 \| Mtype with OID \d+ does not exist$", y):
+        return "a type that isn't there"
+    # These end their transaction at once, though others of the pipeline follow.
+    if any(m.startswith("C b'VACUUM") for m in a[:at]) and (x.startswith(("n ", "E C55000 | Mportal")) and y.startswith("E C34000 | Mportal") or x.startswith("E C42P03")):
+        return "a portal that VACUUM ended"
+    if x.startswith("D ") and y.startswith("E C55000 | Mportal") and any("returning" in s for s in show) and any("fetch" in s for s in show):
+        return "a FETCH from a portal that changes rows and has not run"
+    if x.startswith("C b'DISCARD ALL") and y.startswith("E C25001 | MDISCARD ALL"):
+        return "a second DISCARD ALL in a pipeline"
+    # Stock read the statement while the table was there, and looks for it by its number once it runs.
+    if x.startswith("E CXX000 | Mcould not open relation with OID") and y.startswith("E C42P01 | Mrelation"):
+        return "a table that was dropped before the statement ran"
     others = [[m for m in side if not m.startswith("D ")] for side in (a, b)]
     if x[:2] == y[:2] == "D " and others[0] == others[1] and any("returning" in s for s in show):
         return "the first rows of a change, in no order that was asked for"
