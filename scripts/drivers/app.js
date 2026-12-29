@@ -147,6 +147,30 @@ async function main() {
   show(await pool.query('select id, score from people where score > 0 order by id'));
   await pool.end();
 
+  step('notifications');
+  const heard = [];
+  const enough = (n) => new Promise((resolve) => {
+    const look = () => (heard.length >= n ? resolve() : setTimeout(look, 5));
+    look();
+  });
+  c.on('notification', (msg) => heard.push([msg.channel, msg.payload, typeof msg.processId]));
+  await c.query('LISTEN foo');
+  await c.query("NOTIFY foo, 'bar!'");
+  const other = new Client(config);
+  await other.connect();
+  await other.query('BEGIN');
+  await other.query('SELECT pg_notify($1, $2)', ['foo', 'from another']);
+  await other.query("NOTIFY nobody, 'x'");
+  await other.query('COMMIT');
+  for (let i = 0; i < 50; i++) await other.query('SELECT pg_notify($1, $2)', ['foo', JSON.stringify({ i })]);
+  await enough(52);
+  console.log(JSON.stringify(heard));
+  await c.query('UNLISTEN foo');
+  await other.query("NOTIFY foo, 'too late'");
+  await other.end();
+  await c.query('SELECT 1');
+  console.log(heard.length);
+
   await c.query('drop table people, every');
   await c.end();
   console.log('done');

@@ -30,7 +30,7 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 - done when: the full set passes on all four systems, both installers are tried on a clean system, and `psql` works against what they install.
 - note: released on 2026-12-27: https://github.com/jtwebman/marrow/releases/tag/v0.0.1. `docs/building.md` says how. All 792 tests passed on Windows, Linux (x86-64 and ARM) and a Mac, and the published files were installed and used on each.
 
-### S0-F The Windows installer waits for other programs
+### S0-H The Windows installer waits for other programs
 - status: todo
 - deps: S0-D
 - found (2026-12-27): removing Marrow took 78 seconds on a PC with many programs open. Probably `SetEnvironmentVariable`, which tells every window that the PATH changed and waits for those that are slow to answer.
@@ -606,7 +606,11 @@ Before step 5, because everything should work before we test connections and spe
 - done when: a series of a billion takes no more memory than one of ten, and random calls give the same rows as stock.
 
 ### S6-3g JSON as rows of a table
-- status: todo
+- status: doing
+- landed 2026-12-28: `json(b)_to_record(set)` with column definitions, also in `ROWS FROM`, and `json(b)_populate_record(set)` with `null::people`. Definitions are in `sql.Ast` (`RowSource.columns`, `Source.Function.columns`) and in its dump. A record goes column by column through `calls.Record`, and a value through `Value.from_json`. `KIND=records scripts/sql-diff.sh` compares chosen and random ones.
+- to know: a table's row type is `types.Meant.RowOf`, and `types.Env.rows` holds its columns while a statement is planned. It's recognised only as the first argument of the populate functions (`pkg/expr/records.blood`). S6-3h needs a real type for it, and can then start from a row that isn't null.
+- to know: definitions as text needed nothing, because functions that give rows can't be in a stored expression.
+- left: the full set, before it's `done`. The saved answers don't have the new scripts (see S6-3b). Seed 2 of `answers don't depend on how little memory there is` and seed 4 of `random crashes and faults in random scripts` take more than 400 s, and did so before this too.
 - deps: S6-3b
 - do: `json(b)_to_recordset` and `json(b)_to_record` with column definitions (`AS x(a int, b text)`), which are only of use for them, then `json(b)_populate_record(set)`. Apps insert many rows at once this way: `INSERT .. SELECT * FROM jsonb_to_recordset($1) AS x(..)`. It needs the definitions in `sql.Ast` (`Parser.column_types` reads and drops them), in its dump and in the text of definitions, and JSON turned into any type, arrays too.
 - done when: random documents and column definitions give the same rows as stock, and hostile documents are fuzzed.
@@ -646,15 +650,16 @@ Before step 5, because everything should work before we test connections and spe
 
 ### S6-5 `ALTER TABLE` and `COMMENT`
 - status: doing
-- note: what touches no row works, and so do `SET NOT NULL`, `ADD CHECK`, `ADD UNIQUE`, `UNIQUE USING INDEX`, foreign keys, `NOT VALID` and `VALIDATE CONSTRAINT`, which lets others write meanwhile (`docs/altering.md`). A dump has them all, with comments. New columns can have any default, be `serial`, identity or generated: `pkg/run/remake.blood` writes a table again where it must, and sorts by another key. Left: types and `SET EXPRESSION`.
+- note: what touches no row works, and so do `SET NOT NULL`, `ADD CHECK`, `ADD UNIQUE`, `UNIQUE USING INDEX`, foreign keys, `NOT VALID` and `VALIDATE CONSTRAINT`, which lets others write meanwhile (`docs/altering.md`). A dump has them all, with comments. New columns can have any default, be `serial`, identity or generated: `pkg/run/remake.blood` writes a table again where it must, and sorts by another key. `ALTER COLUMN .. TYPE` is in `pkg/catalog/retype.blood`, where `check_may_change` has all that refuses a column, and so is `SET EXPRESSION`.
 - deps: S4-3d
 - do: Add, drop and rename columns and constraints, defaults, `NOT NULL`, change a type, rename and move tables.
 - done when: changes in overlapping transactions and crashes in the middle leave the old table or the new one.
 
 ### S6-5d `current_user` and its like in defaults
-- status: todo
-- do: `DEFAULT CURRENT_USER`, `SESSION_USER`, `CURRENT_DATABASE()`, `CURRENT_SCHEMA` and functions like them say who runs the statement that adds the row. `created_by text DEFAULT current_user` is common. `CREATE TABLE` and `ALTER TABLE` say `0A000` for them now (`current_setting(..)` works), because what makes a table's defaults (`Written.env`, `pkg/catalog/table.blood`) doesn't know the session. In a new column, the rows that are there get what holds for whoever adds it.
+- status: doing
+- do: `DEFAULT CURRENT_USER`, `SESSION_USER`, `CURRENT_DATABASE()`, `CURRENT_SCHEMA`, `CURRENT_SCHEMAS(..)` and `version()` in `CREATE TABLE` and `ALTER TABLE`.
 - done when: `scripts/ddl-diff.sh`, `scripts/dump-diff.sh` and `scripts/sql-diff.sh` have them in `CREATE TABLE` and `ADD COLUMN`, and a plan that's kept isn't used for another user.
+- landed: a statement that asks for them itself still has the answer put into its plan, which is used once. An expression of a table asks when it runs (`calls.Asks.About`), so its plan suits everybody. Rows that are there get what holds for whoever adds the column. In a `CHECK` they stay `0A000`, and in a generated column or an index's condition they're `42P17`, as in Postgres. Waits for the full set.
 
 ### S6-6 `ON CONFLICT`
 - status: doing
@@ -677,9 +682,10 @@ Before step 5, because everything should work before we test connections and spe
 - do: `MERGE` with all its actions, `BY SOURCE` and `BY TARGET`, and `RETURNING merge_action()`.
 - done when: random statements give the same as stock, also while others change the same rows.
 
-### S6-6b `LISTEN` and `NOTIFY`
-- status: todo
+### S6-6e `LISTEN` and `NOTIFY`
+- status: doing
 - deps: S4-2
+- note: they work in the server, the library (`Connection.heard`) and `marrow shell`: `docs/notify.md`. What waits is shared by all listeners (`pkg/store/notices.blood`), and the one furthest behind is cut off with `53200` when there's no room, so nobody holds up a `NOTIFY`. Sessions that talk to each other hear the same as with stock: `scripts/serve-diff.sh SEED COUNT notices`. `pg_typeof` works its argument out now, which it didn't. Still to do: the full set, on Linux and the Mac too.
 - do: `LISTEN`, `UNLISTEN`, `NOTIFY` and `pg_notify`, sent once the transaction is flushed, in that order, and never for one that was undone. Apps use it to wake up workers and to tell browsers. What waits for a slow client counts in the memory budget, and an idle listener costs what any idle connection does.
 - done when: psycopg's and node-postgres's own examples work, and with random transactions and crashes every listener hears of exactly the commits it should.
 
@@ -724,6 +730,19 @@ Before step 5, because everything should work before we test connections and spe
 - deps: S6-8e
 - note: `Waits` sees who holds a table and who's in the line for it as it is at the moment (`Lacks.Table`, `pkg/store/waits.blood`), as for advisory locks. Someone who waits only for their turn, and because of that in a circle, goes out of turn (`Store.lock`). It also finds a deadlock at once with any of several holders.
 - done when: schedules of three sessions that change a table and its rows give no deadlock that stock doesn't.
+
+### S3-4g Rows of a `UNION ALL` that are held twice
+- status: todo
+- deps: S4-2b
+- note: measured with 2 loops and 14 MB: one query may use about 13.62 MB of that, and row 18 of a `UNION ALL` of growing rows took 870 KB, counted once in its part and once in the whole query. So the biggest row that fits is half as big as without the `UNION ALL`. It's no leak: both are given back with the row. `docs/server.md` says so.
+- do: hand a part's batch on to the whole query as it is, instead of copying each row, where the part's columns have the types of the whole and nothing else is worked out.
+- done when: a test shows that a `UNION ALL` sends rows as long as its part alone can, and `KIND=ask` and `KIND=rows` agree with stock.
+
+### S2-10f A fair line for advisory locks
+- status: todo
+- deps: S2-10b
+- do: `pkg/store/advisory.blood` remembers only one waiter that wants a lock alone (`wants`), so of several any can get it next, and one of them may never. Keep them in the order they came, as `Lock.line` in `pkg/store/locks.blood` does for tables.
+- done when: a test shows the order, the model in its tests knows the line, and `KIND=advice` agrees with stock also on who gets a freed lock first.
 
 ### S6-10e `inet`, `cidr` and `macaddr`
 - status: todo
@@ -777,7 +796,8 @@ Before step 5, because everything should work before we test connections and spe
 - status: done
 - landed: enums ([how they work](docs/types.md)): `CREATE TYPE .. AS ENUM`, `ALTER TYPE` (labels, name, schema) and `DROP TYPE`, with `CASCADE` too (`cascade.blood`), columns, arrays, defaults, checks, keys, indexes, parameters, `COPY`, casts, the `enum_` functions, `COMMENT ON TYPE`, `pg_type`, `pg_enum` and dumps. Compared with stock by `KIND=enums scripts/sql-diff.sh` and `scripts/dump-diff.sh`.
 - landed: domains ([how they work](docs/types.md#domains)): `CREATE`, `ALTER` and `DROP DOMAIN`, over any type, enum, array or other domain, `COMMENT ON DOMAIN` and on its constraints, casts, columns, arrays, parameters, `COPY`, `PREPARE`, the system tables, `marrow schema` and dumps. Compared with stock by `KIND=domains scripts/sql-diff.sh` and `scripts/dump-diff.sh`. psycopg and node-postgres use an enum (`scripts/drivers.sh`).
-- the next one must know about domains: a value is a plain value of the type below, and a column and an expression's node keep that type, with the domain's number beside it (`Column.domain`, `Node.domain`, `Bound.domain`). `Binder.as_domain` puts the checks where a value becomes one, and whatever stores a value must go through it (`fit`, `cast`, `COPY`'s program). A domain's own rows in the catalog are part `.TypeRule`, for its rules and its default. `Reader.learn_types` finds a type with all that it uses in turn, and `Table.domains` has those of a table. For expressions and dumps a domain is a `Table` with one column called `value` (`domain_shape.blood`). Whatever works on a row that's there already uses `expr.Machine.trusting`, which goes past the rules. A new rule on old rows is a `Chores.domains` that `proof.blood` reads the tables for.
+- landed with owners, `ALTER COLUMN .. TYPE` and JSON as rows: a column can become one of a domain and stop being one, a domain has an owner and rights (`GRANT .. ON DOMAIN` too), and the records of a document keep to the rules of their columns. `DROP OWNED` tells of everything that its sequences and types take along.
+- the next one must know about domains: `RowsCall.sure` has the checks for a function that gives records, and `Env.know` and `Chores.know_types` are the places that learn types for rows. In a dump sequences come before types, since a domain's default can use one and no sequence needs a type. A value is a plain value of the type below, and a column and an expression's node keep that type, with the domain's number beside it (`Column.domain`, `Node.domain`, `Bound.domain`). `Binder.as_domain` puts the checks where a value becomes one, and whatever stores a value must go through it (`fit`, `cast`, `COPY`'s program). A domain's own rows in the catalog are part `.TypeRule`, for its rules and its default. `Reader.learn_types` finds a type with all that it uses in turn, and `Table.domains` has those of a table. For expressions and dumps a domain is a `Table` with one column called `value` (`domain_shape.blood`). Whatever works on a row that's there already uses `expr.Machine.trusting`, which goes past the rules. A new rule on old rows is a `Chores.domains` that `proof.blood` reads the tables for.
 - the next one must know: a value holds the place of its label, and whatever turns it into text needs `types.Env.enums`. `Reader.enum_with` gives an enum's name and labels, `Reader.types_in` a schema's types, `Survey.enums` all of them (for `marrow_schema()`). An expression in the catalog keeps the numbers of the types that it names (`Written.types`) and when it was written (`as_of`): use `Table.env_of(w)`, never `Written.env` alone. Whoever adds a `Written` to a table must put it into `Table.expressions`. Key kinds 10 and 11 are the types'. Under read committed a statement can meet a label that's newer than its snapshot, so whoever reads values goes through `Current` with the `env`, which asks for it (`Purse.ask_label`, `Client.find_label`) or says `XX001`.
 - deps: S6-10
 - do: `CREATE TYPE .. AS ENUM`, adding and renaming values, `CREATE DOMAIN` with its checks, and dropping both. Most ORMs make enums. They're the first types that a user makes, so they need a table of types in the catalog, with numbers that clients can look up in `pg_type` and `pg_enum`.
@@ -817,10 +837,11 @@ Before step 5, because everything should work before we test connections and spe
 - note: `pkg/scram`, `pkg/catalog/roles.blood`, `pkg/front/password.blood`, `docs/server.md`. `scripts/login-check.sh` uses real clients. `\du` needs the view `pg_roles`, which waits for S4-3c. `CONNECTION LIMIT` is kept but not followed.
 
 ### S6-13d Owners, `GRANT` and `REVOKE`
-- status: todo
+- status: doing
 - deps: S6-13
 - do: owners of tables, schemas and sequences (`OWNER TO`, `ALTER DEFAULT PRIVILEGES`), `GRANT` and `REVOKE` of rights and of roles, `SET ROLE`, roles in roles, `ALTER ROLE .. SET`, `CONNECTION LIMIT`, and users that aren't superusers. `has_table_privilege` and its like answer for real. Rights are checked when a statement is planned, and kept plans are checked again when rights change.
 - done when: with random users, rights and statements, each gets what stock gives them, `42501` at the same places, and nobody reads or changes what they may not, also through `COPY`, `RETURNING`, error messages, kept plans and foreign keys.
+- note: the first piece landed: owners, `OWNER TO`, `REASSIGN OWNED`, `DROP OWNED`, `SET ROLE`, `SET SESSION AUTHORIZATION`, roles in roles (`pkg/catalog/deeds.blood`, `bonds.blood`, `Session.act_as`). The parser reads all of `GRANT`. **Users without `SUPERUSER` stay refused (`refuse_ordinary`) until every way to read or change something checks rights.** The second: rights on objects and their defaults (`pkg/catalog/acl.blood` has the rules, `grants.blood` the statements), `has_*_privilege` and the `acl` columns. `Reader.kin`, `acl_of` and `mask` are what the checks go by. Left: the checks, `ALTER ROLE .. SET`, `CONNECTION LIMIT`, and `FORMAT` must go up before the first limited user can exist.
 
 ### S6-13e TLS
 - status: todo

@@ -1,0 +1,496 @@
+/// What sessions tell each other: LISTEN and NOTIFY (`docs/notify.md`).
+namespace store
+
+@derive(Eq, Show)
+pub struct Notice { pub channel: str, pub text: str, pub process: u32 }
+
+/// Where a session is rung. Only the caller knows what it means.
+@derive(Copy, Eq, Show)
+pub struct Ear { pub at: u64, pub id: u64 }
+
+/// `is_cut`: it was too slow and has missed something, so its connection must end.
+@derive(Copy, Eq, Show)
+pub struct Call { pub ear: Ear, pub is_cut: bool }
+
+@derive(Eq, Show)
+pub enum Hearing {
+    Begin { channel: str }
+    End { channel: str }
+    EndAll
+}
+
+@derive(Copy, Eq, Show)
+pub enum Said {
+    Done
+    /// More than one transaction may say.
+    TooMuch
+    NoMemory
+}
+
+/// What a transaction says, and what its session listens to from then on, once it's committed.
+struct Speech {
+    session: u64
+    ear: Ear
+    notes: Vec<Notice>
+    hearings: Vec<Hearing>
+    /// What's in `notes`, for those that say much. Clients choose it, so it isn't hashed.
+    seen: std.BTreeMap<str, ()>
+    held: u64
+}
+
+/// What a note takes in a transaction beside its texts, which it has twice there, and afterwards.
+priv const SAID_COST: u64 = 320
+priv const NOTE_COST: u64 = 160
+/// A place in the list of a listener. Those double when they're full.
+priv const PLACE_COST: u64 = 24
+/// Listening to a channel, beside its name, which is there twice.
+priv const HEARING_COST: u64 = 640
+
+priv fn Notice.said_cost(n: Notice) -> u64 { SAID_COST + 2 * (n.channel.len() + n.text.len()) }
+fn Notice.cost(n: Notice) -> u64 { NOTE_COST + n.channel.len() + n.text.len() }
+priv fn Notice.key(n: Notice) -> str { "${n.channel}\0${n.text}" }
+priv fn hearing_cost(channel: str) -> u64 { HEARING_COST + 2 * channel.len() }
+priv fn Hearing.cost(h: Hearing) -> u64 { match h { .Begin { channel } | .End { channel } => hearing_cost(channel), .EndAll => HEARING_COST } }
+
+/// Notes of a transaction whose commit is written. They go out once the log is flushed past `end`, and nobody who took a
+/// ticket before `barrier` can still come before them.
+priv struct Posted { end: u64, barrier: u64, number: u64, notes: Vec<Notice> }
+
+/// `left`: how many still have to hear it. Its place is free if that's 0.
+priv struct Aired { note: Notice, cost: u64, left: u64 }
+
+/// Its place is free if `session` is 0.
+priv struct Listener {
+    session: u64
+    ear: Ear
+    /// What it listens to, and since which commit of `Board.commits`.
+    channels: std.BTreeMap<str, u64>
+    /// Places in `Board.notes`.
+    waiting: std.VecDeque<u64>
+    /// What those take, though others may wait for the same ones.
+    behind: u64
+    is_rung: bool
+    is_cut: bool
+}
+
+priv fn Listener.nobody() -> Listener { Listener { session: 0, ear: Ear { at: 0, id: 0 }, channels: std.BTreeMap.new<str, u64>(), waiting: std.VecDeque.new<u64>(), behind: 0, is_rung: false, is_cut: false } }
+
+priv fn Listener.names(l: Listener) -> Vec<str> {
+    let out: Vec<str> = []
+    l.channels.for_each { name, _ => out.push(name.clone()) }
+    out
+}
+
+struct Board {
+    /// Who listens to each: places in `listeners`, in order. Clients choose the names, so they aren't hashed.
+    channels: std.BTreeMap<str, Vec<u64>>
+    listeners: Vec<Listener>
+    /// May name one that's taken again or gone, as `free_notes` may.
+    free_listeners: Vec<u64>
+    by_session: Map<u64, u64>
+    notes: Vec<Aired>
+    free_notes: Vec<u64>
+    /// In the order of their commits.
+    posted: std.VecDeque<Posted>
+    /// Tickets of those that are committing, in order.
+    open: Vec<u64>
+    next_ticket: u64
+    /// How many were posted, each with the next number.
+    commits: u64
+    /// What published notes and the places for them take.
+    held: u64
+}
+
+/// Shared by every thread. Nothing in it needs to survive a crash.
+pub struct Notices {
+    priv board: std.sync.Mutex<Board>
+    /// How many commits are posted and not published.
+    priv posted: std.sync.Atomic<u64>
+    priv held: std.sync.Atomic<u64>
+    /// What published notes may take before the slowest listener goes.
+    priv most: u64
+}
+
+/// They may take a quarter of what isn't set aside.
+pub fn Notices.new(shares: Shares) -> Notices {
+    let board = Board {
+        channels: std.BTreeMap.new<str, Vec<u64>>(), listeners: [], free_listeners: [], by_session: Map.new<u64, u64>(), notes: [], free_notes: [], posted: std.VecDeque.new<Posted>(), open: [], next_ticket: 1, commits: 0, held: 0
+    }
+    Notices { board: std.sync.Mutex.new<Board>(board), posted: std.sync.Atomic.new<u64>(0), held: std.sync.Atomic.new<u64>(0), most: (shares.limit - shares.limit / 16 - shares.fixed) / 4 }
+}
+
+pub fn Notices.free(move n: Notices) {
+    let Notices { board, posted: _, held: _, most: _ } = move n
+    let _ = std.sync.Mutex.into_inner(move board)
+}
+
+/// How full it is, from 0 to 1.
+pub fn Store.notices_used(s: Store) -> f64 { s.notices.held.load(.Relaxed).to_f64() / s.notices.most.to_f64() }
+
+// ---- in a transaction ----
+
+priv fn Speech.new(session: u64, ear: Ear) -> Speech { Speech { session, ear, notes: [], hearings: [], seen: std.BTreeMap.new<str, ()>(), held: 0 } }
+
+/// With so few it just looks through them.
+priv const FEW_NOTES: u64 = 16
+
+priv fn Speech.has(p: Speech, n: Notice) -> bool { if p.notes.len() <= FEW_NOTES { p.notes.contains(n) } else { p.seen.contains(n.key()) } }
+
+priv fn Speech.add(mut p: Speech, move n: Notice) {
+    if p.notes.len() == FEW_NOTES { for x in p.notes { p.seen.insert(x.key(), ()) } }
+    if p.notes.len() >= FEW_NOTES { p.seen.insert(n.key(), ()) }
+    p.notes.push(n)
+}
+
+/// Goes back to having so many. Returns what that frees.
+priv fn Speech.cut(mut p: Speech, notes: u64, hearings: u64) -> u64 {
+    let freed: u64 = 0
+    while p.notes.len() > notes {
+        let .Ok(x) = try p.notes.pop() else { break }
+        freed += x.said_cost()
+        if !p.seen.is_empty() { let _ = p.seen.remove(x.key()) }
+    }
+    if p.notes.len() <= FEW_NOTES { p.seen.clear() }
+    while p.hearings.len() > hearings {
+        let .Ok(x) = try p.hearings.pop() else { break }
+        freed += x.cost()
+    }
+    p.held -= freed
+    freed
+}
+
+/// Sends `n` once `t` is committed, unless it says that already.
+pub fn Store.say(s: Store, mut t: Txn, move n: Notice) -> Said {
+    if t.speech.len() > 0 && t.speech[0].has(n) { return .Done }
+    let cost = n.said_cost()
+    // In a transaction it takes twice what it does later, so that's half of what may wait.
+    if t.speech_held() + cost > s.notices.most { return .TooMuch }
+    if !s.take_memory(cost, s.need_for(cost)) { return .NoMemory }
+    if t.speech.is_empty() { t.speech.push(Speech.new(0, Ear { at: 0, id: 0 })) }
+    t.speech[0].held += cost
+    t.speech[0].add(n)
+    .Done
+}
+
+/// Changes what `session` listens to once `t` is committed. False if there's no memory for that.
+pub fn Store.listen(s: Store, mut t: Txn, session: u64, ear: Ear, move how: Hearing) -> bool {
+    let cost = how.cost()
+    if !s.take_memory(cost, .Ordinary) { return false }
+    if t.speech.is_empty() { t.speech.push(Speech.new(session, ear)) }
+    t.speech[0].session = session
+    t.speech[0].ear = ear
+    t.speech[0].held += cost
+    t.speech[0].hearings.push(how)
+    true
+}
+
+/// What it says takes so much memory.
+pub fn Txn.speech_held(t: Txn) -> u64 { if t.speech.is_empty() { 0 } else { t.speech[0].held } }
+
+fn Txn.said(t: Txn) -> (u64, u64) { if t.speech.is_empty() { (0, 0) } else { (t.speech[0].notes.len(), t.speech[0].hearings.len()) } }
+
+/// Forgets what it said after it had so much.
+pub fn Store.unsay(s: Store, mut t: Txn, to: (u64, u64)) {
+    if t.speech.is_empty() { return }
+    s.give_memory(t.speech[0].cut(to.0, to.1))
+    if to == (0, 0) { t.speech.clear() }
+}
+
+// ---- at its commit ----
+
+/// Take one before the commit is written: until it's posted, nothing goes out that may come after it.
+fn Store.take_ticket(s: Store) -> u64 { s.notices.board.with { mut b => b.take_ticket() } }
+
+priv fn Board.take_ticket(mut b: Board) -> u64 {
+    let mine = b.next_ticket
+    b.next_ticket += 1
+    b.open.push(mine)
+    mine
+}
+
+/// The commit is in the log at `end`.
+fn Store.post(s: Store, ticket: u64, end: u64, move p: Speech) {
+    // From here on it isn't one client's.
+    s.off_tab(p.held)
+    let had = p.held
+    let (kept, freed) = s.notices.board.with { mut b =>
+        let got = b.post(ticket, end, p)
+        s.notices.posted.store(b.posted.len(), .Release)
+        got
+    }
+    s.give_shared(had + freed - kept)
+}
+
+/// Returns how much of its memory it still needs, and how much of the board's is free now.
+priv fn Board.post(mut b: Board, ticket: u64, end: u64, move p: Speech) -> (u64, u64) {
+    b.open = b.open.filter { x => x != ticket }
+    b.commits += 1
+    let (kept, freed): (u64, u64) = (0, 0)
+    for h in p.hearings {
+        match h {
+            .Begin { channel } => if b.begin(p.session, p.ear, channel) { kept += hearing_cost(channel) }
+            .End { channel } => freed += b.end(p.session, channel)
+            .EndAll => freed += b.end_all(p.session)
+        }
+    }
+    // Whoever listens from later on doesn't hear it, so only those who do now count.
+    let notes: Vec<Notice> = []
+    for n in p.notes { if b.channels.contains(n.channel) {
+        kept += n.cost()
+        notes.push(n.clone())
+    } }
+    if notes.len() == 0 { return (kept, freed) }
+    let later: Vec<Posted> = []
+    while b.posted.pop_back() is .Some(x) {
+        if x.end <= end {
+            b.posted.push_back(x)
+            break
+        }
+        later.push(x)
+    }
+    b.posted.push_back(Posted { end, barrier: b.next_ticket, number: b.commits, notes })
+    while (try later.pop()) is .Ok(x) { b.posted.push_back(x) }
+    (kept, freed)
+}
+
+/// False if it listens to that already.
+priv fn Board.begin(mut b: Board, session: u64, ear: Ear, channel: str) -> bool {
+    let i = b.place_of(session) ?? b.new_listener(session)
+    b.listeners[i].ear = ear
+    if b.listeners[i].is_cut || b.listeners[i].channels.contains(channel) { return false }
+    b.listeners[i].channels.insert(channel.clone(), b.commits)
+    let all = b.channels.remove(channel) ?? []
+    let _ = try all.insert(slot_in(all, i), i)
+    b.channels.insert(channel.clone(), all)
+    true
+}
+
+priv fn Board.place_of(b: Board, session: u64) -> Option<u64> { (try b.by_session.get(session)).ok() }
+
+priv fn Board.new_listener(mut b: Board, session: u64) -> u64 {
+    let at = b.listeners.len()
+    while (try b.free_listeners.pop()) is .Ok(i) {
+        if i < b.listeners.len() && b.listeners[i].session == 0 {
+            at = i
+            break
+        }
+    }
+    let new = Listener { session, ..Listener.nobody() }
+    if at == b.listeners.len() { b.listeners.push(new) } else { b.listeners[at] = new }
+    b.by_session.insert(session, at)
+    at
+}
+
+/// Where `x` is in a list that's in order, or belongs.
+priv fn slot_in(all: [u64], x: u64) -> u64 {
+    let (lo, hi) = (0u64, all.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if all[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Returns what that frees.
+priv fn Board.end(mut b: Board, session: u64, channel: str) -> u64 {
+    let .Some(i) = b.place_of(session) else { return 0 }
+    if !b.listeners[i].channels.contains(channel) { return 0 }
+    let _ = b.listeners[i].channels.remove(channel)
+    let all = b.channels.remove(channel) ?? []
+    let at = slot_in(all, i)
+    if at < all.len() && all[at] == i { let _ = try all.remove(at) }
+    if all.len() > 0 { b.channels.insert(channel.clone(), all) }
+    hearing_cost(channel)
+}
+
+priv fn Board.end_all(mut b: Board, session: u64) -> u64 {
+    let .Some(i) = b.place_of(session) else { return 0 }
+    let freed: u64 = 0
+    let all = b.listeners[i].names()
+    for channel in all { freed += b.end(session, channel) }
+    freed
+}
+
+// ---- once it's safe ----
+
+/// Whether any commit has something to say that didn't go out yet.
+pub fn Store.has_posted(s: Store) -> bool { s.notices.posted.load(.Acquire) > 0 }
+
+/// Puts out what's flushed. Returns who must be rung.
+pub fn Store.publish(s: Store) -> Vec<Call> {
+    if !s.has_posted() { return [] }
+    s.notices.board.with { mut b =>
+        let calls = b.publish(s, s.wal.log.flushed())
+        s.notices.posted.store(b.posted.len(), .Release)
+        s.notices.held.store(b.held, .Relaxed)
+        calls
+    }
+}
+
+fn Board.publish(mut b: Board, s: Store, flushed: u64) -> Vec<Call> {
+    let calls: Vec<Call> = []
+    while b.is_next_safe(flushed) && b.posted.pop_front() is .Some(p) { for n in p.notes { b.hand_out(s, n, p.number, mut calls) } }
+    calls
+}
+
+/// One that's committing now may turn out to come before it.
+priv fn Board.is_next_safe(b: Board, flushed: u64) -> bool { if b.posted.front() is .Some(p) { p.end < flushed && (b.open.is_empty() || b.open[0] >= p.barrier) } else { false } }
+
+/// Who listens to a channel since before that commit, or since then.
+priv fn Board.who_hears(b: Board, channel: str, number: u64) -> Vec<u64> {
+    let all = b.channels.get_cloned(channel) ?? []
+    all.filter { i => (b.listeners[i].channels.get_cloned(channel) ?? std.u64.MAX) <= number }
+}
+
+/// Puts a note in the list of everyone who listens. If there's no room for that, whoever is the furthest behind goes.
+priv fn Board.hand_out(mut b: Board, s: Store, n: Notice, number: u64, mut calls: Vec<Call>) {
+    let cost = n.cost()
+    b.held += cost
+    let all: Vec<u64> = []
+    let places: u64 = 0
+    loop {
+        // Cutting one off changes who listens.
+        all = b.who_hears(n.channel, number)
+        places = PLACE_COST * all.len()
+        if b.held + places <= s.notices.most && s.take_shared(places) { break }
+        if b.slowest() is .Some(i) { b.cut_off(s, i, mut calls) } else {
+            // Nobody is behind, and there's still no room for it. Whoever doesn't get it must know.
+            for i in all { b.cut_off(s, i, mut calls) }
+        }
+    }
+    if all.is_empty() {
+        b.held -= cost
+        s.give_shared(cost)
+        return
+    }
+    b.held += places
+    let at = b.keep(Aired { note: n.clone(), cost, left: all.len() })
+    for i in all {
+        b.listeners[i].waiting.push_back(at)
+        b.listeners[i].behind += cost
+        b.ring(i, mut calls)
+    }
+}
+
+priv fn Board.ring(mut b: Board, i: u64, mut calls: Vec<Call>) {
+    if b.listeners[i].is_rung { return }
+    b.listeners[i].is_rung = true
+    calls.push(Call { ear: b.listeners[i].ear, is_cut: false })
+}
+
+priv fn Board.keep(mut b: Board, move k: Aired) -> u64 {
+    while (try b.free_notes.pop()) is .Ok(i) {
+        if i < b.notes.len() && b.notes[i].left == 0 {
+            b.notes[i] = k
+            return i
+        }
+    }
+    b.notes.push(k)
+    b.notes.len() - 1
+}
+
+/// One listener is done with a note. Returns what that frees.
+priv fn Board.let_go(mut b: Board, at: u64) -> u64 {
+    b.notes[at].left -= 1
+    let freed = PLACE_COST
+    if b.notes[at].left == 0 {
+        freed += b.notes[at].cost
+        b.notes[at].note = Notice { channel: "", text: "", process: 0 }
+        b.free_notes.push(at)
+        while b.notes.len() > 0 && b.notes[b.notes.len() - 1].left == 0 { b.notes.truncate(b.notes.len() - 1) }
+        if b.notes.is_empty() { b.free_notes.clear() }
+    }
+    b.held -= freed
+    freed
+}
+
+/// Whoever has the most waiting.
+priv fn Board.slowest(b: Board) -> Option<u64> {
+    let (at, most): (Option<u64>, u64) = (.None, 0)
+    for i in 0..b.listeners.len() { if b.listeners[i].behind > most {
+        at = .Some(i)
+        most = b.listeners[i].behind
+    } }
+    at
+}
+
+/// It misses something, so all it's still told is that.
+priv fn Board.cut_off(mut b: Board, s: Store, i: u64, mut calls: Vec<Call>) {
+    let freed = b.drop_waiting(i) + b.end_all(b.listeners[i].session)
+    b.listeners[i].is_cut = true
+    calls.push(Call { ear: b.listeners[i].ear, is_cut: true })
+    s.give_shared(freed)
+}
+
+priv fn Board.drop_waiting(mut b: Board, i: u64) -> u64 {
+    let freed: u64 = 0
+    while b.listeners[i].waiting.pop_front() is .Some(at) { freed += b.let_go(at) }
+    b.listeners[i].waiting = std.VecDeque.new<u64>()
+    b.listeners[i].behind = 0
+    freed
+}
+
+// ---- for listeners ----
+
+pub struct Heard {
+    pub notes: Vec<Notice>
+    /// There's more, so ask again: nobody rings for that.
+    pub more: bool
+    /// It was too slow and has missed something.
+    pub is_cut: bool
+}
+
+/// The next notes for `session`, some `most` bytes of them. After the last it's rung for new ones.
+pub fn Store.hear(s: Store, session: u64, most: u64) -> Heard {
+    let (heard, freed) = s.notices.board.with { mut b =>
+        let got = b.hear(session, most)
+        s.notices.held.store(b.held, .Relaxed)
+        got
+    }
+    s.give_shared(freed)
+    heard
+}
+
+priv fn Board.hear(mut b: Board, session: u64, most: u64) -> (Heard, u64) {
+    let out = Heard { notes: [], more: false, is_cut: false }
+    let .Some(i) = b.place_of(session) else { return (out, 0) }
+    out.is_cut = b.listeners[i].is_cut
+    let (freed, bytes): (u64, u64) = (0, 0)
+    while bytes < most && b.listeners[i].waiting.pop_front() is .Some(at) {
+        let cost = b.notes[at].cost
+        // It may have stopped listening since.
+        if b.listeners[i].channels.contains(b.notes[at].note.channel) {
+            out.notes.push(b.notes[at].note.clone())
+            bytes += cost
+        }
+        b.listeners[i].behind -= cost
+        freed += b.let_go(at)
+    }
+    out.more = !b.listeners[i].waiting.is_empty()
+    b.listeners[i].is_rung = out.more
+    (out, freed)
+}
+
+/// The channels that `session` listens to.
+pub fn Store.channels_of(s: Store, session: u64) -> Vec<str> { s.notices.board.with { mut b => if b.place_of(session) is .Some(i) { b.listeners[i].names() } else { [] } } }
+
+/// `session` is over.
+pub fn Store.stop_listening(s: Store, session: u64) {
+    let freed = s.notices.board.with { mut b =>
+        let freed = b.forget(session)
+        s.notices.held.store(b.held, .Relaxed)
+        freed
+    }
+    s.give_shared(freed)
+}
+
+priv fn Board.forget(mut b: Board, session: u64) -> u64 {
+    let .Some(i) = b.place_of(session) else { return 0 }
+    let freed = b.drop_waiting(i) + b.end_all(session)
+    let _ = b.by_session.remove(session)
+    b.listeners[i] = Listener.nobody()
+    b.free_listeners.push(i)
+    while b.listeners.len() > 0 && b.listeners[b.listeners.len() - 1].session == 0 { b.listeners.truncate(b.listeners.len() - 1) }
+    if b.listeners.is_empty() { b.free_listeners.clear() }
+    freed
+}

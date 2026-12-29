@@ -44,6 +44,9 @@ pub struct Change {
     /// The other tables that new foreign keys refer to, and what old rows get, for `chores`.
     parents: Vec<Table>
     fills: Vec<(u32, Fill)>
+    /// Columns with other types, and the foreign keys of other tables that must be looked at because of them.
+    retyped: Vec<Retyped>
+    children: Vec<(Table, u64)>
     /// Defaults of new columns that somebody worked out for it, and the one that it still wants.
     answers: Vec<Option<types.Value>>
     wants: Option<expr.Program>
@@ -70,6 +73,13 @@ pub struct Chores {
 /// A constraint of a domain that a column is of, which its values may break.
 @derive(Copy)
 pub struct Doubt { pub column: u32, pub domain: u32, pub rule: u32 }
+/// Teaches the enums and domains that its rows have now, and had before.
+pub fn Chores.know_types(c: Chores, mut env: types.Env) {
+    know_types_of(mut env, c.table)
+    let .Some(r) = c.remake else { return }
+    know_types_of(mut env, r.old)
+    for (_, fill) in r.fills { if fill is .Using { enums, domains, .. } { env.know(enums, domains) } }
+}
 
 /// Where the rows are, and what they get in some columns. Those that aren't named keep what they have.
 pub struct Remake { pub old: Table, pub fills: Vec<(u32, Fill)> }
@@ -78,6 +88,10 @@ pub enum Fill {
     /// The next number of the column's own sequence.
     Number
     Default(types.Written)
+    /// Worked out from the old row. Its types may be none that the table knows.
+    Using { value: types.Written, enums: Vec<types.EnumType>, domains: Vec<types.DomainType> }
+    /// It's a generated column, which is made from the new row.
+    Generated
 }
 
 pub enum Outcome {
@@ -140,7 +154,7 @@ pub fn Change.new(ast: sql.Ast, stmt: sql.Id<sql.Stmt>, t: store.Txn) -> Change 
 priv fn blank(stmt: sql.Id<sql.Stmt>) -> Change {
     Change {
         stmt, notices: [], before: .None, view: .None, stale: false, look_again: false, most: 64 << 10, planned: false, tasks: [], reader: Reader.new()
-        facts: Facts.new(), ids: [], table: .None, outside: [], saving: .None, emptied: [], chores: [], parents: [], fills: [], answers: [], wants: .None, awaited: [], locked: [], took: [], random: [0; 32]
+        facts: Facts.new(), ids: [], table: .None, outside: [], saving: .None, emptied: [], chores: [], parents: [], fills: [], retyped: [], children: [], answers: [], wants: .None, awaited: [], locked: [], took: [], random: [0; 32]
     }
 }
 
@@ -249,15 +263,21 @@ priv fn Change.plan(mut c: Change, s: store.Store, mut w: store.Worker, mut t: s
     c.chores.clear()
     c.parents.clear()
     c.fills.clear()
+    c.retyped.clear()
+    c.children.clear()
     c.wants = .None
     c.table = .None
     match ast.stmt(c.stmt) {
         .CreateTable(create) => c.plan_table(s, mut w, mut t, v, ast, create, x)?
-        .CreateSchema { name, owner, if_not_exists } => c.plan_schema(s, mut w, v, ast, name, owner, if_not_exists, x)?
+        .CreateSchema { name, owner, if_not_exists } => c.plan_schema(s, mut w, mut t, v, ast, name, owner, if_not_exists, x)?
         .CreateRole { word, name, options } => c.plan_create_role(s, mut w, mut t, v, ast, word, ast.text(name).to_owned(), options, x)?
         .AlterRole { who, options } => c.plan_alter_role(s, mut w, mut t, v, ast, who, options, x)?
         .RenameRole { name, to } => c.plan_rename_role(s, mut w, mut t, v, ast.text(name).to_owned(), ast.text(to).to_owned(), x)?
         .DropRole { roles, if_exists, .. } => c.plan_drop_role(s, mut w, mut t, v, ast, roles, if_exists, x)?
+        .ReassignOwned { roles, to } => c.plan_reassign(s, mut w, mut t, v, ast, roles, to, x)?
+        .DropOwned { roles, cascade } => c.plan_drop_owned(s, mut w, mut t, v, ast, roles, cascade, x)?
+        .DefaultRights { schemas, roles, grant } => c.plan_default_rights(s, mut w, mut t, v, ast, schemas, roles, ast.grant(grant), x)?
+        .Grant { grant } => c.plan_grant(s, mut w, mut t, v, ast, ast.grant(grant), x)?
         .CreateIndex { index } => c.plan_index(s, mut w, mut t, v, ast, ast.index(index), x)?
         .Drop { kind: .Index, names, if_exists, cascade } => c.plan_drop_index(s, mut w, mut t, v, ast, names, if_exists, cascade, x)?
         .CreateSequence { name, if_not_exists, options } => c.plan_create_sequence(s, mut w, mut t, v, ast, name, if_not_exists, options, x)?
@@ -267,7 +287,7 @@ priv fn Change.plan(mut c: Change, s: store.Store, mut w: store.Worker, mut t: s
         .CreateEnum { name, labels } => c.plan_create_enum(s, mut w, mut t, v, ast, name, labels, x)?
         .AddLabel { name, label, if_not_exists, place } => c.plan_add_label(s, mut w, mut t, v, ast, name, ast.text(label).to_owned(), if_not_exists, place, x)?
         .RenameLabel { name, from, to } => c.plan_rename_label(s, mut w, mut t, v, ast, name, ast.text(from).to_owned(), ast.text(to).to_owned(), x)?
-        .SetTypeOwner { name, owner } => c.plan_set_type_owner(s, mut w, v, ast, name, owner, .Any, x)?
+        .SetTypeOwner { name, owner } => c.plan_set_type_owner(s, mut w, mut t, v, ast, name, owner, .Any, x)?
         .CreateDomain { name, column } => c.plan_create_domain(s, mut w, mut t, v, ast, name, ast.column(column), x)?
         .Drop { kind: .Type | .Domain, names, if_exists, cascade } => c.plan_drop_types(s, mut w, mut t, v, ast, names, ast.stmt(c.stmt) is .Drop { kind: .Domain, .. }, if_exists, cascade, x)?
         .Drop { kind: .Schema, names, if_exists, cascade } => c.plan_drop_schemas(s, mut w, mut t, v, ast, names, if_exists, cascade, x)?
@@ -280,7 +300,7 @@ priv fn Change.plan(mut c: Change, s: store.Store, mut w: store.Worker, mut t: s
         .Alter { kind, name, if_exists, actions } => c.plan_alter(s, mut w, mut t, v, ast, kind, name, if_exists, actions, x, counters)?
         .Rename { what, name, if_exists, to } => c.plan_rename(s, mut w, mut t, v, ast, what, name, if_exists, ast.text(to).to_owned(), x)?
         .SetSchema { kind, name, if_exists, schema } => c.plan_set_schema(s, mut w, mut t, v, ast, kind, name, if_exists, ast.text(schema).to_owned(), x)?
-        .SetOwner { schema, owner } => c.plan_set_owner(s, mut w, v, ast, ast.text(schema).to_owned(), owner, x)?
+        .SetOwner { schema, owner } => c.plan_set_owner(s, mut w, mut t, v, ast, ast.text(schema).to_owned(), owner, x)?
         .Comment(comment) => c.plan_comment(s, mut w, mut t, v, ast, comment, x)?
         _ => fail refused("0A000", "not supported yet: this statement")
     }
@@ -338,6 +358,7 @@ priv fn Change.plan_table(mut c: Change, s: store.Store, mut w: store.Worker, mu
     let (schema, schema_id) = schema_for(mut c.reader, s, mut w, v, n, x)?
     if schema_id is .Some(id) {
         c.lock(s, mut t, id, .Together)?
+        c.hold_role(s, mut w, mut t, v, x, x.role)?
         if c.stale { return }
     }
     if create.if_not_exists {
@@ -376,6 +397,7 @@ priv fn Change.plan_table(mut c: Change, s: store.Store, mut w: store.Worker, mu
     table.date_expressions(table.stamp)
     let used: u64 = 3
     c.tasks.push(.Put(table.name_row(true)))
+    c.give(s, mut w, mut t, v, x, table.id, .Table, home, x.role)?
     for need in table.type_need_rows() { c.tasks.push(.Put(need.clone())) }
     for made in sequences {
         let q = made.sequence.clone()
@@ -387,6 +409,7 @@ priv fn Change.plan_table(mut c: Change, s: store.Store, mut w: store.Worker, mu
         if made.always is .Some(always) { table.columns[made.column].identity = .Some(Identity { sequence: q.id, always }) }
         else if table.columns[made.column].default is .Some(w) { table.columns[made.column].default = .Some(Box.new(types.Written { sequences: [q.id], ..w.view().to_owned() })) }
         c.add_sequence(q, made.start)
+        c.give(s, mut w, mut t, v, x, q.id, .Sequence, home, x.role)?
     }
     for i in 0..table.columns.len() {
         let .Some(w) = table.columns[i].default else { continue }
@@ -429,14 +452,9 @@ priv fn Change.plan_table(mut c: Change, s: store.Store, mut w: store.Worker, mu
     c.table = .Some(table)
 }
 
-priv fn Change.plan_schema(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, ast: sql.Ast, name: Option<sql.Text>, owner: Option<sql.Role>, if_not_exists: bool, x: Session) fails { store.Stop, expr.Error } {
-    let role: str = match owner {
-        .Some(.Named(r)) => ast.text(r).to_owned()
-        .Some(.Public) => "public"
-        _ => x.user.clone()
-    }
-    if role != x.user { fail refused("42704", "role \"$role\" does not exist") }
-    let schema: str = if name is .Some(given) { ast.text(given).to_owned() } else { role }
+priv fn Change.plan_schema(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, name: Option<sql.Text>, owner: Option<sql.Role>, if_not_exists: bool, x: Session) fails { store.Stop, expr.Error } {
+    let role = if owner is .Some(r) { c.role_meant(s, mut w, v, ast, r, x)?.who() } else { catalog.Who { id: x.role, name: x.user.clone(), is_super: x.is_super } }
+    let schema: str = if name is .Some(given) { ast.text(given).to_owned() } else { role.name.clone() }
     if schema.starts_with("pg_") {
         fail detailed(refused("42939", "unacceptable schema name \"$schema\""), "The prefix \"pg_\" is reserved for system schemas.")
     }
@@ -445,8 +463,11 @@ priv fn Change.plan_schema(mut c: Change, s: store.Store, mut w: store.Worker, v
         c.note("42P06", "schema \"$schema\" already exists, skipping", "")
         return
     }
+    c.hold_role(s, mut w, mut t, v, x, role.id)?
+    if c.stale { return }
     let id = c.id(s, 0)?
     c.tasks.push(.Put(schema_row(schema, id)))
+    c.give(s, mut w, mut t, v, x, id, .Schema, 0, role.id)?
 }
 
 /// What each name is, up to the first that can't be one.
@@ -584,7 +605,7 @@ priv fn Change.plan_drop_index(mut c: Change, s: store.Store, mut w: store.Worke
             last = c.shown(s, mut w, v, x, i, schema, table.index_name(i) ?? "")?
         }
         c.leave_with(s, mut w, v, x, table, .Some(indexes.clone()), Cascade.new(Set.new<u32>()), mut leaving, mut also)?
-        for i in indexes { c.forget_comments(s, mut w, v, i)? }
+        for i in indexes { c.forget_object(s, mut w, v, i)? }
         c.tasks.push(.DropIndexes { id, schema: schema.clone(), indexes: indexes.clone() })
     }
     c.tell_cascade(also, if total == 1 { "index $last" } else { "" }, cascade)?
@@ -681,6 +702,20 @@ priv fn Change.plan_drop_schemas(mut c: Change, s: store.Store, mut w: store.Wor
         if ids.insert(id) { schemas.push((id, name)) }
     }
     if c.stale { return }
+    c.drop_all(s, mut w, mut t, v, schemas, [], if asked == 1 { "schema ${schemas[0].1}" } else { "" }, cascade, x)?
+}
+
+/// Something that goes by itself, perhaps along with its schema.
+struct Loose { id: u32, schema: str, kind: Held, goes_along: bool }
+
+/// Plans the end of schemas with all in them, and of other things, that are locked already.
+fn Change.drop_all(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, schemas: [(u32, str)], meant: [Loose], subject: str, cascade: bool, x: Session) fails { store.Stop, expr.Error } {
+    let by_itself = Set.new<u32>()
+    let loose: Vec<Loose> = []
+    for l in meant {
+        let _ = by_itself.insert(l.id)
+        if !l.goes_along { loose.push(l.clone()) }
+    }
     let own: Vec<Vec<(u32, str, Held)>> = []
     for (id, _) in schemas {
         let list: Vec<(u32, str, Held)> = []
@@ -698,14 +733,18 @@ priv fn Change.plan_drop_schemas(mut c: Change, s: store.Store, mut w: store.Wor
     let kinds: Vec<u32> = []
     let whole: Vec<u32> = []
     for list in own { for (id, _, kind) in list { if kind is .Table { whole.push(id) } } }
-    for id in whole { let _ = gone.insert(id) }
     for list in own { for (id, _, kind) in list { if kind is .Type { kinds.push(id) } } }
     for list in own { for (id, _, kind) in list { if kind is .Sequence { sequences.push(id) } } }
+    for l in loose { match l.kind { .Table => whole.push(l.id), .Type => kinds.push(l.id), .Sequence => sequences.push(l.id) } }
+    for id in whole { let _ = gone.insert(id) }
     let k = Cascade.new(gone)
     k.kinds = move kinds
+    for l in meant { if l.kind is .Type { k.named.push(l.id) } }
     c.find_gone(s, mut w, mut t, v, whole, mut sequences, cascade, mut k)?
     if c.stale { return }
-    sequences.clear()
+    // Those of the schemas and of tables are added below, in the right order.
+    sequences = []
+    for l in loose { if l.kind is .Sequence { sequences.push(l.id) } }
     // Postgres takes what was made last first, and tells of it the other way round.
     for i in 0..schemas.len() {
         let (of, schema) = schemas[i].clone()
@@ -715,27 +754,26 @@ priv fn Change.plan_drop_schemas(mut c: Change, s: store.Store, mut w: store.Wor
             match kind {
                 .Table => {
                     tables.push((id, schema.clone()))
-                    k.add(.Table(id), .Schema(of))
+                    if !by_itself.contains(id) { k.add(.Table(id), .Schema(of)) }
                 }
                 .Sequence => {
                     sequences.push(id)
                     // One that belongs to a table goes with that.
-                    if c.sequence(s, mut w, v, id)?.owner.is_none() { k.add(.Sequence(id), .Schema(of)) }
+                    if !by_itself.contains(id) && c.sequence(s, mut w, v, id)?.owner.is_none() { k.add(.Sequence(id), .Schema(of)) }
                 }
-                .Type => {
-                    c.follow_type(s, mut w, v, id, .Some(.Schema(of)), mut k)?
-                }
+                .Type => c.follow_type(s, mut w, v, id, .Some(.Schema(of)), mut k)?
             }
         }
     }
+    for l in loose { match l.kind { .Table => tables.push((l.id, l.schema.clone())), .Type => c.follow_type(s, mut w, v, l.id, .None, mut k)?, .Sequence => () } }
     tables.reverse()
     sequences.reverse()
-    let subject = if asked == 1 { "schema ${schemas[0].1}" } else { "" }
     c.plan_gone(s, mut w, mut t, v, tables, sequences, k, subject, cascade, x)?
     if c.stale { return }
     for (id, name) in schemas {
         c.tasks.push(.Cut { key: schema_key(name) })
-        c.forget_comments(s, mut w, v, id)?
+        c.forget_usuals(s, mut w, v, id)?
+        c.forget_object(s, mut w, v, id)?
     }
 }
 
@@ -873,7 +911,10 @@ priv fn Change.do_task(mut c: Change, s: store.Store, mut w: store.Worker, mut t
         .Alter { old } => {
             let .Some(table) = std.mem.take(mut c.table) else { return .None }
             for x in changes(old.rows(), table.rows(), false) { c.tasks.push(x.clone()) }
-            if chores_of(old, table, std.mem.take(mut c.parents), std.mem.take(mut c.fills)) is .Some(x) { c.chores.push(x) }
+            let children = std.mem.take(mut c.children)
+            // The last is done first, and these ask what's in the new table.
+            for (child, rule) in move children { c.chores.push(Chores { table: child, nulls: [], checks: [], foreign: [rule], parents: [table.clone()], domains: [], builds: [], remake: .None }) }
+            if chores_of(old, table, std.mem.take(mut c.parents), std.mem.take(mut c.fills), c.retyped) is .Some(x) { c.chores.push(x) }
         }
         .Make { which } => {
             let .Some(table) = c.table.clone() else { return .None }

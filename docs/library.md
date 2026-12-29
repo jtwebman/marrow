@@ -40,7 +40,7 @@ Do the first with the Marrow that made the database, and the second with the new
 - **Stock Postgres can load it too,** with `psql -f all.sql`. `scripts/dump-diff.sh` does that with random databases and compares every table, rule and row.
 - **All of it is there:** tables, rows, sequences and how far they've come, indexes, constraints (also those that aren't valid) and comments.
 - **Defaults and checks** mean what they did: `default '02/01/2026'` is written as the date it was. Only a check that was compared with `'now'` can't be kept, and `dump` warns of it.
-- **Users and their passwords** aren't in it, as with `pg_dump`. Make them again after loading.
+- **Users and their passwords** aren't in it, as with `pg_dump`. Make them again after loading. Neither is who owns what, who may do what and who's a member of whom: `dump` warns of it, and everything belongs to whoever loads it.
 - Without a second name, `dump` writes to the output. Don't use `>` for that in Windows PowerShell 5.1, which changes the text.
 
 ## What the shell prints
@@ -85,6 +85,7 @@ while c.fetch()? { for i in 0..c.rows() { use_it(c.row(i)) } }
   ```
 
   Pieces to `send` can be cut anywhere. With `(format binary)`, `send_row` takes a row of values instead, which must have exactly the columns' types. Until `end_copy` returns, nothing is changed, and any other statement gives the load up.
+- **`heard(wait_ms)`** gives the next notification after a `LISTEN`, or nothing if none comes in that time (`docs/notify.md`).
 - **When a commit returns, it's on disk.** If it fails with `58030`, nobody knows whether it will be there after opening the file again, just as with a lost connection.
 - **A statement waits up to 5 seconds** for a row that someone else is changing, or for an advisory lock (`lock_wait_ms`), then fails with `55P03`. Deadlocks are found at once.
 - **Errors** have Postgres's code, message, detail, hint and position.

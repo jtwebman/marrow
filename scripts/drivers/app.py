@@ -2,6 +2,7 @@
 
 app.py CONNECTION_STRING
 """
+import asyncio
 import datetime as dt
 import enum
 import sys
@@ -389,5 +390,39 @@ with psycopg.connect(where, autocommit=True) as conn:
         timer.join()
         other.rollback()
     print(conn.execute("select 'still fine'").fetchone())
+    step("notifications")
+    conn.execute("listen mychan")
+    with psycopg.connect(where, autocommit=True) as other:
+        other.execute("notify mychan, 'hey'")
+        for payload in ("one", "two", "two"):
+            other.execute("select pg_notify(%s, %s)", ["mychan", payload])
+        with other.transaction():
+            other.execute("notify mychan, 'twice'")
+            other.execute("notify mychan, 'twice'")
+            other.execute("notify mychan, 'stop'")
+        failing(lambda: other.execute("select pg_notify('', 'x')"))
+        for n in (gen := conn.notifies()):
+            print(n.channel, n.payload, n.pid == other.info.backend_pid)
+            if n.payload == "stop":
+                gen.close()
+        print(list(conn.notifies(timeout=0.05)))
+        # One that's told by a callback, while it does something else.
+        conn.add_notify_handler(lambda n: print("handler:", n.payload))
+        other.execute("notify mychan, 'while busy'")
+        conn.execute("select pg_sleep(0.2)")
+        conn.execute("begin")
+        conn.execute("notify mychan, 'its own'")
+        conn.execute("commit")
+        conn.execute("select 1")
+    conn.execute("unlisten *")
+
+    async def worker():
+        async with await psycopg.AsyncConnection.connect(where, autocommit=True) as a:
+            await a.execute("listen jobs")
+            conn.execute("select pg_notify('jobs', n::text) from generate_series(1, 300) n")
+            got = [n.payload async for n in a.notifies(timeout=5, stop_after=300)]
+            print(len(got), got[:3], got[-1])
+
+    asyncio.run(worker())
     conn.execute("drop table people, every, pairs")
 print("done")

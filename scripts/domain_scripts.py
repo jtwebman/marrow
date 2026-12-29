@@ -2,6 +2,220 @@
 
 CHOSEN = [
     [
+        "create domain pos as int check (value > 0)",
+        "create domain nn as int not null",
+        "create domain plain as int",
+        "create domain df as int default 5 check (value < 100)",
+        "create domain em as text check (value like '%@%') default 'x@y'",
+        "create domain ov as pos check (value < 1000)",
+        "create table t (id int primary key, a int, b text, c varchar(10), d pos, e numeric(8,2))",
+        "insert into t values (1, 5, '7', 'q@w', 3, 1.5), (2, null, null, null, null, null), (3, 8, '9', 'e@r', 4, 2)",
+        "alter table t alter a type pos",
+        "alter table t alter a type nn",
+        "alter table t alter a type plain",
+        "alter table t alter a type df",
+        "insert into t (id) values (4)",
+        "select * from t order by id",
+        "alter table t alter b type pos",
+        "alter table t alter b type pos using b::int",
+        "alter table t alter b type pos using b::int - 100",
+        "alter table t alter c type em",
+        "alter table t alter c type em using c::em",
+        "alter table t alter c type em using 'nope'",
+        "alter table t alter d type ov",
+        "alter table t alter d type int",
+        "alter table t alter d type pos using null",
+        "alter table t alter e type pos",
+        "alter table t alter e type pos using -e",
+        "select * from t order by id",
+        "insert into t (id, a) values (5, 200)",
+        "insert into t (id, a) values (5, 20)",
+        "insert into t (id, b) values (6, -3)",
+        "select id, a, b, c, d, e from t where id > 4",
+        "select attname, format_type(atttypid, atttypmod), atttypid::regtype from pg_attribute where attrelid = 't'::regclass and attnum > 0 order by attnum",
+        "alter table t alter a type int, alter a type pos",
+        "alter table t alter a type pos, alter a type int",
+        "drop domain df",
+        "drop domain pos",
+        "drop domain ov",
+    ],
+    [
+        "create domain pos as int check (value > 0)",
+        "create domain df as int default 5 check (value < 100)",
+        "create table t (id int primary key, a int default 7, b text default '12', c pos default 3, d df default null, e int default null, s serial, chk int check (chk > 2), u int unique, g int generated always as (a + 1) stored)",
+        "insert into t (id, chk, u) values (1, 5, 10), (2, 6, 20)",
+        "alter table t alter a type pos",
+        "alter table t alter chk type pos",
+        "alter table t alter u type pos",
+        "alter table t alter g type pos",
+        "alter table t alter g type pos using 1",
+        "alter table t alter b type pos using b::int",
+        "alter table t alter b drop default, alter b type pos using b::int",
+        "alter table t alter c type df",
+        "alter table t alter c type text",
+        "alter table t alter d type int",
+        "alter table t alter d type df",
+        "alter table t alter e type df",
+        "alter table t alter s type pos",
+        "insert into t (id, chk, u) values (3, 7, 30)",
+        "insert into t (id, chk, u) values (4, 1, 30)",
+        "insert into t (id, chk, u) values (4, 9, 30)",
+        "insert into t (id, chk, u) values (4, 9, -1)",
+        "select * from t order by id",
+        "select attname, format_type(atttypid, atttypmod), (select pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid = attrelid and adnum = attnum) from pg_attribute where attrelid = 't'::regclass and attnum > 0 order by attnum",
+        "select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 't'::regclass order by conname",
+        "select indexrelid::regclass, pg_get_indexdef(indexrelid) from pg_index where indrelid = 't'::regclass order by 1",
+    ],
+    [
+        "create domain pos as int check (value > 0)",
+        "create domain idt as text check (length(value) < 5)",
+        'create domain c_text as text collate "C"',
+        "create table i (id int generated always as identity, k text, n int)",
+        "insert into i (k, n) values ('a', 1), ('bcd', -2)",
+        "alter table i alter id type pos",
+        "alter table i alter id type bigint",
+        "create index ik on i (k)",
+        "create index iu on i (upper(k)) where k > 'a'",
+        "alter table i alter k type idt",
+        "alter table i alter k type c_text",
+        'alter table i alter k type c_text collate "POSIX"',
+        "select pg_get_indexdef('iu'::regclass), pg_get_indexdef('ik'::regclass)",
+        "select k from i where k > 'a'",
+        "alter table i alter n type pos",
+        "alter table i alter n type pos[] using array[n]",
+        "alter table i alter n type pos[] using array[abs(n)]",
+        "select * from i order by id",
+        "update i set n = '{0}'",
+        "update i set n = array[3, 4]",
+        "alter table i alter n type int[]",
+        "alter table i alter n type pos[]",
+        "alter table i alter n type int using n[1]",
+        "select * from i order by id",
+        "alter table i add constraint big check (n < 100)",
+        "alter table i alter n type pos",
+        "insert into i (k, n) values ('zz', 100)",
+        "insert into i (k, n) values ('zz', 0)",
+        "insert into i (k, n) values ('zzzzzzzz', 1)",
+    ],
+    [
+        "create type mood as enum ('sad', 'ok', 'happy')",
+        "create domain gm as mood check (value <> 'sad')",
+        "create domain vc as varchar(3)",
+        "create domain nums as numeric(6,2)",
+        "create table m (id int, t text, v text, n text)",
+        "insert into m values (1, 'ok', 'abc', '1.234'), (2, 'happy', 'defg', '5')",
+        "alter table m alter t type gm",
+        "alter table m alter t type gm using t::gm",
+        "alter table m alter t type gm using t::mood",
+        "alter table m alter t set default 'happy'",
+        "alter table m alter v type vc",
+        "alter table m alter v type vc using v::vc",
+        "alter table m alter n type nums using n::numeric",
+        "insert into m (id) values (3)",
+        "select * from m order by id",
+        "alter table m alter t type mood",
+        "alter table m alter t type text",
+        "alter table m alter t type gm using t::gm",
+        "select * from m order by id",
+        "insert into m values (4, 'sad', 'a', 1)",
+        "insert into m values (4, 'ok', 'abcd', 1)",
+        "alter type mood rename value 'happy' to 'glad'",
+        "alter table m alter t type text",
+        "select * from m order by id",
+        "drop type mood",
+        "drop type mood cascade",
+        "select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'm'::regclass and attnum > 0 order by attnum",
+    ],
+    [
+        "create domain pos as int check (value > 0)",
+        "create domain key as int",
+        "create table p (id int primary key, x int)",
+        "create table f (id int, pid int references p, y int unique)",
+        "insert into p values (1, 1), (2, 2)",
+        "insert into f values (1, 1, 5), (2, 2, 6)",
+        "alter table f alter pid type key",
+        "alter table f alter pid type pos",
+        "alter table p alter id type pos",
+        "alter table p alter id type key",
+        "alter table p alter id type key using -id",
+        "insert into f values (3, 3, 7)",
+        "alter table f alter y type pos using y - 5",
+        "alter table f alter y type pos using 1",
+        "begin",
+        "alter table f alter y type pos",
+        "insert into f values (3, 1, 0)",
+        "rollback",
+        "select * from f order by id",
+        "alter table f alter y type nosuch",
+        'alter table f alter y type pos collate "C"',
+    ],
+    [
+        "create domain df as int default 5 check (value < 100)",
+        "create domain vd as varchar(5) default 'z'",
+        "create table t (a varchar(10) default null, b int default (null), c int default null::int, d df default null, e vd default null, f numeric(5,2) default null, g int default null)",
+        "select attname, atthasdef, (select pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid = attrelid and adnum = attnum) from pg_attribute where attrelid = 't'::regclass and attnum > 0 order by attnum",
+        "alter table t alter a type text, alter b type bigint, alter c type text, alter d type int, alter e type text, alter f type int",
+        "select attname, atthasdef, (select pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid = attrelid and adnum = attnum) from pg_attribute where attrelid = 't'::regclass and attnum > 0 order by attnum",
+        "alter table t alter a type vd, alter b type df, alter c type vd, alter d type df, alter e type vd, alter f type df, alter g type df",
+        "insert into t default values",
+        "select * from t",
+    ],
+    [
+        "create domain pos as int check (value > 0)",
+        "create domain nn as int not null",
+        "create domain em as text check (value like '%@%')",
+        "create domain vc as varchar(3)",
+        "create domain ar as int[] check (value[1] > 0)",
+        "create domain js as jsonb check (jsonb_typeof(value) = 'object')",
+        "create domain ov as pos check (value < 100)",
+        "create type mood as enum ('sad', 'ok')",
+        "create domain gm as mood check (value <> 'sad')",
+        'select * from json_to_record(\'{"a": 5, "b": "7"}\') as x(a pos, b pos)',
+        'select * from json_to_record(\'{"a": -5, "b": "7"}\') as x(a pos, b pos)',
+        'select b from json_to_record(\'{"a": -5, "b": "7"}\') as x(a pos, b pos)',
+        'select 1 from json_to_record(\'{"a": -5, "b": "7"}\') as x(a pos, b pos)',
+        'select * from json_to_record(\'{"b": "7"}\') as x(a pos, b ov)',
+        'select * from json_to_record(\'{"b": "7"}\') as x(a nn, b ov)',
+        'select * from json_to_record(\'{"a": null}\') as x(a nn)',
+        'select * from json_to_record(\'{"a": 1}\') as x(a nn)',
+        'select * from json_to_record(\'{"a": 100}\') as x(a ov)',
+        'select * from json_to_record(\'{"a": 0}\') as x(a ov)',
+        'select * from jsonb_to_recordset(\'[{"a": 1, "e": "x@y"}, {"a": 2}, {"a": 3, "e": "q"}]\') as x(a pos, e em)',
+        'select * from jsonb_to_recordset(\'[{"a": 1, "e": "x@y"}, {"a": 2}]\') as x(a pos, e em)',
+        'select * from json_to_record(\'{"a": [1, 2], "b": [1, -2]}\') as x(a pos[])',
+        'select * from json_to_record(\'{"a": [1, 2], "b": [1, -2]}\') as x(b pos[])',
+        'select * from json_to_record(\'{"a": [[1], [2]], "b": [1, null]}\') as x(a pos[], b nn[])',
+        'select * from json_to_record(\'{"a": [1, 2], "b": [-1, 2]}\') as x(a ar)',
+        'select * from json_to_record(\'{"a": [1, 2], "b": [-1, 2]}\') as x(b ar)',
+        'select * from json_to_record(\'{"a": "{3,4}"}\') as x(a ar)',
+        'select * from json_to_record(\'{"a": {"k": 1}, "b": [1]}\') as x(a js)',
+        'select * from json_to_record(\'{"a": {"k": 1}, "b": [1]}\') as x(b js)',
+        'select * from json_to_record(\'{"a": "ok", "b": "sad"}\') as x(a gm)',
+        'select * from json_to_record(\'{"a": "ok", "b": "sad"}\') as x(b gm)',
+        'select * from json_to_record(\'{"a": "abcd"}\') as x(a vc)',
+        'select * from json_to_record(\'{"a": "abc"}\') as x(a vc)',
+        'select pg_typeof(a), a + 1 from json_to_record(\'{"a": 5}\') as x(a pos)',
+        'select a::ov from json_to_record(\'{"a": 500}\') as x(a pos)',
+        'select * from rows from (json_to_record(\'{"a": 1}\') as (a pos), json_to_recordset(\'[{"b":1},{"b":2}]\') as (b nn)) as x(p, q)',
+        'select * from rows from (json_to_recordset(\'[{"b":1},{"b":2}]\') as (b text, c pos), json_to_recordset(\'[{"b":1},{"b":-2}]\') as (b pos)) as x(p, q)',
+        "create table t (id int, a pos, b nn, c gm default 'ok')",
+        'select * from json_populate_record(null::t, \'{"id": 1, "a": 3, "b": 4, "c": "ok"}\')',
+        'select * from json_populate_record(null::t, \'{"id": 1, "a": 3}\')',
+        'select * from json_populate_record(null::t, \'{"id": 1, "a": -3, "b": 1}\')',
+        'select * from json_populate_recordset(null::t, \'[{"id": 1, "b": 1}, {"id": 2, "b": 2, "c": "sad"}]\')',
+        'insert into t select * from jsonb_populate_recordset(null::t, \'[{"id": 1, "b": 1}, {"id": 2, "b": 2, "c": "ok"}]\')',
+        "select * from t",
+        "select g, x.* from generate_series(1, 3) g, json_to_record(json_build_object('a', g - 1)) as x(a pos)",
+        "select g, x.* from generate_series(1, 3) g, json_to_record(json_build_object('a', g)) as x(a pos)",
+        "select g, x.* from generate_series(1, 3) g left join json_to_record(null) as x(a pos, b int) on true",
+        "select g, x.* from generate_series(1, 3) g left join json_to_record(null) as x(a nn, b int) on true",
+        "select * from json_to_record(null) as x(a nn)",
+        "select * from json_to_recordset(null) as x(a nn)",
+        'select * from json_to_record(\'{"a": 1}\') as x(a nosuch)',
+        'select * from json_to_record(\'{"a": 1}\') as x(a pos collate "C")',
+        'select a < \'B\' from json_to_record(\'{"a": "a@"}\') as x(a em collate "C")',
+    ],
+    [
         "create domain d as int check (value <> 13)",
         "create table t(id int primary key, a int)",
         "create index on t ((a::d))",
@@ -455,6 +669,7 @@ WORTH = {
     "int[]": ["'{}'", "'{1}'", "'{1,2}'", "'{3,null}'", "array[0,5]", "array[1,2,3,4]", "'{3,4}'", "null"],
 }
 MORE = {"int": ["%s + 1", "-%s", "%s * 10", "%s - 3"], "text": ["%s || 'x'", "upper(%s)", "substr(%s, 2)"], "varchar(4)": ["%s || 'q'", "left(%s, 2)"], "numeric(4,1)": ["%s / 2", "%s + 0.06", "-%s"], "date": ["%s + 1", "%s - 400"], "int[]": ["%s || 5", "%s[2:]", "array_remove(%s, 1)"]}
+DEFAULTS = "select attname, pg_get_expr(adbin, adrelid) from pg_attrdef join pg_attribute on attrelid = adrelid and attnum = adnum where adrelid = 't'::regclass order by attnum"
 SHOWN = ["select conname, contype, convalidated, contypid::regtype, pg_get_constraintdef(oid) from pg_constraint where contypid <> 0 and connamespace = 'public'::regnamespace order by contypid::regtype::text, 1",
          "select typname, format_type(typbasetype, typtypmod), typdefault, typnotnull from pg_type where typtype = 'd' and typnamespace = 'public'::regnamespace order by 1",
          "select attname, format_type(atttypid, atttypmod), attisdropped from pg_attribute where attrelid = 't'::regclass and attnum > 0 order by attnum"]
@@ -523,8 +738,55 @@ def script(r):
         return "alter domain %s %s" % (d, r.choice(["set not null", "drop not null", "set default %s" % r.choice(WORTH[over[d]][:-1]), "drop default", "add %s" % rule(d), "add constraint n%d %s" % (r.randint(1, 2), rule(d)), "add constraint n%d %s not valid" % (r.randint(1, 2), rule(d)),
                                                     "validate constraint n%d" % r.randint(1, 2), "drop constraint n%d" % r.randint(1, 2), "drop constraint if exists %s_check" % d, "drop constraint r0", "rename constraint n1 to n2"]))
 
+    def retype():
+        """Another domain for a column, or what one is over, or something else."""
+        c = r.choice(list(columns))
+        d, many = columns[c]
+        k = r.random()
+        if k < 0.2:
+            to = r.choice(["text", "int", over[d], over[d]]) + many
+            how = r.choice(["", "", " using null::text::%s" % to, " using %s::%s" % (c, to)])
+            back = "" if r.random() < 0.6 else " using %s::text::%s" % (c, over[d] + many)
+            return ["alter table t alter %s type %s%s" % (c, to, how), "select id, %s, pg_typeof(%s) from t order by id" % (c, c), "insert into t (id) values (%d)" % r.randint(1000, 9999), "alter table t alter %s type %s%s%s" % (c, d, many, back)]
+        e = r.choice([x for x in over if over[x] == over[d]] * 3 + ([] if many else list(over)))
+        using = r.choice(["", "", " using %s" % c, " using %s::%s%s" % (c, e, many)])
+        if over[e] != over[d]:
+            using = r.choice(["", " using %s" % r.choice(WORTH[over[e]]), " using %s::text::%s" % (c, over[e]), " using case when id %% 2 = 0 then %s::%s end" % (r.choice(WORTH[over[e]]), over[e])])
+        more = "" if many or r.random() < 0.7 else r.choice([", alter %s set default %s" % (c, r.choice(WORTH[over[e]])), ", alter %s drop default" % c, ", alter %s set not null" % c, ", alter %s drop not null" % c, ", add check (%s)" % r.choice(RULES[over[e]]).replace("%s", c)])
+        if using != "" or over[e] == over[d]:
+            columns[c] = (e, many)
+        return ["alter table t alter %s type %s%s%s%s" % (c, e, many, using, more)] + r.choice([[], ["insert into t (id) values (%d) returning *" % r.randint(1000, 9999)], [DEFAULTS]])
+
+    def records():
+        """Documents whose values are those of domains."""
+        def worth(d, many):
+            x = r.choice(WORTH[over[d]])
+            if many:
+                return "[%s]" % ", ".join(worth(d, "") for _ in range(r.randint(0, 3)))
+            if x.startswith("array"):
+                return x[5:]
+            return '"%s"' % x[1:-1] if x[0] == "'" else x
+        document = lambda which: "{%s}" % ", ".join('"%s": %s' % (c, worth(*which[c])) for c in which if r.random() < 0.8)
+        of = columns if r.random() < 0.4 else {n: (r.choice(list(over)), "") for n in "jkl"[:r.randint(1, 3)]}
+        for n in of:
+            if of is not columns and over[of[n][0]] != "int[]" and r.random() < 0.3:
+                of[n] = (of[n][0], "[]")
+        kind = r.choice(["json", "jsonb"])
+        many = r.random() < 0.4
+        text = "'[%s]'" % ", ".join(document(of) for _ in range(r.randint(0, 3))) if many else "'%s'" % document(of)
+        what = r.choice(["*", "*", "count(*)", "x.%s" % r.choice(list(of))])
+        if of is columns:
+            return "select %s from %s_populate_record%s(null::t, %s) x" % (what, kind, "set" if many else "", text)
+        return "select %s from %s_to_record%s(%s) as x(%s)" % (what, kind, "set" if many else "", text, ", ".join("%s %s%s" % (n, *of[n]) for n in of))
+
     at = 0
     for _ in range(r.randint(12, 26)):
+        if r.random() < 0.12:
+            out += retype()
+            continue
+        if r.random() < 0.06:
+            out.append(records())
+            continue
         roll = r.random()
         if roll < 0.2:
             out.append(change())

@@ -2,7 +2,7 @@
 
 `CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')` makes a type for a column that takes one of a few words. Most ORMs make them. This is how they work inside, and where they differ from Postgres.
 
-**What works:** `CREATE TYPE .. AS ENUM`, `ALTER TYPE` (`ADD VALUE`, `RENAME VALUE`, `RENAME TO`, `SET SCHEMA`, and `OWNER TO` yourself) and `DROP TYPE`, enums and arrays of them in columns, defaults, checks, keys, indexes, parameters and `COPY`, comparing, sorting, `min` and `max`, casts, the `enum_` functions, `COMMENT ON TYPE`, `pg_type` and `pg_enum`, and dumps. [Domains](#domains) have everything too. **Not yet:** other kinds of types (rows, ranges). They get `0A000`.
+**What works:** `CREATE TYPE .. AS ENUM`, `ALTER TYPE` (`ADD VALUE`, `RENAME VALUE`, `RENAME TO`, `SET SCHEMA` and `OWNER TO`) and `DROP TYPE`, enums and arrays of them in columns, defaults, checks, keys, indexes, parameters and `COPY`, comparing, sorting, `min` and `max`, casts, the `enum_` functions, `COMMENT ON TYPE`, `pg_type` and `pg_enum`, and dumps. [Domains](#domains) have everything too. **Not yet:** other kinds of types (rows, ranges). They get `0A000`.
 
 ## What a value is
 
@@ -43,11 +43,15 @@ A default is kept as its author wrote it: `'ok'::mood`. Both words may be rename
 
 ## Domains
 
-`CREATE DOMAIN email AS text CHECK (VALUE ~ '@')` gives a type another name, and rules that each of its values keeps to: write them once, and every column of that type has them. `CREATE DOMAIN` with `DEFAULT`, `COLLATE`, `NOT NULL` and any number of `CHECK`s works, over any type, an enum, an array or another domain. So does all of `ALTER DOMAIN` (rules with `NOT VALID` and `VALIDATE CONSTRAINT` too), `DROP DOMAIN`, `COMMENT ON DOMAIN`, arrays of domains, the system tables and dumps.
+`CREATE DOMAIN email AS text CHECK (VALUE ~ '@')` gives a type another name, and rules that each of its values keeps to: write them once, and every column of that type has them. `CREATE DOMAIN` with `DEFAULT`, `COLLATE`, `NOT NULL` and any number of `CHECK`s works, over any type, an enum, an array or another domain. So does all of `ALTER DOMAIN` (rules with `NOT VALID` and `VALIDATE CONSTRAINT` too), `DROP DOMAIN`, `COMMENT ON DOMAIN`, arrays of domains, the system tables and dumps. A domain has an owner and rights like any other type: `ALTER DOMAIN .. OWNER TO`, `GRANT USAGE ON DOMAIN`, `ALTER DEFAULT PRIVILEGES .. ON TYPES`.
 
 **A domain's value is a plain value of the type below it.** It's stored, sorted, compared and sent as that. Even a client is told `integer` for a column of a domain over it, as in Postgres. So a rule costs nothing except where a value becomes one of the domain: when it's stored, by `COPY` too, and by a cast. Elsewhere an expression only knows the domain's name, for `pg_typeof` and arrays. `x + 1` is a plain number again.
 
 **The rules of the domain below come first,** then its own by their names, and `NOT NULL` before all of them. A column without a value or default of its own gets the domain's, or a null, and that has to keep to the rules like any other value.
+
+**Where a document becomes rows,** as in `json_to_record(..) AS x(age age)` or `jsonb_populate_recordset(null::people, ..)`, each value has to keep to the rules, also one that the query doesn't use or that's missing in the document.
+
+**A column can become one of a domain and stop being one,** with `ALTER TABLE .. ALTER COLUMN .. TYPE`. All rows are checked then, and the table stays as it was if one of them breaks a rule. A default of the column stays. If it has none, new rows get the domain's.
 
 **A new rule reads the rows that are there,** in every table with a column of the domain, or of one that's over it, and is refused if one breaks it. Those who change such a table wait meanwhile, and readers don't. With `NOT VALID` it only holds for values from then on. `VALIDATE CONSTRAINT` reads the rows later.
 
@@ -73,5 +77,6 @@ A domain goes along with the type it's over, and with a type or sequence that it
 - **A domain over an enum compares like the enum.** Postgres has no operator for it (`status = 'open'` gives `42883` there), nor for an array of a domain beside an array of the type below.
 - **Parameters that are declared as a domain are described as the type below it,** since that's what a driver has to send. They're checked all the same.
 - **Arrays of a domain that's over an array** are `0A000`, because an array here can't have arrays inside.
+- **Rows from a JSON document** are checked one by one as they're read, so `LIMIT 2` says nothing of a third that breaks a rule. Postgres reads all of them first.
 - **A domain and all that it's made of take at most 1 MB** (`54000`), because every session that uses it has all of that in memory. Rules that name each other's domains in a circle give `54001` when they're used, as in Postgres.
 - **A statement keeps the names that labels had when it began,** also if another session renames one meanwhile. Postgres shows the new name from then on.

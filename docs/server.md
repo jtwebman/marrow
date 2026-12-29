@@ -11,6 +11,7 @@ It makes the file if it isn't there. The defaults are port 5432, 256 MB, 10,000 
 
 - **Simple queries:** what `psql` sends, with any number of statements in one message. They're one transaction, as in Postgres.
 - **Prepared queries,** which most drivers use: named or not, with parameters and results as text or binary, results fetched in parts, and pipelines. `PREPARE`, `EXECUTE`, `DEALLOCATE` and `DISCARD` work as SQL too (`docs/prepared.md`).
+- **`LISTEN` and `NOTIFY`,** so that sessions can tell each other that something changed. A listener that's too slow is cut off, and never holds up others (`docs/notify.md`).
 - **Cursors:** `DECLARE`, `FETCH`, `MOVE` and `CLOSE`, also `WITH HOLD` (`docs/cursors.md`).
 - **`COPY`** between a table or a query and the client, as text, CSV, binary or JSON (out only), with all of Postgres 19's options. `\copy` in `psql` and `copy()` in psycopg use it.
 - **Ctrl-C** (`57014`), also while a statement waits for a row.
@@ -30,12 +31,22 @@ psql "host=192.168.1.20 dbname=app user=ann"
 - **As soon as one user has a password, everyone needs one** who connects to the server, also from this computer. A notice says so. If nobody has one any more, programs on this computer get in without, and the server won't listen beyond it: it doesn't start with `--listen`, and if it already listens, it lets nobody in.
 - **Whoever can open the file can do everything**, as with SQLite: `marrow app.db` and the library ask for no password. That's also the way back in if you forget yours.
 - **`CREATE`, `ALTER` and `DROP` `ROLE`, `USER` and `GROUP`** work as in Postgres, with `LOGIN`, `VALID UNTIL` and the other options, and `\password` in `psql`. `CONNECTION LIMIT` is kept but not followed yet.
-- **Every user may do everything** until `GRANT` works, so for now they must be made with `SUPERUSER`. Without it, it's `0A000`, not a user that can do more than you meant.
+- **Every user may do everything** until every statement checks rights, so for now they must be made with `SUPERUSER`. Without it, it's `0A000`, not a user that can do more than you meant.
 - **The first statement about users writes down the owner** too, by the name that you're connected with. From then on, names that don't exist are refused.
 - **Passwords go through SCRAM-SHA-256,** as in Postgres: neither the network nor the file has the password itself. A wrong password, a name that doesn't exist, a user without a password and one that's expired all look the same from outside (`28P01`). A login may take a minute.
 - **The connection isn't encrypted.** Everything but the password can be read, and changed, on the way. Between computers, put it in a private network, a tunnel (SSH, WireGuard) or behind a proxy that does TLS.
-- **Not yet, `0A000`:** passwords with letters beyond ASCII, those that are already scrambled with MD5, users in groups, and settings of a user (`ALTER ROLE .. SET`).
-- **`marrow dump` leaves out users**, as `pg_dump` does.
+- **Not yet, `0A000`:** passwords with letters beyond ASCII, those that are already scrambled with MD5, and settings of a user (`ALTER ROLE .. SET`).
+- **`marrow dump` leaves out users**, as `pg_dump` does, and also who owns what. It warns of that.
+- **Whoever makes a table, sequence, schema or type owns it.** `OWNER TO`, `REASSIGN OWNED` and `DROP OWNED` work as in Postgres, and a user who still owns something can't be dropped (`2BP01`).
+- **`SET ROLE`, `SET SESSION AUTHORIZATION`** and their `RESET`, `SET LOCAL` and `set_config` work too, and end with the transaction or savepoint as other settings do. `current_user` changes with the next statement, not within the one that calls `set_config`.
+- **Users can be members of others** (`GRANT ann TO bob`, `CREATE ROLE .. IN ROLE`), with `ADMIN`, `INHERIT` and `SET` as in Postgres 19. `pg_has_role` and `pg_auth_members` tell. Two sessions that do this at once wait for each other, so they can't make a circle, which they can in Postgres.
+- **`GRANT` and `REVOKE` work as in Postgres** for tables, their columns, sequences, schemas, types, domains and the database, also for `ALL TABLES IN SCHEMA`, with `WITH GRANT OPTION`, `GRANTED BY`, `CASCADE` and `PUBLIC`. So does `ALTER DEFAULT PRIVILEGES`. `relacl` and its like show the rights and `has_table_privilege` answers by them, but **no statement checks them yet**, because everyone who can log in is a superuser.
+- **Where rights differ from Postgres:**
+  - Rights on Postgres's own tables, schemas (`public` aside) and types, on functions, on system columns such as `ctid`, on a sequence's columns and on the type of a table's rows can't be changed (`0A000`).
+  - If you revoke a right on a table that you may not revoke, you're warned once, not once more for each column. If you may revoke only some, `REVOKE ALL` revokes those, where Postgres can refuse with `permission denied for column "tableoid"`.
+  - `ALTER DEFAULT PRIVILEGES` can leave the owner of new objects no rights at all. Postgres then gives them the usual ones.
+  - Two sessions that change the rights on one object wait for each other. In Postgres the second one can fail with `tuple concurrently updated`.
+- **`scripts/grant_scripts.py`** compares all of that with stock Postgres 19: `KIND=grants scripts/sql-diff.sh 1 1500`.
 - **`scripts/login-check.sh`** logs in with `psql` and psycopg, with right and wrong passwords.
 
 ## What doesn't yet
@@ -70,7 +81,7 @@ psql "host=192.168.1.20 dbname=app user=ann"
   ```
 
   The C library otherwise keeps freed memory for each thread, in our tests up to 65 MB more than `--memory 256`. With them the same load stayed below 200 MB.
-- **A row can be as long as there's memory for it.** It's sent in pieces, and its values are dropped as they go out. A constant takes twice its size, because the plan has it too. With `--memory 256` a row of 10 MB works and one of 40 MB of constants gets `53200`. With 2,048 a row of 200 MB arrives.
+- **A row can be as long as there's memory for it.** It's sent in pieces, and its values are dropped as they go out. A constant takes twice its size, because the plan has it too. So does a row of a `UNION ALL`, which its part and the whole query both hold for a moment. With `--memory 256` a row of 10 MB works and one of 40 MB of constants gets `53200`. With 2,048 a row of 200 MB arrives.
 - **A message that's too long** for the memory that's left is skipped and gets `53200`. The connection goes on.
 
 ### Time limits
