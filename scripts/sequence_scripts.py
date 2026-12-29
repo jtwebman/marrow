@@ -177,18 +177,19 @@ def failing_inserts(r):
 
         def value(name, plain):
             if name == "a":
-                return r.choice(["default", "currval('t_a_seq') + 100"]) if plain and "default as" in own else "default" if plain else "currval('t_a_seq')"
+                return r.choice(["default", "currval('t_a_seq') + 100"]) if plain and "always" not in own else "default" if plain else "currval('t_a_seq')"
             return r.choice(["1", "2", "currval('s')", "currval('t_a_seq')", "nextval('s')", "1 / (select 0)", "(select n from two)", "(select currval('s'))"] + (["default"] * 2 if plain else []))
 
         if r.random() < 0.7:
             rows = ", ".join("(%s)" % ", ".join(value(n, True) for n in names) for _ in range(r.randint(1, 3)))
             source = "values " + rows
         else:
+            # Without the OFFSET, stock works out some of these together with the defaults, and then a row that fails may have its number.
             names = [n for n in names if n != "a"] or ["b"]
-            one = lambda: "select " + ", ".join(value(n, False) for n in names) + r.choice(["", " from two", " from two where n > 1", " from two order by n desc"])
+            one = lambda: "select " + ", ".join(value(n, False) for n in names) + r.choice(["", " from two", " from two where n > 1", " from two order by n desc"]) + " offset 0"
             source = one() if r.random() < 0.7 else "(%s) union all (%s)" % (one(), one())
-        out.append("insert into t (%s) %s%s%s" % (", ".join(names), source, r.choice(["", " on conflict do nothing"]), r.choice(["", " returning *", " returning a, currval('s')", " returning nextval('s')"])))
-        out += ["select nextval('t_a_seq')", "select last_value, is_called from s"]
+        out.append("insert into t (%s) %s%s%s%s" % (", ".join(names), r.choice(["", "", "", "overriding user value ", "overriding system value "]), source, r.choice(["", " on conflict do nothing"]), r.choice(["", " returning *", " returning a, currval('s')", " returning nextval('s')"])))
+        out += ["select nextval('t_a_seq')", "select currval('s')"]
     return out
 
 
