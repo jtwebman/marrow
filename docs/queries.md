@@ -301,6 +301,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `ON DELETE SET DEFAULT`, and the default is the key that was deleted | "update or delete on table .." | "insert or update on table ..", with the same `23503` |
 | Several rows can't be stored | Complains about the first in its order | Complains about the first in ours |
 | `DROP` or `TRUNCATE` of something that an open transaction has only read | Waits for it, and those who want to read wait for the `DROP` | Doesn't wait. The transaction goes on with what its snapshot has |
+| An `INSERT .. SELECT` of several outputs fails: which numbers are used up, and which of two mistakes is told | A simple query's outputs are worked out together with the defaults, in the order of the columns | The query's outputs come first |
 | `nextval` in a query in `FROM`, with a `WHERE` around it on its other columns | May drop rows first, and so take fewer numbers | Takes a number for each row |
 | Two transactions wait for the same key, and it comes free | One of them goes first | So does one here, but it may be the other |
 | Two transactions make a table or schema of the same name | The second gets `23505` about an index of the catalog, even with `IF NOT EXISTS` | The second gets what it would get later: `42P07`, or the notice that it exists |
