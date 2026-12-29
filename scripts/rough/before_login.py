@@ -44,7 +44,7 @@ class Visit:
             self.client.socket.sendall(data[:at])
             time.sleep(r.choice([0, 0.001]))
             data = data[at:]
-        if r.random() < 0.04:
+        if data and r.random() < 0.04:
             self.client.socket.sendall(data[: r.randrange(len(data))])
             raise Gone("left with half a message sent")
         self.client.socket.sendall(data)
