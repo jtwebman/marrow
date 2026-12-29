@@ -1000,6 +1000,15 @@ def equal_intervals(statement, a, b):
     return a.startswith("ok") and b.startswith("ok") and rows[0] == rows[1]
 
 
+def cuts_equal_numbers(statement, a, b):
+    """Whether they only differ in how many zeros some numbers end with, where a limit leaves some of several that are equal."""
+    if not re.search(r"\border by\b.*\b(limit|offset)\b", statement) or not (a.startswith("ok") and b.startswith("ok")):
+        return False
+    number = re.compile(r"(?<=\t)(-?\d+)(?:\.0+|(\.\d*?[1-9])0*)?(?=\t|$)")
+    rows = [sorted(number.sub(lambda m: m[1] + (m[2] or ""), x).split("\t|\t")[1:]) for x in (a, b)]
+    return a.split("\t|\t")[0] == b.split("\t|\t")[0] and rows[0] == rows[1]
+
+
 def items(text):
     """The items of a list, up to its end or whatever closes it, and what's left of the text."""
     out, start, deep, i, quoted = [], 0, 0, 0, False
@@ -1290,6 +1299,14 @@ def allowed(statement, a, b, before, script):
         return "a key that's too long"
     if "Perhaps you misplaced ORDER BY" in a and a.split("\t")[:3] == b.split("\t")[:3]:
         return "a hint about ORDER BY in an aggregate"
+    if cuts_equal_numbers(statement, a, b):
+        return "which of several equal numbers a limit leaves"
+    # How a query in a WITH may read itself is checked before anything else there.
+    in_rounds = re.compile(r"err\t(42P19\trecursive reference|0A000\t(mutual recursion|\S.* in a recursive query is not implemented))")
+    if "with recursive " in statement and in_rounds.match(a) and b.startswith(("err\t42", "err\t0A000")):
+        return "the first of two mistakes in a WITH"
+    if re.match(r"err\t42P10\ttable \S+ has \d+ columns available", a) and b.startswith(("err\t42702", "err\t42703")):
+        return "the first of two mistakes"
     if equal_intervals(statement, a, b):
         return "either of two equal intervals"
     if a.startswith("err\t42P17") and b.startswith("ok\tCREATE INDEX") and re.search(r" where .* and .*\bnull\b", statement):
@@ -1467,7 +1484,7 @@ def allowed(statement, a, b, before, script):
     if a.startswith("ok") and b.startswith("err\t22003") and contradicts_itself(statement):
         return "conditions that contradict each other"
     if reads_several(statement) or re.search(r"\b(intersect|except)\b", statement):
-        if a.startswith("err\t0A000\tFULL JOIN is only") and b.startswith(("ok", "err\t22")):
+        if a.startswith("err\t0A000\tFULL JOIN is only") and b.startswith(("ok", "err\t22", "err\t21")):
             return "a full join without an equality"
         if any(x.startswith("err\t22") for x in (a, b)) and all(x.startswith(("ok", "err\t22")) for x in (a, b)):
             return "a mistake in rows that needn't be compared"
