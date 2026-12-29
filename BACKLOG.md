@@ -431,6 +431,12 @@ None right now.
 - deps: none
 - note: a recursion that changes more than 256 places has them cut short, and Blood then took a value that owns all it holds for something borrowed. Fixed in our fork with a test (`own-truncated-owned-writes`), and told on anomalyco/blood#8553, where someone else had met it. Groups fetch their own rows again, as first written.
 
+### S0-J Reading through what a call returned copies nothing
+- status: doing
+- deps: S0-C
+- do: in Blood, `rows(x)[i] == "y"`, `rows(x)[i].name.len()` and `whole(r).name.len()` each copied the whole text, and `.clone()` of one copied it twice, on 0.0.26 too. Our branch `lend-through-calls` lends them instead. Left: a list inside what the call returned (`whole(r).cells[0].len()`), where nothing proves yet that the list stays as it is between fetching the element and its use.
+- done when: none of these copies, reads that need their copy still have it, both are tested in Blood's suite, there's an issue with the diff, the fix is on the fork's `marrow` branch, and Marrow's queries are measured before and after.
+
 ### S0-B Fix what we worked around in Blood
 - status: todo
 - deps: S0-C
@@ -641,8 +647,13 @@ Before step 5, because everything should work before we test connections and spe
 ### S6-3m What's left of rows as values
 - status: todo
 - deps: S6-3h
-- do: whole rows of `old` and `new` in `RETURNING`, `name(t)` as another way to write `t.name`, `UNION` and `CASE` of rows whose fields have different types, sorting rows by another collation, and the whole row of a full join that's inside another outer join. Each gets `0A000` or, for `name(t)`, `42883` until then. Columns that hold rows need types that people make (`CREATE TYPE .. AS (..)`), so they aren't part of this.
+- do: whole rows of `old` and `new` in `RETURNING`, `name(t)` as another way to write `t.name`, `UNION` and `CASE` of rows whose fields have different types, sorting rows by another collation, rows made in definitions (`Part.is_kept`: their shapes must be numbered with the statement's, and dumps must write them), and the whole row of a full join that's inside another outer join. Each gets `0A000` or, for `name(t)`, `42883` until then. Columns that hold rows need types that people make (`CREATE TYPE .. AS (..)`), so they aren't part of this.
 - done when: `KIND=whole` asks for them too and gives the same as stock.
+
+### S6-3n A query mustn't fail because there was more memory
+- status: todo
+- do: with 13 MB, `select table_name, column_name, is_updatable from information_schema.columns ..` after the statements of `THROUGH_CHANGED` (`pkg/marrow/through_tests.blood`) fails with `53200`, but works with 2 to 18 KB less. So something takes more where there's more, and doesn't give it back when the rest needs it. It needs about 1.8 MB beside 11.8 MB that are taken already. Find what takes it, and why a query about a few system tables needs that much.
+- done when: a test takes away a little more memory each time, and once a query fails it keeps failing.
 
 ### S6-3i Long values that a join hands on
 - status: doing
@@ -1117,6 +1128,7 @@ After step 6. No benchmarks and no connection tests before it.
 ### S5-1 Race stock Postgres **DECISION**
 - status: todo
 - deps: S3-6, S4-4, S4-5, S4-6, S2-9, step 6
+- found (2026-12-28, a rough sample on a busy machine, `docs/speed.md`): stock is 2 to 5 times faster at nearly everything. Look first at a small join by key (0.7 ms) and at a lookup over the network (0.1 ms, where the library needs 2 us): both are what every app does most.
 - do: run every ACID and low-resource test, then `pgbench` lookups and writes at 1, 8 and 32 clients with full durability on, against stock Postgres 19.
 - done when: the results are in `docs/speed.md`, and the choice to carry on or tune more is in `plan.md`.
 
