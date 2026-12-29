@@ -20,6 +20,10 @@ DEALLOCATE by_id;
 - A plan is never made for one set of values, so `custom_plans` is always 0, and `generic_plans` counts how often the statement was run.
 - A mistake that turns up only because a table changed since is told without its place, as that would be one in another text than the one that was sent.
 - `EXECUTE` runs only what `PREPARE` could have made. A driver can prepare `BEGIN`, but `EXECUTE` of that is `0A000`.
+- `DISCARD ALL` a second time in one pipeline, before the `Sync`, is `25001`, as for `VACUUM`. Postgres does it.
+- After `VACUUM` its portal is gone, also within the pipeline. In Postgres it's still there, but can't be run again.
+- `FETCH` from a portal of the protocol whose statement changes rows is `55000` until the protocol's own `Execute` has run it.
+- A parameter type that doesn't exist is told when the statement is prepared (`42704`), even if nothing uses that parameter.
 - `EXPLAIN EXECUTE` and `CREATE TABLE .. AS EXECUTE` don't work yet.
 
 ## How it works

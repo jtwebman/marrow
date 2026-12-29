@@ -303,7 +303,7 @@ def reason(a, b, show):
     if any(m.startswith("C b'VACUUM") for m in a[:at]) and (x.startswith(("n ", "E C55000 | Mportal")) and y.startswith("E C34000 | Mportal") or x.startswith("E C42P03")):
         return "a portal that VACUUM ended"
     if x.startswith("D ") and y.startswith("E C55000 | Mportal") and any("returning" in s for s in show) and any("fetch" in s for s in show):
-        return "a FETCH from a portal that changes rows"
+        return "a FETCH from a portal that changes rows and has not run"
     if x.startswith("C b'DISCARD ALL") and y.startswith("E C25001 | MDISCARD ALL"):
         return "a second DISCARD ALL in a pipeline"
     # Stock read the statement while the table was there, and looks for it by its number once it runs.
