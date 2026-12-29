@@ -246,7 +246,11 @@ def main():
     print("errors:", ", ".join(f"{code} {n}" for code, n in codes.most_common()))
     for what, n in internal.most_common(10):
         print(f"  {n} x {what}")
-    sys.exit(server.deaths > 0 or bool(todo))
+    if internal:
+        print(f"{sum(internal.values())} internal errors, which nobody should ever get")
+    if todo:
+        print("there was too little time for the whole catalog")
+    sys.exit(server.deaths > 0 or bool(todo) or bool(internal))
 
 
 main()

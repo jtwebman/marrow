@@ -94,14 +94,15 @@ class Server:
         os.mkdir(self.folder)
         with open(f"{self.folder}/said", "w") as said:
             self.process = subprocess.Popen([self.program, "serve", f"{self.folder}/db.db", "--port", str(self.port), "--loops", "1", "--memory", str(self.memory)], stdout=subprocess.DEVNULL, stderr=said)
+        # If the port is taken, whoever has it would answer.
         for _ in range(200):
-            try:
-                c = Client(self.port)
+            if "marrow: serving" in self.said():
                 break
-            except OSError:
-                time.sleep(0.05)
+            time.sleep(0.05)
         else:
+            self.stop()
             raise SystemExit("the server doesn't start: " + self.said())
+        c = Client(self.port)
         c.log_in()
         for statement in self.setup:
             if errors := c.query(statement):
