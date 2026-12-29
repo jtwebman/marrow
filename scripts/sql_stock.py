@@ -814,6 +814,8 @@ def statement(n):
         return group("alter-role", role(n["role"]), *[o.replace("(rolemembers", "(leaves") if n["action"] == "-1" else o for o in role_options(n["options"])])
     if kind == "ALTERROLESETSTMT":
         return group("set-for-role", role(n["role"]) if n["role"] else "ALL", ":in " + word(n["database"]) if n["database"] is not None else "", set_or_reset(n["setstmt"]))
+    if kind == "ALTERDATABASESETSTMT":
+        return group("set-for-database", "ALL", ":in " + word(n["dbname"]), set_or_reset(n["setstmt"]))
     if kind == "GRANTSTMT":
         return grant(n)
     if kind == "GRANTROLESTMT":
