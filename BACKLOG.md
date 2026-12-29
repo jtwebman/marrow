@@ -76,7 +76,7 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 ### S4-1o Notice clients that vanished
 - status: todo
 - deps: S4-1
-- found (2026-12-29): the server never turns on TCP keepalive, as Postgres always does. A client whose computer or network goes away in a transaction keeps its locks until the server restarts, unless `idle_in_transaction_session_timeout` is set. macOS also loses the news of some ordinary leaves: 21 of 400 in plain Python without Marrow, when a client closed with data still on its way. Linux lost none of 400.
+- found (2026-12-29): the server never turns on TCP keepalive, as Postgres always does. A client whose computer or network goes away in a transaction keeps its locks until `transaction_timeout` ends it, 10 minutes unless set otherwise; that works, also with a client that's really gone (measured with a limit of 4 s: free after 4.1 s at most). Outside a transaction nothing ends its connection, so it takes one of the `--connections` until the server stops, unless `idle_session_timeout` is set. macOS also loses the news of some ordinary leaves: 21 of 400 in plain Python without Marrow, when a client closed with data still on its way. Linux lost none of 400.
 - do: `SO_KEEPALIVE` on each connection, and `tcp_keepalives_idle`, `_interval`, `_count` and `tcp_user_timeout` as in Postgres. Blood's `std.sys.Net` can't set these, so that comes first, in Blood.
 - done when: a client whose packets are dropped (a firewall rule in the Linux box) is gone after the time that was set, and its locks with it.
 
