@@ -1150,7 +1150,9 @@ After step 6. No benchmarks and no connection tests before it.
 ### S2-8f Pages that stay nearly empty
 - status: todo
 - deps: S2-8b
-- do: a page that's nearly empty is merged with the one beside it only if that one is in memory and changed pages have room just then (`Store.try_tidy`). Otherwise nobody tries again, and `VACUUM` does nothing. In a table four times the size of the cache, 26 rows of 2,535 were left after a delete, all cleaned up, and they kept 499 of 513 pages. With the whole table in memory the pages went. Nothing is lost, and new rows with keys in between use them, but the file doesn't get room for others. Remember which pages were passed over, and merge them when there's time.
+- do: a page that's nearly empty is merged with the one beside it only if that one is in memory and changed pages have room just then (`Store.try_tidy`). Otherwise nobody tries again, and `VACUUM` does nothing. In a table four times the size of the cache, 26 rows of 2,535 were left after a delete, all cleaned up, and they kept 499 of 513 pages. With the whole table in memory the pages went. Nothing is lost, and new rows with keys in between use them, but the file doesn't get room for others.
+- why it matters: a job queue, a table of sessions or a log with a retention time adds rows at the end and deletes them at the front, all day. If such a table is larger than the cache and its pages don't come back, the file grows for ever though the table stays small. First measure exactly that, then remember which pages were passed over and merge them when there's time.
+- to see it: in `pkg/store/full_tests.blood`, "however many pages there are or were, a disk that gets full leaves room for deletes" has memory for the whole table (`40 * MIN_FRAMES`). With `2 * MIN_FRAMES` it fails at `s.pages() < most / 4`.
 - done when: deleting nearly all of a table many times the size of the cache frees nearly all its pages, on a full disk too, without slowing down who deletes.
 
 ### S4-1j Cleaning that meets a damaged page
