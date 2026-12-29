@@ -28,5 +28,5 @@ On our own machines, tests and builds alike: this PC for Windows, Docker for Lin
 2. The full set passes: `scripts/check.sh`, `scripts/linux.sh`, `scripts/arm.sh` and `scripts/mac.sh`. So do the drivers and ORMs, which run only here: `scripts/drivers.sh`, and `scripts/compat.sh` for every folder in `compat`. A step that worked in the last release still works. So does `scripts/rough.sh`, which sends a server whatever can be sent before the login, then calls every function, operator, cast and setting with extreme values, for five minutes each.
 3. `installer/build.sh` builds and packs every system into `out`, with checksums.
 4. `installer/try-release.sh` installs those files and uses them on every system.
-5. `git tag v0.0.1`, push the tag, then `gh release create v0.0.1 out/marrow-0.0.1-* out/SHA256SUMS -R jtwebman/marrow --verify-tag --prerelease --title "Marrow 0.0.1" --notes-file docs/releases/0.0.1.md`.
+5. `git tag v0.2.0`, push the tag, then `gh release create v0.2.0 out/marrow-0.2.0-* out/SHA256SUMS -R jtwebman/marrow --verify-tag --prerelease --title "Marrow 0.2.0" --notes-file docs/releases/0.2.0.md`.
 6. Install it once more the way the README says.

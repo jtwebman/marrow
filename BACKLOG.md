@@ -35,6 +35,7 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 - deps: S0-D
 - note: the user's call (2026-12-28): get everything we have into `main`, then get all tests passing, then release 0.2.0. So no new features until it's out. S0-K comes right after it, then TLS (S6-13e) and moving to Blood's `dev` branch.
 - do: 1. (done) merge what's finished into `main`. 2. (done, 2026-12-29, from c9305049) cut `release/0.2.0` from `main`. The installers' version, the top of `README.md` and its `marrow schema` example change only in the last commit before publishing, since people install from `main`. On that branch, with one Blood: the full set on Windows, Linux and the Mac (ARM Linux if its Docker is on), long fuzzing and crash runs, the data race check, every `KIND` of `scripts/sql-diff.sh` and the other comparisons, and every driver and ORM under `compat/`. 3. Fix what that finds there, run again what a fix touches, and merge the fixes back into `main`. 4. Write `docs/releases/0.2.0.md`, the README and the site, and build as in `docs/building.md`.
+- tested (2026-12-30): the user ended the testing here, since far more had been done than was needed. The full set, long crash runs, the data race check, the comparisons and the libraries ran on commits of the last two days. After those came mostly fixes for domains, dumps and the library's memory, each with its own tests and comparisons. Not run on the released commit: the second half of the last round (`check.sh` whole and 20 new seeds of what uses `catalog` and `expr`, on Linux, ARM Linux and the Mac), the last pass of the comparisons, and the 15 library setups.
 - done when: all of that passes on the commit that's released, the installers are tried on clean systems, and the release says how many steps each driver and ORM passes. The notes and the top of `README.md` say that people can start building apps with it, but not run them in production yet, and why (the user's call, 2026-12-29): "Is it ready for my app?" in the notes has the words, and the ORMs' results go there too.
 
 ### S0-K Say how fast we are
@@ -369,6 +370,13 @@ None right now.
 - do: each connection has a worker, a batch and a place for plans of its own, about 90 KB while it does nothing. Let a few be made and lent to whoever runs a statement, as the server's loops do. Plans of the same text could then be shared too.
 - done when: an idle connection takes a few KB, a pool of 64 in 13 MB works, and a lookup takes no more instructions than now.
 
+### S4-1t Sorts go to disk sooner when many connections are open
+- status: todo
+- deps: S4-1p
+- why: a sort of 3,000 rows takes 774 KB while it fits in memory, and 199 KB once it has gone to disk. Sorts may use three quarters of what's free when the database opens, whoever comes first, and keep it until they're read to the end. About 11 get the big share at 64 MB, and then those who come later are refused. Up to 605aada8 about 8 did, because plans and row batches lay in those three quarters too. So a sort should look at how many connections are open, or give memory back when others need it.
+- found (2026-12-30), perhaps the same cause, not proven: with 13 MB and seven busy library connections, one that connects late gets `53200` more often since 6f10a3b6, in 178 of 600 rounds on Linux, and in 96 of 600 on 605aada8. It gets in a moment later. It isn't the 784 bytes that a connection pays more, nor the second try for memory that 605aada8 had. Now and then the log showed up to 150 KB on nobody's account: find out whether that's only the moment between taking and noting it. Should `connect` wait a little before it gives up?
+- done when: with 64 MB and 3,000 rows each, at least as many library connections get in with a half-read sort as before 6f10a3b6 (27, now 23), one sort alone is as fast as now, what connections keep only to be faster still isn't why anyone is refused, and the late connection is explained.
+
 ### S4-1s Freeing memory never needs memory
 - status: todo
 - deps: none
@@ -514,6 +522,7 @@ None right now.
 ### S0-N Put the next stage back as it was first written
 - status: doing
 - note: a workaround got into 51c87d65 (2026-12-29): `next_stage` in `pkg/run/windowing.blood` was split because Blood refused to pass a `Vec` field of a `mut` slice's element as a read slice (anomalyco/blood#12390). It's out again, before 0.2.0 and not after it, because the pin had to move anyway: Blood also refused an atomic operation through a `view` in a field (anomalyco/blood#12826), which the library's memory needs. The pin is now 485978283, f3bb183c5907 and those two fixes.
+- left (2026-12-30, stopped for the release): Blood's own tests with the new pin ran whole on Linux, 23,041 of 23,701 passed. Most of the 660 others failed for want of Clang 23 in the container. The 130 files with a failure, and 19 more that ran out of time, are still to run with Clang 23 on both pins, and on Windows 497 files. On the Mac and in what ran on Windows, nothing failed that didn't before, but for one stale test (a0cc0f1f2 corrects it).
 - done when: the full set passes with the new pin, and Blood's own tests fail nowhere where they didn't with the old one.
 
 ### S0-B Fix what we worked around in Blood

@@ -6,7 +6,7 @@
 function Install-Marrow {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
-    $version = if ($env:MARROW_VERSION) { $env:MARROW_VERSION } else { '0.0.1' }
+    $version = if ($env:MARROW_VERSION) { $env:MARROW_VERSION } else { '0.2.0' }
     $folder = if ($env:MARROW_INSTALL_DIR) { $env:MARROW_INSTALL_DIR } else { "$env:LOCALAPPDATA\Programs\Marrow" }
     $from = if ($env:MARROW_DOWNLOAD_URL) { $env:MARROW_DOWNLOAD_URL } else { "https://github.com/jtwebman/marrow/releases/download/v$version" }
     $ours = 'marrow.exe', 'vcruntime140.dll', 'LICENSE', 'licenses'

@@ -4,7 +4,7 @@
 # MARROW_VERSION picks a version and MARROW_INSTALL_DIR a folder. To remove Marrow, delete the one file it puts there.
 set -eu
 
-version=${MARROW_VERSION:-0.0.1}
+version=${MARROW_VERSION:-0.2.0}
 folder=${MARROW_INSTALL_DIR:-$HOME/.local/bin}
 from=${MARROW_DOWNLOAD_URL:-https://github.com/jtwebman/marrow/releases/download/v$version}
 
@@ -29,7 +29,9 @@ main() {
     "Linux x86_64")
       grep -qw avx2 /proc/cpuinfo || die "this processor is too old: Marrow needs AVX2 (Intel from 2013, AMD from 2015)"
       system=linux-x86_64 ;;
-    "Linux aarch64" | "Linux arm64") system=linux-arm64 ;;
+    "Linux aarch64" | "Linux arm64")
+      grep -qw asimddp /proc/cpuinfo || die "this processor is too old: Marrow needs Armv8.2 with dot products, as in a Raspberry Pi 5 (a Pi 4 doesn't have them)"
+      system=linux-arm64 ;;
     *) die "there's no build for $(uname -s) on $(uname -m); docs/building.md says how to make one" ;;
   esac
   if [ "$system" = macos-arm64 ]; then

@@ -1,9 +1,9 @@
 # Marrow
 
-An experimental database written in [Blood](https://github.com/anomalyco/blood). It aims to run like SQLite and speak Postgres: one file, nothing to set up, and your existing Postgres drivers just work.
+A new database written in [Blood](https://github.com/anomalyco/blood). It aims to run like SQLite and speak Postgres: one file, nothing to set up, and your existing Postgres drivers just work.
 
 > [!WARNING]
-> **For trying out, not for data you care about.** Marrow is brand new.
+> **Start building apps with it, but don't run them in production yet.** With 0.2.0, Marrow does most of what an ordinary app asks of Postgres. It's good for prototypes, side projects, local development and tests, not for data that you can't lose. [Is it ready for my app?](docs/releases/0.2.0.md#is-it-ready-for-my-app)
 >
 > **Anything may change until version 1.0, the file format too.** We don't promise that a newer Marrow opens a database made by an older one. If it can't, it says so and leaves the file alone. To move your data, run `marrow dump` with the old version and `marrow load` with the new one ([how](docs/library.md#moving-a-database-to-another-version)).
 >
@@ -11,7 +11,7 @@ An experimental database written in [Blood](https://github.com/anomalyco/blood).
 
 ## Install
 
-**Mac (Apple chip, macOS 15 or newer) and Linux:**
+**Mac (Apple chip, macOS 15 or newer) and Linux (Intel, AMD or ARM):**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/jtwebman/marrow/main/installer/install.sh | sh
@@ -23,7 +23,7 @@ curl -fsSL https://raw.githubusercontent.com/jtwebman/marrow/main/installer/inst
 irm https://raw.githubusercontent.com/jtwebman/marrow/main/installer/install.ps1 | iex
 ```
 
-Both install one program for your user only, without administrator rights, and check the download first. On Intel and AMD it needs a processor with AVX2 (2013 or newer).
+Both install one program for your user only, without administrator rights, and check the download first. On Intel and AMD it needs a processor with AVX2 (2013 or newer), and on ARM Linux one with Armv8.2 and dot products, such as a Raspberry Pi 5 or the ARM servers of the big clouds, but not a Pi 4.
 
 ## Try it
 
@@ -53,7 +53,7 @@ For whoever has to learn a database, also an AI that writes code for it, one com
 
 ```
 $ marrow schema app.db
--- Made by marrow 0.0.1. ?: may be null, pk: primary key, ->: refers to, =: default, auto: numbers itself
+-- Made by marrow 0.2.0. ?: may be null, pk: primary key, ->: refers to, =: default, auto: numbers itself
 notes: id integer pk, author bigint -> people, body text, tags text[]?, at timestamptz? = now()
 people: id bigint pk auto, email text unique
 ```
@@ -78,9 +78,9 @@ Only programs on the same computer can connect until someone has a password. [Ho
 - **Prepared statements,** as drivers make them and with `PREPARE` and `EXECUTE` ([how they work](docs/prepared.md)), and **cursors** for results that are too big to hold: `DECLARE`, `FETCH`, `MOVE` and `CLOSE`, also `SCROLL` and `WITH HOLD` ([more](docs/cursors.md)).
 - **`COPY`** in and out, `SET`, time limits, cancelling. `marrow dump` writes a database as SQL, which stock Postgres can load too.
 - **Users, passwords and rights:** `CREATE USER .. PASSWORD ..` with SCRAM, `GRANT` and `REVOKE` for tables, columns, sequences, schemas and types, and roles in roles, as in Postgres ([Rights](docs/server.md#rights)). Rules about rows (`CREATE POLICY`) let each customer of an app see only their own ([how](docs/server.md#rules-about-rows)). TLS isn't there yet.
-- **Drivers:** psycopg and node-postgres are tested.
+- **Drivers and ORMs:** we ran the same small apps with 15 setups beside Postgres 19, and 578 of 604 steps came out the same. Diesel, Drizzle, GORM, Kysely, lib/pq, PHP PDO and postgres.js do everything the same. With pgx, Laravel, Npgsql with Dapper, Prisma, tokio-postgres and sqlx nearly everything works, and Entity Framework Core works without its migrations. psycopg and node-postgres are tested too. [What works with which](docs/compat.md)
 
-**Not yet:** `IGNORE NULLS` in window functions, materialized views, TLS, and some of what ORMs and `\d` ask the system tables. You get a clear error for those, never a wrong answer. [The backlog](BACKLOG.md) has the order they're coming in.
+**Not yet:** TLS, triggers, functions of your own and `DO`, materialized views, extensions, serializable transactions, composite types and ranges, `IGNORE NULLS` in window functions, and some of what tools ask the system tables. You get a clear error for those, never a wrong answer. **It's also slower than Postgres at most things,** because little has been tuned ([what we measured](docs/speed.md)). [The backlog](BACKLOG.md) has the order they're coming in.
 
 ## Tell us what breaks
 
@@ -109,14 +109,12 @@ To build it yourself, see [docs/building.md](docs/building.md).
 
 It isn't a port of Postgres or SQLite, and it uses its own file format. Tables and data will move over with an import command.
 
-## Where it's going
+## What's next
 
-1. **Speed ceiling:** time a bare Blood server against stock Postgres
-2. **Storage:** pages, B+tree, write-ahead log, recovery, transactions and backups
-3. **First SQL:** tables, keys, reads, writes and transactions
-4. **Server:** `psql`, `pgbench` and common Postgres drivers
-5. **Go/no-go:** pass every ACID test and beat stock Postgres on simple lookups, or stop and rethink
-6. **Wider SQL**, then importing from Postgres, then opening it up to testers
+1. **TLS,** so that it can be used beyond your own computer or a network that you trust
+2. **What the libraries still miss:** `DO` for Entity Framework Core's migrations, `EXPLAIN` of a prepared statement for sqlx, and a second database for `prisma migrate dev`
+3. **Speed,** now that the features are there
+4. **Search** that's built in, by words and by meaning
 
 ## Read more
 
