@@ -50,6 +50,11 @@ pub struct Change {
     /// Defaults of new columns that somebody worked out for it, and the one that it still wants.
     answers: Vec<Option<types.Value>>
     wants: Option<expr.Program>
+    /// Whoever runs the statement, and whether anything asked if they may.
+    kin: Kin
+    is_checked: bool
+    /// The role that it makes, or 0.
+    made_role: u32
 }
 
 /// What a statement needs from the rows that a table has already.
@@ -154,7 +159,7 @@ pub fn Change.new(ast: sql.Ast, stmt: sql.Id<sql.Stmt>, t: store.Txn) -> Change 
 priv fn blank(stmt: sql.Id<sql.Stmt>) -> Change {
     Change {
         stmt, notices: [], before: .None, view: .None, stale: false, look_again: false, most: 64 << 10, planned: false, tasks: [], reader: Reader.new()
-        facts: Facts.new(), ids: [], table: .None, outside: [], saving: .None, emptied: [], chores: [], parents: [], fills: [], retyped: [], children: [], answers: [], wants: .None, awaited: [], locked: [], took: [], random: [0; 32]
+        facts: Facts.new(), ids: [], table: .None, outside: [], saving: .None, emptied: [], chores: [], parents: [], fills: [], retyped: [], children: [], answers: [], wants: .None, awaited: [], locked: [], took: [], random: [0; 32], kin: Kin { id: 0, is_super: false, all: [] }, is_checked: false, made_role: 0
     }
 }
 
@@ -254,6 +259,19 @@ fn Change.id(mut c: Change, s: store.Store, i: u64) -> u32 fails { store.Stop, e
 
 /// Works out what to do, in order. Nothing counts if it leaves `stale` set.
 priv fn Change.plan(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, x: Session, counters: Counters) fails { store.Stop, expr.Error } {
+    let me = c.me(s, mut w, v, x)?
+    c.kin = c.reader.kin(s, mut w, v, me)?
+    c.is_checked = false
+    c.made_role = 0
+    if me.is_super == x.is_super { c.plan_as(s, mut w, mut t, v, ast, x, counters)? } else {
+        let now = x.clone()
+        now.is_super = me.is_super
+        c.plan_as(s, mut w, mut t, v, ast, now, counters)?
+    }
+    if !me.is_super && !c.is_checked && !(c.tasks.is_empty() && c.locked.is_empty()) { fail unsupported("this statement for users that aren't superusers", 0) }
+}
+
+priv fn Change.plan_as(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, x: Session, counters: Counters) fails { store.Stop, expr.Error } {
     let kept = ast.notices.len()
     c.notices.truncate(kept)
     c.tasks.clear()
@@ -321,7 +339,7 @@ priv fn schema_for(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.
         let name = if entry == "$$user" { x.user.clone() } else { entry.clone() }
         if name == "information_schema" || name == "pg_temp" { fail unsupported("tables in $name", n.at) }
         if is_system_schema(name) { return (name, .None) }
-        let id = schema_id(mut r, s, mut w, v, name)?
+        let id = r.open_schema(s, mut w, v, x, name, false)?
         if id.is_some() { return (name, id) }
     }
     fail refused_at("3F000", "no schema has been selected to create in", n.at)
@@ -357,6 +375,7 @@ priv fn Change.plan_table(mut c: Change, s: store.Store, mut w: store.Worker, mu
     let n = name_of(ast, create.name, x, true)?
     let (schema, schema_id) = schema_for(mut c.reader, s, mut w, v, n, x)?
     if schema_id is .Some(id) {
+        c.must_make_in(s, mut w, v, id, schema)?
         c.lock(s, mut t, id, .Together)?
         c.hold_role(s, mut w, mut t, v, x, x.role)?
         if c.stale { return }
@@ -393,6 +412,7 @@ priv fn Change.plan_table(mut c: Change, s: store.Store, mut w: store.Worker, mu
     c.notices.append_move(move notices)
     let table = Table { id: c.id(s, 0)?, stamp: c.id(s, 1)?, schema_id: home, schema, name: n.name.clone(), usual: x.env.collation.clone(), tree: store.Tree { id: c.id(s, 2)?, root: 0 }, options, columns, rules }
     check_size(table)?
+    c.must_use_types(s, mut w, v, [], table.columns)?
     table.take_types(who.env)?
     table.date_expressions(table.stamp)
     let used: u64 = 3
@@ -453,7 +473,13 @@ priv fn Change.plan_table(mut c: Change, s: store.Store, mut w: store.Worker, mu
 }
 
 priv fn Change.plan_schema(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, name: Option<sql.Text>, owner: Option<sql.Role>, if_not_exists: bool, x: Session) fails { store.Stop, expr.Error } {
-    let role = if owner is .Some(r) { c.role_meant(s, mut w, v, ast, r, x)?.who() } else { catalog.Who { id: x.role, name: x.user.clone(), is_super: x.is_super } }
+    c.must_make_schemas(s, mut w, v, x)?
+    let role = catalog.Who { id: x.role, name: x.user.clone(), is_super: x.is_super }
+    if owner is .Some(given) {
+        let other = c.role_meant(s, mut w, v, ast, given, x)?
+        c.must_become(s, mut w, v, x, other)?
+        role = other.who()
+    }
     let schema: str = if name is .Some(given) { ast.text(given).to_owned() } else { role.name.clone() }
     if schema.starts_with("pg_") {
         fail detailed(refused("42939", "unacceptable schema name \"$schema\""), "The prefix \"pg_\" is reserved for system schemas.")
@@ -489,7 +515,8 @@ priv fn Change.plan_drop(mut c: Change, s: store.Store, mut w: store.Worker, mut
     for (n, it) in all {
         let name = n.name.clone()
         match it.clone() {
-            .Table { id, schema, .. } => {
+            .Table { id, schema, schema_id: home, .. } => {
+                c.must_own_or_home(s, mut w, v, id, home, "table", name)?
                 c.lock(s, mut t, id, .Alone)?
                 if ids.insert(id) {
                     last = c.shown(s, mut w, v, x, id, schema, name)?
@@ -525,10 +552,12 @@ priv fn Change.plan_index(mut c: Change, s: store.Store, mut w: store.Worker, mu
         .NoSchema => fail refused("3F000", "schema \"${n.schema ?? ""}\" does not exist")
         .Nothing => fail refused("42P01", "relation \"${if n.schema is .Some(q) { "$q.${n.name}" } else { n.name.clone() }}\" does not exist")
     }
+    c.must_own(s, mut w, v, id, "table", n.name)?
     c.lock(s, mut t, id, .Alone)?
     if c.stale { return }
     if c.awaited.contains(id) { fail c.awaiting(s, mut w, v, id, "CREATE INDEX")? }
     let table = c.reader.kept_table(s, mut w, v, id, schema)? ?? fail damaged("table $id has a name and nothing else")
+    c.must_make_in(s, mut w, v, table.schema_id, schema)?
     let who = x.clone()
     if !c.know_names(s, mut w, mut t, v, ast, x, mut who)? { return }
     c.hold_types(s, mut t, table)?
@@ -570,7 +599,8 @@ priv fn Change.plan_drop_index(mut c: Change, s: store.Store, mut w: store.Worke
     for (n, it) in all {
         let name = n.name.clone()
         match it.clone() {
-            .Index { id, table, schema } => {
+            .Index { id, table, schema_id: home, schema } => {
+                c.must_own_or_home(s, mut w, v, table, home, "index", name)?
                 c.lock(s, mut t, table, .Alone)?
                 let at = drops.len()
                 for i in 0..drops.len() { if drops[i].0 == table { at = i } }
@@ -622,6 +652,12 @@ priv fn hold_for(mode: sql.TableLock) -> store.Hold {
     match mode { .AccessShare => .AccessShare, .RowShare => .RowShare, .RowExclusive => .Together, .ShareUpdateExclusive => .ShareUpdateExclusive, .Share => .Share, .ShareRowExclusive => .ShareRowExclusive, .Exclusive => .Exclusive, .AccessExclusive => .Alone }
 }
 
+/// Whoever may change rows by the thousand may also keep others from them.
+priv fn rights_for_lock(how: store.Hold) -> u32 {
+    let any = MAY_UPDATE | MAY_DELETE | MAY_TRUNCATE | MAY_MAINTAIN
+    match how { .AccessShare => any | MAY_SELECT | MAY_INSERT, .RowShare | .Together => any | MAY_INSERT, _ => any }
+}
+
 priv fn names_table(all: [(Name, Found)], id: u32) -> bool { all.any { a => a.1 is .Table { id: own, .. } && own == id } }
 
 /// LOCK TABLE takes one table after another. If a name means another table once it has the lock, it gives back the first.
@@ -633,6 +669,7 @@ priv fn Change.plan_lock(mut c: Change, s: store.Store, mut w: store.Worker, mut
         let name = n.name.clone()
         match it.clone() {
             .Table { id, .. } => {
+                c.must(s, mut w, v, .Table, id, rights_for_lock(how), name)?
                 if !(c.took.any { a => a.0 == id }) { c.took.push((id, s.held_as(t, id))) }
                 match try s.lock(mut t, id, how) {
                     .Ok(is_new) => if is_new { c.stale = true }
@@ -662,6 +699,7 @@ priv fn Change.plan_truncate(mut c: Change, s: store.Store, mut w: store.Worker,
         let schema = n.schema.clone()
         match it.clone() {
             .Table { id, schema, .. } => {
+                c.must(s, mut w, v, .Table, id, MAY_TRUNCATE, name)?
                 c.lock(s, mut t, id, .Alone)?
                 if ids.insert(id) {
                     c.tasks.push(.Empty { id, schema })
@@ -698,6 +736,7 @@ priv fn Change.plan_drop_schemas(mut c: Change, s: store.Store, mut w: store.Wor
             continue
         }
         asked += 1
+        c.must_own(s, mut w, v, id, "schema", name)?
         c.lock(s, mut t, id, .Alone)?
         if ids.insert(id) { schemas.push((id, name)) }
     }

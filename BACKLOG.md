@@ -471,7 +471,8 @@ None right now.
 - note: `scripts/expr-diff.sh SEED COUNT arrays` asks random questions, `sql-diff.sh` has tables with arrays. `array_agg` is left to S6-2, `unnest` and `VARIADIC` to S6-3b, looking up `= ANY` in an index to S3-6c.
 
 ### S3-6c Several keys at once
-- status: todo
+- status: done
+- landed 2026-12-28 with S6-4b: also for `IN (SELECT ..)` and arrays from a query. "Choosing an index" in `docs/queries.md` has how. The test that counts pages: "looking a user's few posts up" in `apps/sql_diff/index_tests.blood`.
 - deps: S4-3g, S6-4
 - do: `id IN (1, 2, 3)`, `id = ANY ($1)` and `id = 1 OR id = 2` look each key up instead of reading the table, in the order of the key and each once, also for the first columns of a longer key and in `UPDATE` and `DELETE`. ORMs load related rows this way.
 - done when: `sql-diff.sh` finds the same rows and errors as before, and a test counts the pages read.
@@ -589,7 +590,7 @@ Before step 5, because everything should work before we test connections and spe
 ### S6-3e Fast subqueries
 - status: todo
 - deps: S6-3
-- do: `IN`, `EXISTS` and `NOT IN` as joins when nothing is found by key: today each row reads the whole table. Conditions go into queries in `FROM`, also into those that lock rows: Postgres then locks only the rows that meet them (the table of differences in `docs/queries.md` has it). `Tree.merge` (`pkg/expr/merge.blood`) makes one query of two, so far only for `FOR UPDATE`. An outer join becomes a plain one if an `EXISTS` in the `WHERE` drops the rows with nulls: then `FOR UPDATE` works on it too. Rows with big values are copied less on their way through `LATERAL` and queries in `FROM`. `(a, b) IN (SELECT ..)` compares each row with every row of the query (`Kind.Each` with `others`), even if the query needs nothing from outside: 10,000 with 10,000 are 100 million comparisons. Then aggregates of the query around.
+- do: `IN`, `EXISTS` and `NOT IN` as joins when nothing is found by key: today each row reads the whole table. Conditions go into queries in `FROM` that lock rows: Postgres then locks only the rows that meet them (the table of differences in `docs/queries.md` has it). Into others they go since S6-4b. An outer join becomes a plain one if an `EXISTS` in the `WHERE` drops the rows with nulls: then `FOR UPDATE` works on it too. Rows with big values are copied less on their way through `LATERAL` and queries in `FROM`. `(a, b) IN (SELECT ..)` compares each row with every row of the query (`Kind.Each` with `others`), even if the query needs nothing from outside: 10,000 with 10,000 are 100 million comparisons. Then aggregates of the query around.
 - done when: `EXISTS` over two tables of a million rows without an index takes about as long as the join.
 
 ### S6-3b Functions that give rows
@@ -637,7 +638,10 @@ Before step 5, because everything should work before we test connections and spe
 - done when: the storage tests with crashes and random changes run with such indexes, every index has exactly its table's rows, and each query gives the same rows with and without them.
 
 ### S6-4b What the indexes' work left over
-- status: todo
+- status: doing
+- landed 2026-12-28: all five. Waits for the full set.
+- to know: 4 was a trap that any client could cause: a portal that failed partway, followed by a query that can't be read (`Client.finish`). 5: a script whose first line has `/* pages of 8 KB */` gets those (`page_for` in `apps/sql_diff/crowd.blood`), and `KIND=keys` has such scripts. A key with its row's number takes at most 1,014 bytes there, so stock takes some that we refuse.
+- more on 1 to 3: Of 3 only what stock takes from outside `VALUES`: identity numbers of several rows. `KIND=boxes scripts/sql-diff.sh` compares both with stock, and `box_tests.blood` and `index_tests.blood` run each line with and without. For S6-11: a query with window functions must not take conditions in (`Inner.open_columns`, `pkg/expr/sending.blood`), except on what all its `PARTITION BY` have, and must not be merged (`Inner.is_like_a_table`, `pkg/expr/merge.blood`).
 - deps: S6-4
 - do: 1. A condition outside a query in a FROM picks an index inside it: `select * from (select a, b from t) x where b = 5` reads the whole table now, and ORMs write such queries. 2. `b in (select ..)` and `b = any(array(select ..))` use an index on `b`. 3. An INSERT of several rows that fails on `currval` has taken an identity number already, and stock hasn't. 4. "random big values leave nothing behind" fails on extra seeds (the `starved` branch of its helper): find out why. 5. Keys over 512 bytes with pages of 8 KB in the random SQL scripts.
 - done when: each has a test that failed before.
@@ -842,7 +846,7 @@ Before step 5, because everything should work before we test connections and spe
 - deps: S6-13
 - do: owners of tables, schemas and sequences (`OWNER TO`, `ALTER DEFAULT PRIVILEGES`), `GRANT` and `REVOKE` of rights and of roles, `SET ROLE`, roles in roles, `ALTER ROLE .. SET`, `CONNECTION LIMIT`, and users that aren't superusers. `has_table_privilege` and its like answer for real. Rights are checked when a statement is planned, and kept plans are checked again when rights change.
 - done when: with random users, rights and statements, each gets what stock gives them, `42501` at the same places, and nobody reads or changes what they may not, also through `COPY`, `RETURNING`, error messages, kept plans and foreign keys.
-- note: the first piece landed: owners, `OWNER TO`, `REASSIGN OWNED`, `DROP OWNED`, `SET ROLE`, `SET SESSION AUTHORIZATION`, roles in roles (`pkg/catalog/deeds.blood`, `bonds.blood`, `Session.act_as`). The parser reads all of `GRANT`. **Users without `SUPERUSER` stay refused (`refuse_ordinary`) until every way to read or change something checks rights.** The second: rights on objects and their defaults (`pkg/catalog/acl.blood` has the rules, `grants.blood` the statements), `has_*_privilege` and the `acl` columns. `Reader.kin`, `acl_of` and `mask` are what the checks go by. Left: the checks, `ALTER ROLE .. SET`, `CONNECTION LIMIT`, and `FORMAT` must go up before the first limited user can exist.
+- note: landed: owners, `OWNER TO`, `REASSIGN OWNED`, `DROP OWNED`, `SET ROLE`, roles in roles (`pkg/catalog/deeds.blood`, `bonds.blood`, `Session.act_as`), rights on objects and their defaults (`acl.blood` has the rules, `grants.blood` the statements), and **users that aren't superusers**, with a check wherever something is read or changed. What a new feature has to do for that is in `docs/server.md`: `Need` for a query's tables (`pkg/run/needs.blood`; `whom` is there for views), `guard_of` and `fee_of` for new kinds of statements and functions (`pkg/run/guards.blood`), and `pkg/catalog/guard.blood` for changes to the catalog. New statements belong in `pkg/marrow/rights_tests.blood` and `scripts/grant_scripts.py` too. Left: `ALTER ROLE .. SET` and `CONNECTION LIMIT`, and the views `pg_roles`, `pg_user`, `pg_shadow` and `pg_group`, because a user who isn't a superuser can't read `pg_authid`. Postgres's own roles, such as `pg_read_all_data`, aren't there either: granting one says that the role doesn't exist.
 
 ### S6-13e TLS
 - status: todo
