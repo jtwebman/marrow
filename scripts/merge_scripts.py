@@ -130,6 +130,13 @@ CROWDS = [
     TS + ["begin isolation level repeatable read", "select 1", "@2 delete from t where a = 2", BOTH + "when matched then update set b = v when not matched then do nothing", "rollback", ALL],
     TS + ["begin isolation level repeatable read", "select 1", "@2 insert into t values (5, 5)", BOTH + "when not matched then insert values (k, v)", "rollback", ALL],
     TS + ["begin isolation level repeatable read", "select 1", "@2 update t set b = 0 where a = 4", BOTH + "when not matched by source then delete", "rollback", ALL],
+    # A transaction that keeps its snapshot waits, and goes on if the other one gives up.
+    TS + ["@2 begin", "@2 update t set b = 0 where a = 2", "begin isolation level repeatable read", BOTH + "when matched then update set b = v when not matched by source then delete returning merge_action(), *", "@2 rollback", ALL, "rollback", ALL],
+    TS + ["@2 begin", "@2 update t set b = 0 where a = 2", "begin isolation level repeatable read", BOTH + "when matched then update set b = v when not matched by source then delete returning merge_action(), *", "@2 commit", ALL, "rollback", ALL],
+    TS + ["@2 begin", "@2 select from t where a = 2 for update", "begin isolation level repeatable read", BOTH + "when matched then update set b = v when not matched by source then delete returning merge_action(), *", "@2 rollback", ALL, "rollback", ALL],
+    TS + ["@2 begin", "@2 select from t where a = 2 for update", "begin isolation level repeatable read", BOTH + "when matched then update set b = v when not matched by source then delete returning merge_action(), *", "@2 commit", ALL, "rollback", ALL],
+    TS + ["@2 begin", "@2 delete from t where a = 4", "begin isolation level repeatable read", BOTH + "when matched then update set b = v when not matched by source then delete returning merge_action(), *", "@2 rollback", ALL, "rollback", ALL],
+    TS + ["@2 begin", "@2 delete from t where a = 4", "begin isolation level repeatable read", BOTH + "when matched then update set b = v when not matched by source then delete returning merge_action(), *", "@2 commit", ALL, "rollback", ALL],
     # undone by whoever waited, and held by whoever changed nothing in the end
     TS + ["begin", "savepoint x", "@2 begin", "@2 update t set b = 9 where a = 2", ONE + SOME, "@2 commit", "rollback to x", ALL, "@2 update t set b = 8 where a = 2", "commit", ALL],
     # rows that refer to it
