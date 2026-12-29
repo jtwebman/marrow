@@ -1283,6 +1283,10 @@ def allowed(statement, a, b, before, script):
         return "the first of two mistakes, as all rows are read before any is stored"
     if statement.startswith("insert") and "(select " in statement and a.startswith(("waits", "err\t23", "err\t40", "err\t21000\tON CONFLICT")) and b.startswith("err\t21000\tmore than one row returned by a subquery"):
         return "the first of two mistakes, as all rows are read before any is stored"
+    if statement.startswith("update") and "(select " in statement and a.startswith("err\t22") and b.startswith("err\t23"):
+        return "the first of two mistakes, as rows are changed while others are read"
+    if a.startswith("err\t42702") and b.startswith("err\t42703") and x[-1] == y[-1] and "(select " in statement:
+        return "a missing column that stock looks for elsewhere, where there are two"
     if re.match(r"insert .*\bvalues\b.*\),? \(", statement) and x[0] == y[0] == "err" and x[1][:2] == y[1][:2] == "22":
         return "the first of two mistakes in several rows"
     if x[0] == "err" and x[:3] == y[:3] and x[1] in ("42P10", "42803", "42846") and x[-1] != y[-1]:
