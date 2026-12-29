@@ -639,7 +639,7 @@ Before step 5, because everything should work before we test connections and spe
 
 ### S6-4b What the indexes' work left over
 - status: doing
-- landed: 1 and 2. `KIND=boxes scripts/sql-diff.sh` compares both with stock, and `box_tests.blood` and `index_tests.blood` run each line with and without. For S6-11: a query with window functions must not take conditions in (`Inner.open_columns`, `pkg/expr/sending.blood`), except on what all its `PARTITION BY` have, and must not be merged (`Inner.is_like_a_table`, `pkg/expr/merge.blood`).
+- landed: 1, 2 and 3. Of 3 only what stock takes from outside `VALUES`: identity numbers of several rows. `KIND=boxes scripts/sql-diff.sh` compares both with stock, and `box_tests.blood` and `index_tests.blood` run each line with and without. For S6-11: a query with window functions must not take conditions in (`Inner.open_columns`, `pkg/expr/sending.blood`), except on what all its `PARTITION BY` have, and must not be merged (`Inner.is_like_a_table`, `pkg/expr/merge.blood`).
 - deps: S6-4
 - do: 1. A condition outside a query in a FROM picks an index inside it: `select * from (select a, b from t) x where b = 5` reads the whole table now, and ORMs write such queries. 2. `b in (select ..)` and `b = any(array(select ..))` use an index on `b`. 3. An INSERT of several rows that fails on `currval` has taken an identity number already, and stock hasn't. 4. "random big values leave nothing behind" fails on extra seeds (the `starved` branch of its helper): find out why. 5. Keys over 512 bytes with pages of 8 KB in the random SQL scripts.
 - done when: each has a test that failed before.
