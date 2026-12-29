@@ -30,24 +30,81 @@ psql "host=192.168.1.20 dbname=app user=ann"
 
 - **As soon as one user has a password, everyone needs one** who connects to the server, also from this computer. A notice says so. If nobody has one any more, programs on this computer get in without, and the server won't listen beyond it: it doesn't start with `--listen`, and if it already listens, it lets nobody in.
 - **Whoever can open the file can do everything**, as with SQLite: `marrow app.db` and the library ask for no password. That's also the way back in if you forget yours.
-- **`CREATE`, `ALTER` and `DROP` `ROLE`, `USER` and `GROUP`** work as in Postgres, with `LOGIN`, `VALID UNTIL` and the other options, and `\password` in `psql`. `CONNECTION LIMIT` is kept but not followed yet.
-- **Every user may do everything** until every statement checks rights, so for now they must be made with `SUPERUSER`. Without it, it's `0A000`, not a user that can do more than you meant.
+- **`CREATE`, `ALTER` and `DROP` `ROLE`, `USER` and `GROUP`** work as in Postgres, with `LOGIN`, `VALID UNTIL` and the other options, and `\password` in `psql`.
+- **`CONNECTION LIMIT`** says how many sessions may log in as a user (`53300` for the next one). It doesn't hold for superusers, and isn't for those who only `SET ROLE`.
+- **Settings of a user** (`ALTER ROLE app SET statement_timeout = '5s'`, also `IN DATABASE`, `ALTER ROLE ALL` and `ALTER DATABASE .. SET`) count from the next login on. What's said for the user in the database wins, then the user, then the database, then `ALL`, and what the client asks for itself comes before all of them. `RESET` and `DISCARD ALL` go back to them. `role` works too: the session then begins as that role. `pg_db_role_setting` lists them.
+- **Only a `SUPERUSER` may do everything.** Others get what they're given, see [Rights](#rights).
 - **The first statement about users writes down the owner** too, by the name that you're connected with. From then on, names that don't exist are refused.
 - **Passwords go through SCRAM-SHA-256,** as in Postgres: neither the network nor the file has the password itself. A wrong password, a name that doesn't exist, a user without a password and one that's expired all look the same from outside (`28P01`). A login may take a minute.
 - **The connection isn't encrypted.** Everything but the password can be read, and changed, on the way. Between computers, put it in a private network, a tunnel (SSH, WireGuard) or behind a proxy that does TLS.
-- **Not yet, `0A000`:** passwords with letters beyond ASCII, those that are already scrambled with MD5, and settings of a user (`ALTER ROLE .. SET`).
-- **`marrow dump` leaves out users**, as `pg_dump` does, and also who owns what. It warns of that.
+- **Not yet, `0A000`:** passwords with letters beyond ASCII, those that are already scrambled with MD5, and `ALTER ROLE .. SET` for `session_authorization` and `transaction_read_only` and its like, which do nothing in Postgres either. Use `default_transaction_read_only`.
+- **`marrow dump` leaves out users**, as `pg_dump` does, and also who owns what and the settings kept for a user or the database. It warns of that.
 - **Whoever makes a table, sequence, schema or type owns it.** `OWNER TO`, `REASSIGN OWNED` and `DROP OWNED` work as in Postgres, and a user who still owns something can't be dropped (`2BP01`).
 - **`SET ROLE`, `SET SESSION AUTHORIZATION`** and their `RESET`, `SET LOCAL` and `set_config` work too, and end with the transaction or savepoint as other settings do. `current_user` changes with the next statement, not within the one that calls `set_config`.
 - **Users can be members of others** (`GRANT ann TO bob`, `CREATE ROLE .. IN ROLE`), with `ADMIN`, `INHERIT` and `SET` as in Postgres 19. `pg_has_role` and `pg_auth_members` tell. Two sessions that do this at once wait for each other, so they can't make a circle, which they can in Postgres.
-- **`GRANT` and `REVOKE` work as in Postgres** for tables, their columns, sequences, schemas, types and the database, also for `ALL TABLES IN SCHEMA`, with `WITH GRANT OPTION`, `GRANTED BY`, `CASCADE` and `PUBLIC`. So does `ALTER DEFAULT PRIVILEGES`. `relacl` and its like show the rights and `has_table_privilege` answers by them, but **no statement checks them yet**, because everyone who can log in is a superuser.
+- **`GRANT` and `REVOKE` work as in Postgres** for tables, their columns, sequences, schemas, types and the database, also for `ALL TABLES IN SCHEMA`, with `WITH GRANT OPTION`, `GRANTED BY`, `CASCADE` and `PUBLIC`. So does `ALTER DEFAULT PRIVILEGES`. `relacl` and its like show the rights, and `has_table_privilege` and its like answer by them.
 - **Where rights differ from Postgres:**
   - Rights on Postgres's own tables, schemas (`public` aside) and types, on functions, on system columns such as `ctid`, on a sequence's columns and on the type of a table's rows can't be changed (`0A000`).
   - If you revoke a right on a table that you may not revoke, you're warned once, not once more for each column. If you may revoke only some, `REVOKE ALL` revokes those, where Postgres can refuse with `permission denied for column "tableoid"`.
   - `ALTER DEFAULT PRIVILEGES` can leave the owner of new objects no rights at all. Postgres then gives them the usual ones.
+  - All settings of a user, a database or `ALL` together take at most 64 KB (`54000`).
   - Two sessions that change the rights on one object wait for each other. In Postgres the second one can fail with `tuple concurrently updated`.
 - **`scripts/grant_scripts.py`** compares all of that with stock Postgres 19: `KIND=grants scripts/sql-diff.sh 1 1500`.
 - **`scripts/login-check.sh`** logs in with `psql` and psycopg, with right and wrong passwords.
+
+## Rights
+
+```
+create role app login password 'a long one';
+grant select, insert (name, email), update (email) on users to app;
+grant usage on sequence orders_id_seq to app;
+```
+
+A user that isn't a superuser may do with their own tables what they like, and with others' only what they were given. Anything else is `42501`, at the same places as in Postgres 19: for each table and column that a query reads or changes, for `COPY`, `RETURNING`, `ON CONFLICT`, `FOR UPDATE`, `TRUNCATE`, `LOCK`, sequences, schemas and types, and for everything that takes the owner.
+
+- **A right that's taken away is gone at once,** also for prepared statements, for whoever is logged in, and in a transaction that keeps to an old snapshot. Only a cursor or a query that's half read goes on, as in Postgres. The same goes for owners, memberships and `SUPERUSER`.
+- **What follows from a foreign key** (`ON DELETE CASCADE` and so on) is done with the rights of the table's owner, defaults included. Whoever deletes a row needs no right on what refers to it.
+- **Errors don't tell what you may not read.** `Key (email)=(..) already exists` and `Failing row contains (..)` leave out what isn't yours to see, or all of it. That there is such a key does show, as in Postgres.
+- **Everyone may read the catalog,** so table and column names, defaults and comments aren't secret, as in Postgres. Passwords (`pg_authid`) are only for superusers.
+- **A user needs `CONNECT`** on the database to log in. Everyone has it until you `REVOKE CONNECT ON DATABASE app FROM PUBLIC`.
+- **`PUBLIC` may use the schema `public` but not make tables there,** as in Postgres since version 15: `GRANT CREATE ON SCHEMA public TO app`.
+- **`CREATEROLE`** lets a user make roles and manage those they made, but give nobody more than they have. Unlike in Postgres, **only a superuser can remove the last password**, because without any, programs on this computer get in by any name.
+- **As long as nobody has a password, rights protect nothing** from programs on this computer, since they can log in by any name. The same goes for whoever can open the file: the library, `marrow app.db` and `marrow dump` are always the owner. They don't log in, so settings of a user or the database don't count there. A program that uses the library can hold itself back with `SET ROLE`.
+- **A bit stricter than Postgres:** a query in `WITH` that nobody reads takes its rights too. In a transaction that keeps to an old snapshot, `USAGE` on a schema goes by that snapshot, and all else by what's true now.
+
+### Rules about rows
+
+A table can say which of its rows are there for whom. It's off until the table asks for it, and works as in Postgres 19:
+
+```sql
+CREATE POLICY own ON notes USING (tenant = current_setting('app.tenant')::int);
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+```
+
+Then the app says for each request whose it is, with `SET LOCAL app.tenant = '7'` or `set_config('app.tenant', '7', true)` in its transaction, and every query finds and leaves behind only that tenant's rows. A rule finds its rows through an index like any other condition.
+
+- **The table's owner sees every row,** which surprises people. So an app shouldn't log in as the owner, or the table needs `ALTER TABLE notes FORCE ROW LEVEL SECURITY`. Superusers and roles with `BYPASSRLS` always see every row. The library, `marrow app.db` and `marrow dump` are superusers, unless they `SET ROLE`.
+- **Without a policy that lets a row through, it isn't there.** Policies are for all commands or one (`FOR SELECT`, `INSERT`, `UPDATE`, `DELETE`), for everyone or some roles (`TO`). One that fits is enough, but all that are `AS RESTRICTIVE` must hold as well. `USING` says which rows there are, and `WITH CHECK` which a command may leave behind (`42501`).
+- **Someone who can run any SQL can also set `app.tenant`.** Such a rule protects against mistakes in the app's queries, not against whoever logs in with its password. For that, give each their own role and use `current_user`.
+- **Nothing tells of rows that aren't there for you:** they're left out before any other condition is looked at, so `1 / x` can't fail because of them. Errors give no values from tables with rules.
+- **What can't be helped, as in Postgres:** unique keys and foreign keys count every row. So `23505` or `23503` can tell that a hidden row has a key, and `ON CONFLICT DO NOTHING` does nothing because of one. Use keys that can't be guessed, or have the tenant in the key. How long a query takes can tell how many rows were passed over. `TRUNCATE` and `REFERENCES` go by rights alone.
+- **`SET row_security = off`** makes it an error (`42501`) when a rule would leave rows out, for those who must be sure to get them all.
+- **`COPY .. TO` goes by the rules, `COPY .. FROM` is `0A000`** if there are any for you, as in Postgres. Use `INSERT`.
+- **A change of rules, roles or memberships counts at once,** also for prepared statements. In a transaction that keeps to an old snapshot (`REPEATABLE READ`), a table whose rules changed since gives `40001`. Postgres would put the new rules on the old rows.
+- **Not yet:** a query, a sequence or a name as `regclass` in a rule, and the view `pg_policies` (`pg_policy` is there).
+
+### For whoever adds a feature
+
+Forgetting a check should be a refusal and not a hole, so there are few places to ask:
+
+- **A new kind of statement** goes into `guard_of`, and a function that asks the session into `fee_of` (`pkg/run/guards.blood`). They have no `_`, so it doesn't compile without. What nobody has thought through is `.Shut`: `0A000` for all but superusers.
+- **A query's tables** become a `Need` each (`pkg/run/needs.blood`): what's read through `Sources`, and what's changed through `CheckedStatement.need`, which has no `_` either. Columns are noted where names are bound (`Binder.note_read`), so whatever turns a name into a column must go through there. A statement that changes a table in a new way says in `need` what that takes.
+- **`Need.whom`** is whose rights count. For a view's tables it's the view's owner, unless it has `security_invoker`, and for the view itself whoever runs the query.
+- **A plan is checked each time that it runs,** unless nothing in the catalog has changed since the last time. Don't keep an answer about rights anywhere else.
+- **Changes to the catalog** ask in `pkg/catalog/guard.blood` before they lock anything. `Change.plan` refuses a statement of a user that isn't a superuser if it asked nothing.
+- **An error that shows a row's values** fills in `expr.Error.telling`, which says what one must be allowed to read for that.
+- **Whatever plans a way to a table's rows** calls `Setting.must_be_ruled` (`pkg/run/ruled.blood`), which fails if the table has rules that nobody added. New rows go by `Target.guards`. Then add statements to `SPYING` in `pkg/marrow/rows_tests.blood`, which runs each with and without hidden rows and wants the same answer, and to `scripts/rule_scripts.py`.
+- **Then add the statement to `WAYS_IN` or `OWNERS_ONLY`** in `pkg/marrow/rights_tests.blood`, which tries it without each of its rights, and to `scripts/grant_scripts.py`, which compares it with stock.
 
 ## What doesn't yet
 

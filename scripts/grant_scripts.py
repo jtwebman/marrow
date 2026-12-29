@@ -98,8 +98,148 @@ CHOSEN = [
 ]
 
 
+# What roles that aren't superusers get to see and do. t1 has something of everything, and t2 refers to it.
+SAFE = PLAIN + ["create sequence q1", "create table t1 (a int primary key, b int unique check (b < 100), c text not null default 'c', d serial)", "create table t2 (a int references t1 on delete cascade, b int default nextval('q1'))", "create table t3 (a int generated always as identity, b int, unique (a, b))",
+                "create index on t1 (b, c)", "create type e1 as enum ('x')", "create schema s1", "create table s1.t (a int)", "create type s1.e as enum ('y')", "create sequence s1.q", "insert into t1 (a, b) values (1, 1), (2, 2), (3, 3)", "insert into t2 values (1, 1), (3, 3)", "insert into t3 (b) values (7)"]
+READS = ["select * from t1", "select a from t1 order by a", "select b from t1 order by b", "select count(*) from t1", "select 1 from t1 limit 1", "select a from t1 where c = 'c' order by a", "select a from t1 order by c, a", "select a from t1 group by a having max(c) = 'c' order by a", "select t1.* from t1", "select x.b from t1 x order by 1",
+         "select x.a from t1 x join t2 y on x.a = y.a order by 1", "select a from t1 join t2 using (a) order by 1", "select 1 from t1 natural join t2", "select a, count(*) over (order by b) from t1 order by a", "select (select max(b) from t1)", "select exists (select from t1 where b = 1)", "select 1 where 1 in (select b from t1)",
+         "with x as (select b from t1) select 1", "with x as (select b from t1) select count(*) from x", "select 1 from (select b from t1) x limit 1", "select a from t1 union select b from t1 order by 1", "select x from t2, lateral (select t1.a x from t1 where t1.a = t2.a) y order by 1", "values ((select a from t1 where a = 1))",
+         "select a from t1 where a = 1 for update", "select a from t1 where a = 1 for share", "select t2.a from t1, t2 where t1.a = t2.a and t1.a = 1 for key share of t2", "select tableoid::regclass from t1 limit 1", "select ctid is null from t1 limit 1", "table t2", 
+         "select b from t3", "select * from s1.t", "select 'y'::s1.e", "select 's1.t'::regclass", "select to_regclass('s1.t')", "select to_regtype('s1.e')", "select 'x'::e1", "select a from t1 where false", "select rolname from pg_authid where oid = 10", "select count(*) from pg_shadow", "select umoptions from pg_user_mapping", "select rolname, rolsuper, rolpassword from pg_roles where rolname = 'ann'"]
+WRITES = ["insert into t1 (a, b) values (9, 9)", "insert into t1 (a) values (9)", "insert into t1 values (10, 10, 'x', 10)", "insert into t1 (a, b, d) values (11, 11, 1)", "insert into t1 (a, b, d) values (1, 50, 1)", "insert into t1 (a, b, d) values (12, 1, 1)", "insert into t1 (a, b, d) values (13, 500, 1)", "insert into t1 (a, b, c, d) values (13, 13, null, 1)",
+          "insert into t1 (a, b, d) values (14, 14, 1) returning a", "insert into t1 (a, b, d) values (15, 15, 1) returning c", "insert into t1 (a, b, d) values (1, 60, 1) on conflict do nothing", "insert into t1 (a, b, d) values (1, 61, 1) on conflict (a) do nothing", "insert into t1 (a, b, d) values (1, 62, 1) on conflict (b) do update set b = excluded.b",
+          "insert into t1 (a, b, d) values (1, 63, 1) on conflict (a) do update set b = excluded.b", "insert into t1 (a, b, d) values (1, 64, 1) on conflict (a) do update set c = 'z' where t1.b > 0", "insert into t1 (a, b, d) values (1, 64, 1) on conflict on constraint t1_pkey do nothing", "insert into t1 (a, b, d) select a + 20, b + 20, 1 from t1 where a < 3",
+          "insert into t2 values (77)", "insert into t2 (a, b) values (1, 5)", "insert into t2 (a) values (1)", "insert into t3 (b) values (8)", "insert into t3 (b) values (9) returning b", "insert into t2 default values", "insert into s1.t values (1)",
+          "update t1 set b = 70 where a = 1", "update t1 set b = 71", "update t1 set b = b + 1 where a = 1", "update t1 set b = 2 where a = 1", "update t1 set b = 200 where a = 1", "update t1 set c = null where a = 2", "update t1 set c = 'n'", "update t1 set b = default", "update t1 set a = 5 where a = 1", "update t1 set b = 72 where a = 2 returning b", "update t1 set b = 73 where a = 2 returning old.c",
+          "update t2 set b = t1.b from t1 where t1.a = t2.a", "update t2 set a = 78", "delete from t1", "delete from t1 where a = 1", "delete from t1 where a = 2 returning a", "delete from t2 using t1 where t1.a = t2.a and t1.c = 'c'", "delete from t2", "with x as (delete from t1 where a = 3 returning b) select count(*) from x", "with x as (insert into t2 values (1, 1)) select 1",
+          "truncate t1", "truncate t1 cascade", "truncate t2", "truncate t3 restart identity"]
+WAYS = ["select nextval('q1')", "select currval('q1')", "select setval('q1', 40)", "select setval('q1', 41, false)", "select lastval()", "select nextval('s1.q')", "select nextval('t1_d_seq')", "select pg_get_serial_sequence('t1', 'd')", "create table own (a int)", "create table s1.own (a int)", "create schema own", "create index on t1 (d)", "create sequence own", "create type own as enum ('o')",
+        "create table s1.own (a int references t1)", "alter table t1 add x int", "alter table t1 drop c", "alter table t1 rename to own", "alter table t1 rename a to own", "alter table t1 alter b drop not null", "alter table t1 owner to ann", "alter table t1 set schema s1", "alter sequence q1 restart", "alter sequence q1 rename to own", "alter type e1 add value 'own'", "alter type e1 rename to own",
+        "alter schema s1 rename to own", "alter index t1_pkey rename to own", "drop table t2", "drop table s1.t", "drop index t1_b_c_idx", "drop sequence q1", "drop type e1 cascade", "drop schema s1 cascade", "comment on table t1 is 'own'", "comment on column t1.a is 'own'", "comment on schema s1 is 'own'", "grant select on t1 to ann", "grant all on t1 to public", "revoke select on t1 from public",
+        "vacuum t1", "analyze t1", "vacuum t1_pkey", "analyze pg_class", "analyze t1 (c)", "alter default privileges grant select on tables to ann", "alter default privileges for role bob grant select on tables to ann", "reassign owned by bob to ann", "drop owned by bob", "create role eve", "alter role bob superuser", "alter role ann superuser", "alter role ann createrole", "alter role bob rename to eve",
+        "drop role bob", "grant bob to ann", "grant ann to bob", "set role bob", "set role postgres", "set session authorization postgres", "select set_config('role', 'postgres', false)", "select set_config('session_authorization', 'bob', false)", "alter role ann password 'x'", "alter role bob password 'x'", "alter role postgres password 'x'"]
+LOCKS = ["begin", "savepoint a"] + [x for m in ["access share", "row share", "row exclusive", "share", "access exclusive"] for x in ("lock table t1 in %s mode" % m, "rollback to a")] + ["lock table t1, t2", "rollback"]
+FREE = ["listen c1", "notify c1, 'x'", "select pg_notify('c1', 'y')", "unlisten *", "select pg_try_advisory_lock(1), pg_advisory_unlock(1)", "show search_path", "select current_setting('is_superuser')", "select pg_relation_size('t1') > 0", "select pg_database_size(current_database()) > 0", "select pg_get_constraintdef(oid) from pg_constraint where conname = 't1_pkey'",
+        "select relname from pg_class where relname like 't_' order by 1", "select attname from pg_attribute where attrelid = 't1'::regclass and attnum > 0 order by attnum", "select table_name from information_schema.tables where table_schema = 'public' order by 1", "select has_table_privilege('t1', 'select'), has_schema_privilege('s1', 'usage')"]
+SOME = ["grant select (a, b, d), insert (a, b, d), update (a, b, d) on t1 to ann", "grant all on t2 to ann"]
+AS = ["set role ann"]
+OVER = ["rollback", "reset session authorization", "select a, b, c from t1 order by a", "select * from t2 order by a, b", "drop schema if exists s1, own cascade", "drop owned by ann, bob, carl, dora cascade", "drop role if exists ann, bob, carl, dora, eve", "select rolname from pg_authid where oid >= 16384"]
+PLANS = ["prepare p%d as %s" % (i, x) for i, x in enumerate(["select b from t1 where a = 2", "select count(*) from t1", "insert into t1 (a, b, d) values (31, 31, 1) returning a", "update t1 set b = 32 where a = 2", "delete from t1 where a = 31", "select nextval('q1')", "select a from t1 where a = 2 for update"])]
+RUNS = ["execute p%d" % i for i in range(7)]
+CURSORS = ["begin", "declare c1 cursor for select b from t1 order by a", "fetch 1 from c1"]
+
+LIMITED = [
+    SAFE + AS + READS + OVER,
+    SAFE + AS + WRITES + OVER,
+    SAFE + AS + WAYS + OVER,
+    SAFE + AS + LOCKS + FREE + OVER,
+    # one column is missing
+    SAFE + SOME + AS + READS + OVER,
+    SAFE + SOME + AS + WRITES + OVER,
+    SAFE + SOME + ["grant usage on q1 to ann"] + AS + WAYS + LOCKS + FREE + OVER,
+    SAFE + ["grant all on t1, t2, t3 to ann", "grant all on all sequences in schema public to ann", "grant usage on schema s1 to ann"] + AS + READS + WRITES + LOCKS + OVER,
+    SAFE + ["grant all on t1, t2, t3 to ann", "grant all on schema public, s1 to ann"] + AS + WAYS + OVER,
+    # the right goes while it's in use
+    SAFE + SOME + ["grant usage on q1 to ann", "grant delete on t1 to ann"] + AS + PLANS + RUNS + ["@2 revoke all on t1 from ann", "@2 revoke all (a, b, d) on t1 from ann", "@2 revoke all on q1 from ann"] + RUNS + ["select currval('q1')", "@2 grant select (a, b) on t1 to ann"] + RUNS + ["@2 grant ann to bob", "@2 revoke all (a, b) on t1 from ann"] + RUNS + OVER,
+    SAFE + SOME + AS + CURSORS + ["@2 revoke all (a, b, d) on t1 from ann", "fetch 1 from c1", "savepoint a", "select b from t1", "rollback to a", "reset role", "fetch 1 from c1", "commit"] + OVER,
+    SAFE + SOME + AS + ["begin isolation level repeatable read", "select b from t1 order by b", "@2 revoke all (a, b, d) on t1 from ann", "savepoint a", "select b from t1 order by b", "rollback to a", "select a from t2 order by a", "commit"] + OVER,
+    # by way of another role, who inherits or doesn't
+    SAFE + ["grant select on t1 to bob", "grant insert on t2 to carl", "grant bob to ann, carl", "grant carl to ann with inherit false"] + AS + PLANS + RUNS[:2] + ["select a from t1 order by a", "insert into t2 values (1, 1)", "@2 revoke bob from ann"] + RUNS[:2] + ["select a from t1 order by a", "@2 grant bob to ann", "@2 alter role bob rename to eve"] + RUNS[:2] + OVER,
+    SAFE + ["grant select on t1 to bob", "grant bob to ann", "set session authorization ann", "set role bob"] + PLANS + RUNS[:3] + ["set role none"] + RUNS[:2] + ["@2 revoke bob from ann"] + RUNS[:2] + ["set role bob", "begin isolation level repeatable read", "select a from t1", "rollback", "reset role", "set role postgres"] + OVER,
+    # the owner changes, and a superuser stops being one
+    SAFE + ["alter table t1 owner to ann"] + AS + PLANS + RUNS[:5] + ["@2 alter table t1 owner to bob"] + RUNS + ["alter table t1 add x int", "select a from t1"] + OVER,
+    SAFE + ["alter role ann superuser", "set session authorization ann"] + PLANS + RUNS[:3] + ["@2 alter role ann nosuperuser"] + RUNS + ["select a from t1", "create role eve", "drop table t2", "set role postgres", "select nextval('q1')", "truncate t1 cascade", "vacuum t1"] + OVER,
+    SAFE + ["set role ann"] + PLANS[:2] + ["reset role"] + RUNS[:2] + AS + RUNS[:2] + OVER,
+    # foreign keys: they work as the owner, and tell nothing
+    SAFE + ["alter table t2 owner to bob", "create sequence q2", "alter table t2 alter b set default nextval('q2')", "alter table t2 add c int references t1 on delete set default on update set default default nextval('q2')", "grant select, delete, update on t1 to ann", "insert into t2 values (2, 2, 2)", "grant usage on q2 to ann"] + AS + ["delete from t1 where a = 2", "update t1 set a = 90 where a = 3"] + ["reset role", "grant usage on q2 to bob"] + AS + ["delete from t1 where a = 2", "delete from t1 where a = 1"] + OVER,
+    SAFE + ["grant insert on t2 to ann", "grant references on t1 to bob", "grant create on schema public to ann, bob", "grant references (b) on t1 to ann"] + AS + ["insert into t2 values (1, 1)", "insert into t2 values (99, 1)", "create table own (a int references t1)", "create table own (a int references t1 (b))", "insert into own values (99)", "insert into own values (1)", "set role bob", "create table own2 (a int references t1)", "insert into own2 values (99)", "insert into own2 values (2)", "reset role", "delete from t1 where a = 2"]
+         + ["set role ann", "drop table own", "drop table own2", "reset role", "drop table own2"] + OVER,
+    # what's one's own
+    SAFE + ["grant create on schema public to ann"] + AS + ["create table own (a serial primary key, b int generated always as identity, c e1, d int default nextval('q1'))", "insert into own (c) values ('x')", "insert into own (c, d) values ('x', 1) returning a, b", "alter table own add x int", "create index on own (x)", "alter table own rename to own3", "grant select on own3 to bob", "alter table own3 owner to bob", "alter table own3 set schema s1", "vacuum own3", "analyze own3",
+            "comment on table own3 is 'mine'", "truncate own3 restart identity", "select nextval('own3_a_seq')", "alter sequence own3_a_seq restart", "create type own as enum ('o')", "alter type own add value 'p'", "revoke usage on type own from public", "set role bob", "select a from own3", "insert into own3 (c) values ('x')", "create table bobs (a own)", "set role ann", "drop table own3", "drop type own"] + OVER,
+    SAFE + ["revoke usage on type e1 from public", "revoke usage on schema public from public", "grant create on schema s1 to ann", "grant usage on schema s1 to ann"] + AS + ["select a from t1", "select a from public.t1", "create table s1.own (a public.e1)", "create table s1.own (a int)", "set search_path = public, s1", "select current_schemas(false)", "select * from own", "create table own2 (a int)", "select 'own2'::regclass", "drop table own, own2",
+            "select pg_table_is_visible('s1.t'::regclass)", "reset role", "grant usage on schema public to public", "reset search_path"] + OVER,
+    # whoever may make roles
+    SAFE + ["alter role ann createrole", "create role root superuser"] + AS + ["create role eve", "create role fay superuser", "create role fay createdb", "create role fay replication", "create role fay bypassrls", "create role fay createrole login", "alter role eve createdb", "alter role eve superuser", "alter role eve nosuperuser", "alter role eve login", "alter role bob login", "alter role root login", "alter role root nosuperuser", "alter role eve rename to eva",
+            "alter role bob rename to ben", "drop role bob", "drop role eva", "drop role root", "grant root to ann", "grant bob to ann", "grant fay to bob", "set role fay", "create role gil", "set role ann", "revoke fay from bob", "drop role fay", "create role hal in role bob", "create role hal role bob", "drop role hal", "reset role", "drop role if exists fay, eve, eva, hal, gil, root"] + BONDS + OVER,
+    # the database itself
+    SAFE + ["revoke connect on database postgres from public", "grant create on database postgres to bob"] + AS + ["select pg_database_size('postgres')", "create schema own", "set role bob", "create schema own", "create table own.t (a int)", "drop schema own cascade", "reset role", "grant connect on database postgres to public", "revoke create on database postgres from bob"] + OVER,
+]
+CHOSEN += LIMITED
+
+# What settings a role begins with. No script logs in: that's for `pkg/front/front_tests.blood`.
+HABIT = "select (select rolname from pg_authid where oid = setrole), setdatabase = 0, x from pg_db_role_setting, unnest(setconfig) x order by 1, 2, 3"
+WHOSE = ["alter role ann", "alter role ann", "alter role bob", "alter role root", "alter role current_user", "alter role session_user", "alter role all", "alter user ann in database postgres", "alter role all in database postgres", "alter database postgres", "alter role eve", "alter role ann in database nodb"]
+HABITS = ["set work_mem to '1MB'", "set work_mem = 2048", "set work_mem to default", "set work_mem to 'x'", "set work_mem to 1", "set search_path to a, \"B c\", '$user'", "set search_path from current", "set datestyle to iso, dmy", "set time zone 'Europe/Paris'", "set time zone local", "set timezone to 'Nowhere/Land'",
+          "set role to bob", "set role bob", "set role none", "set role to 'nobody'", "set role to default", "set zip to 1", "set my.own to 'm'", "set my.own to 'n'", "set \"a b.c\" to 1", "set server_version to 1", "set is_superuser to on", "set max_connections to 1", "set default_transaction_read_only to on",
+          "set statement_timeout to '1min'", "set lock_timeout from current", "set application_name to 'a=b, \"c\"'", "set names 'utf8'", "reset work_mem", "reset search_path", "reset role", "reset my.own", "reset zip", "reset server_version", "reset all", "reset time zone", "set local work_mem to 1", "reset transaction_read_only"]
+CLEAN = ["rollback", "reset session authorization", HABIT, "alter role all reset all", "alter database postgres reset all", "alter role postgres reset all", "drop role if exists ann, bob, carl, dora, eve, root", HABIT]
+ROLES = PLAIN + ["alter role ann createrole", "create role root superuser", "grant bob to ann with admin option"]
+CHOSEN += [ROLES + ["set lock_timeout to 5000"] + ["%s %s" % (w, x) for x in HABITS] + [HABIT] + CLEAN for w in WHOSE[1:]]
+CHOSEN += [ROLES + ["set session authorization " + me] + ["%s %s" % (w, x) for w in WHOSE[1:] for x in HABITS[:3] + ["set role bob", "set my.own to 1", "reset my.own", "reset all"]] + CLEAN for me in ["ann", "bob", "root"]]
+CHOSEN += [ROLES + ["alter role bob set work_mem to 512", "begin", "alter role bob reset all", HABIT, "savepoint a", "alter role bob set lock_timeout to 7", "rollback to a", HABIT, "commit", "alter role bob set work_mem to 512", "alter role bob rename to eve", HABIT, "alter role eve nosuperuser", "drop role eve", HABIT, "begin read only", "alter role ann set work_mem to 512"] + CLEAN]
+
+
+def habits_script(r):
+    out = list(ROLES)
+    for _ in range(r.randint(10, 30)):
+        k = r.random()
+        if k < 0.75:
+            s = "%s %s" % (r.choice(WHOSE), r.choice(HABITS))
+        elif k < 0.85:
+            s = r.choice(["set role " + r.choice(["ann", "bob", "root"]), "reset role", "set session authorization ann", "reset session authorization"])
+        elif k < 0.93:
+            s = r.choice(["begin", "commit", "rollback", "savepoint a", "rollback to a"])
+        else:
+            s = r.choice(["drop role bob", "create role bob", HABIT])
+        out.append(s)
+    return out + CLEAN
+
+
+def limited_script(r):
+    """Roles with a few rights, which others change while they try what there is."""
+    out = list(SAFE)
+    columns = lambda: ", ".join(sorted(r.sample("abcd", r.randint(1, 3))))
+    def deal(way, to):
+        what = r.choice(["select", "insert", "update", "delete", "select, insert", "all", "select (%s)" % columns(), "insert (%s)" % columns(), "update (%s)" % columns(), "select (%s)" % columns()])
+        on = "t1" if "(" in what else r.choice(["t1", "t1", "t1", "t2", "t3", "all tables in schema public", "all sequences in schema public"])
+        if "sequences" in on:
+            what = r.choice(["usage", "select", "update", "all"])
+        return "%s %s on %s %s %s" % (way, what, on, to, r.choice(["ann", "ann", "bob", "public"]))
+    for _ in range(r.randint(1, 5)):
+        out.append(deal("grant", "to"))
+    if r.random() < 0.3:
+        out.append("grant bob to ann" + r.choice(["", " with inherit false"]))
+    if r.random() < 0.15:
+        out.append("alter table %s owner to %s" % (r.choice(["t1", "t2"]), r.choice(["ann", "bob"])))
+    out += [r.choice(["set role ann", "set session authorization ann"])] + r.sample(PLANS, 3)
+    for _ in range(r.randint(15, 40)):
+        k = r.random()
+        if k < 0.35:
+            s = r.choice(READS)
+        elif k < 0.65:
+            s = r.choice(WRITES)
+        elif k < 0.75:
+            s = r.choice(RUNS)
+        elif k < 0.8:
+            s = r.choice(WAYS[:8] + FREE)
+        elif k < 0.9:
+            s = "@2 " + r.choice([deal("grant", "to"), deal("revoke", "from"), deal("revoke", "from"), "grant bob to ann", "revoke bob from ann"])
+        elif k < 0.94:
+            s = r.choice(["set role bob", "set role ann", "reset role", "set role carl"])
+        else:
+            s = r.choice(["begin", "commit", "rollback", "begin isolation level repeatable read"])
+        out.append(s)
+    return out + OVER
+
+
 def script(r):
-    if r.random() < 0.5:
+    k = r.random()
+    if k < 0.1:
+        return habits_script(r)
+    if k < 0.4:
+        return limited_script(r)
+    if k < 0.7:
         return rights_script(r)
     out = list(MAKE)
     objects = ["table t1", "table t2", "sequence q1", "type e1", "schema s1"]
@@ -171,6 +311,18 @@ def is_known(statement, a, b, script):
     """Differences that are all right."""
     if a.startswith("err\tXX000\tcould not find tuple for default ACL"):
         return True
+    # Which of the things that one may not touch is told first, and whether a column's table is called a relation.
+    if all(re.match(r"err\t42501\t(permission denied for table|must be owner of (table|relation)) ", x) for x in (a, b)):
+        return True
+    # Ours says when the first password shuts the server to those without one.
+    if b == a + "\tnotice\t00000\tfrom now on, whoever connects to this database's server needs a password\t":
+        return True
+    # Why one may not change a role: there can be several reasons.
+    if all(x.startswith("err\t42501\tpermission denied to alter role\t") for x in (a, b)):
+        return True
+    # A part of WITH that nobody reads takes the rights here too.
+    if re.match(r"(prepare p\d+ as |execute p\d+)?with x as \(select [^()]*\) select 1$", statement) and b.startswith("err\t42501\tpermission denied for table"):
+        return True
     lines = lambda x: [sorted(y.split("\\n")) for y in x.split("\t")]
     # Revoking rights on a table by someone who may not, stock warns once more for every column, its own among them.
     by_name = lambda x: re.sub(r"\{([^{}]*)\}", lambda m: "{%s}" % ",".join(sorted(m.group(1).split(","))), x)
@@ -205,7 +357,7 @@ def is_known(statement, a, b, script):
     if " all tables " in statement and b.startswith("err\t0LP01\tgrant options cannot be granted back") and a.startswith("err\t42501"):
         return True
     # Whoever may give only rights that columns don't have can't revoke all in stock, because of a column that every table has.
-    if statement.startswith("revoke ") and re.match(r'err\t42501\tpermission denied for column "tableoid"', a) and b.startswith("ok\tREVOKE"):
+    if statement.startswith(("revoke ", "drop owned ")) and re.match(r'err\t42501\tpermission denied for column "tableoid"', a) and b.startswith(("ok\tREVOKE", "ok\tDROP OWNED")):
         return True
     # Objects that a role has, or that would go along, are told in another order.
     if a.startswith("err\t2BP01") and lines(a) == lines(b):

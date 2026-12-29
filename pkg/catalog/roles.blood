@@ -38,7 +38,7 @@ pub fn Role.who(r: Role) -> Who { Who { id: r.id, name: r.name.clone(), is_super
 /// About how many bytes it takes.
 pub fn Role.weight(r: Role) -> u64 { std.mem.size_of<Role>() + r.name.len() + (r.secret ?? "").len() }
 
-priv fn role_from(x: Item, id: u32) -> Role fails { expr.Error } {
+priv fn role_from(x: Item, id: u32) -> Role {
     Role {
         id, name: x.text(0), is_super: x.flag(1), inherits: x.flag(2), makes_roles: x.flag(3), makes_databases: x.flag(4), may_log_in: x.flag(5), replicates: x.flag(6), sees_all_rows: x.flag(7)
         connections: x.small(8).to_i32(), secret: if x.values[9] is .Text(t) { .Some(t.clone()) } else { .None }, until: if x.values[10] is .Timestamptz(at) { .Some(at) } else { .None }
@@ -63,7 +63,7 @@ pub fn Reader.has_roles(mut r: Reader, s: store.Store, mut w: store.Worker, v: s
 
 /// The role with this number. `x` is the owner's name if nobody else has one.
 pub fn Reader.role_at(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, x: Session, id: u32) -> Option<Role> fails { store.Stop, expr.Error } {
-    if r.item(s, mut w, v, role_key(id))? is .Some(row) { return .Some(role_from(row, id)?) }
+    if r.item(s, mut w, v, role_key(id))? is .Some(row) { return .Some(role_from(row, id)) }
     if id == OWNER { .Some(owner(x.user)) } else { .None }
 }
 
@@ -96,7 +96,8 @@ priv fn Change.put_roles(mut c: Change, s: store.Store, mut w: store.Worker, v: 
     let was = me.gate.clone()
     let is_mine = changed is .Some(r) && r.id == OWNER
     if is_mine && changed is .Some(r) { me = Role { gate: was.clone(), ..r.clone() } }
-    let is_shut = me.secret is .Some(_) || changed is .Some(r) && r.secret is .Some(_)
+    // Otherwise whoever has the only password could get in as the owner by giving it up.
+    let is_shut = was.is_shut && !c.kin.is_super || me.secret is .Some(_) || changed is .Some(r) && r.secret is .Some(_)
     for item in c.reader.kept_items(s, mut w, v, [12])? {
         let id = std.bytes.load_u32_be(item.key, 1)
         let counts = id != OWNER && !gone.contains(id) && !(changed is .Some(r) && r.id == id)
@@ -116,20 +117,27 @@ priv fn Change.put_roles(mut c: Change, s: store.Store, mut w: store.Worker, v: 
 fn Change.plan_create_role(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, word: sql.RoleWord, name: str, options: sql.List<sql.RoleOption>, x: Session) fails { store.Stop, expr.Error } {
     if !c.hold_roles(s, mut t)? { return }
     let new = Role { id: 0, name: name.clone(), may_log_in: word is .User }
+    let me = c.role_maker(s, mut w, v, x)?
+    if !me.makes_roles && !me.is_super { fail detailed(not_to("create role"), "Only roles with the CREATEROLE attribute may create roles.") }
+    c.check_attributes(ast, me, options, "create role", "create roles with")?
     check_role_name(name)?
     if c.reader.role_named(s, mut w, v, x, name)?.is_some() { fail role_exists(name) }
     c.set_options(ast, mut new, options, x)?
-    refuse_ordinary(new)?
     new.id = c.id(s, 0)?
     c.tasks.push(.Put(new.name_row()))
     c.put_roles(s, mut w, v, x, .Some(new.clone()), true, [])?
-    c.set_members(s, mut w, v, ast, new, options, x)?
+    // The first number is the role's own.
+    let used: u64 = 1
+    if !me.is_super {
+        c.made_role = new.id
+        c.tasks.push(.Put(Bond { id: c.id(s, used)?, role: new.id, member: me.id, grantor: OWNER, admin: true, inherits: false, sets: false }.row(true)))
+        used += 1
+    }
+    c.set_members(s, mut w, v, ast, new, options, x, mut used)?
 }
 
 /// Puts the roles that the options of a statement name in the role, or the other way round.
-priv fn Change.set_members(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, ast: sql.Ast, role: Role, options: sql.List<sql.RoleOption>, x: Session) fails { store.Stop, expr.Error } {
-    // The first number is the role's own.
-    let used: u64 = 1
+priv fn Change.set_members(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, ast: sql.Ast, role: Role, options: sql.List<sql.RoleOption>, x: Session, mut used: u64) fails { store.Stop, expr.Error } {
     for i in 0..options.len {
         let .Members { how, roles } = ast.role_option(ast.item(options, i)).kind else { continue }
         let others = c.roles_meant(s, mut w, v, ast, roles, x)?
@@ -142,19 +150,15 @@ priv fn Change.set_members(mut c: Change, s: store.Store, mut w: store.Worker, v
     }
 }
 
-/// Whoever may not do everything has to wait until there are rights to give.
-priv fn refuse_ordinary(r: Role) fails { expr.Error } {
-    if !r.is_super { fail hinted(unsupported("roles that aren't superusers", 0), "Until every statement checks rights, a role can only be made with SUPERUSER, and may do everything.") }
-}
-
 fn Change.plan_alter_role(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, who: sql.Role, options: sql.List<sql.RoleOption>, x: Session) fails { store.Stop, expr.Error } {
     if !c.hold_roles(s, mut t)? { return }
     let role = c.role_meant(s, mut w, v, ast, who, x)?
+    c.check_changes(s, mut w, v, ast, role, options, x)?
     c.set_options(ast, mut role, options, x)?
     if role.id == OWNER && !role.is_super { fail detailed(refused("0A000", "permission denied to alter role"), "The bootstrap superuser must have the SUPERUSER attribute.") }
-    refuse_ordinary(role)?
     c.put_roles(s, mut w, v, x, .Some(role.clone()), false, [])?
-    c.set_members(s, mut w, v, ast, role, options, x)?
+    let used: u64 = 1
+    c.set_members(s, mut w, v, ast, role, options, x, mut used)?
 }
 
 fn Change.plan_rename_role(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, name: str, to: str, x: Session) fails { store.Stop, expr.Error } {
@@ -162,6 +166,7 @@ fn Change.plan_rename_role(mut c: Change, s: store.Store, mut w: store.Worker, m
     let role = c.reader.role_named(s, mut w, v, x, name)? ?? fail no_role(name)
     if role.id == x.speaker.id { fail refused("0A000", "session user cannot be renamed") }
     if role.id == x.role { fail refused("0A000", "current user cannot be renamed") }
+    c.check_manager(s, mut w, v, role, "rename role", "rename", x)?
     check_role_name(to)?
     if c.reader.role_named(s, mut w, v, x, to)?.is_some() { fail role_exists(to) }
     c.tasks.push(.Cut { key: role_name_key(name) })
@@ -172,6 +177,8 @@ fn Change.plan_rename_role(mut c: Change, s: store.Store, mut w: store.Worker, m
 
 fn Change.plan_drop_role(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, roles: sql.List<sql.Role>, if_exists: bool, x: Session) fails { store.Stop, expr.Error } {
     if !c.hold_roles(s, mut t)? { return }
+    let me = c.role_maker(s, mut w, v, x)?
+    if !me.makes_roles && !me.is_super { fail detailed(not_to("drop role"), "Only roles with the CREATEROLE attribute and the ADMIN option on the target roles may drop roles.") }
     let (gone, names): (Vec<u32>, Vec<str>) = ([], [])
     for i in 0..roles.len {
         let .Named(given) = ast.role(ast.item(roles, i)) else { fail refused("22023", "cannot use special role specifier in DROP ROLE") }
@@ -184,17 +191,74 @@ fn Change.plan_drop_role(mut c: Change, s: store.Store, mut w: store.Worker, mut
         if role.id == x.role { fail refused("55006", "current user cannot be dropped") }
         if role.id == x.speaker.id { fail refused("55006", "session user cannot be dropped") }
         if role.id == OWNER { fail refused("2BP01", "cannot drop role $name because it is required by the database system") }
+        c.check_manager(s, mut w, v, role, "drop role", "drop", x)?
         if gone.contains(role.id) { continue }
         gone.push(role.id)
         names.push(name.clone())
         c.lock(s, mut t, role.id, .Alone)?
         c.tasks.push(.Cut { key: role_name_key(name) })
         c.tasks.push(.Cut { key: role_key(role.id) })
+        for i in c.reader.kept_items(s, mut w, v, habits_of(role.id))? { c.tasks.push(.Clear { key: i.key.clone() }) }
     }
     if c.stale || gone.is_empty() { return }
     for i in 0..gone.len() { c.refuse_owners(s, mut w, v, x, names[i], gone[i], gone)? }
     for b in c.reader.all_bonds(s, mut w, v)? { if gone.contains(b.member) || gone.contains(b.role) { c.tasks.push(.Cut { key: bond_key(b.member, b.role, b.grantor) }) } }
     c.put_roles(s, mut w, v, x, .None, false, gone)?
+}
+
+// ---- who may change roles ----
+
+priv fn not_to(what: str) -> expr.Error { refused("42501", "permission denied to $what") }
+
+/// Whoever runs a statement about roles, with what lets them.
+fn Change.role_maker(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session) -> Role fails { store.Stop, expr.Error } {
+    c.is_checked = true
+    c.reader.role_at(s, mut w, v, x, x.role)? ?? fail no_role(x.user)
+}
+
+/// Nobody gives a role what they don't have themselves.
+priv fn Change.check_attributes(c: Change, ast: sql.Ast, me: Role, options: sql.List<sql.RoleOption>, what: str, words: str) fails { expr.Error } {
+    if me.is_super { return }
+    for i in 0..options.len {
+        let .Flag { flag, on } = ast.role_option(ast.item(options, i)).kind else { continue }
+        // Taking one away also takes having it, but a new role may be made without.
+        if !on && what == "create role" { continue }
+        let (has, name): (bool, str) = match flag {
+            .Superuser => (false, "SUPERUSER")
+            .CreateDb => (me.makes_databases, "CREATEDB")
+            .Replication => (me.replicates, "REPLICATION")
+            .BypassRls => (me.sees_all_rows, "BYPASSRLS")
+            .Inherit | .CreateRole | .Login => continue
+        }
+        if !has { fail detailed(not_to(what), "Only roles with the $name attribute may $words the $name attribute.") }
+    }
+}
+
+/// Whether the user looks after this role.
+fn Change.is_manager(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, me: Role, role: Role) -> bool fails { store.Stop, expr.Error } {
+    me.is_super || me.makes_roles && c.reader.giver(s, mut w, v, me.who(), role.id, .Any)?.is_some()
+}
+
+priv fn Change.check_manager(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, role: Role, what: str, word: str, x: Session) fails { store.Stop, expr.Error } {
+    let me = c.role_maker(s, mut w, v, x)?
+    if role.is_super && !me.is_super { fail detailed(not_to(what), "Only roles with the SUPERUSER attribute may $word roles with the SUPERUSER attribute.") }
+    if !c.is_manager(s, mut w, v, me, role)? { fail detailed(not_to(what), "Only roles with the CREATEROLE attribute and the ADMIN option on role \"${role.name}\" may $word this role.") }
+}
+
+priv fn Change.check_changes(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, ast: sql.Ast, role: Role, options: sql.List<sql.RoleOption>, x: Session) fails { store.Stop, expr.Error } {
+    let me = c.role_maker(s, mut w, v, x)?
+    if me.is_super { return }
+    if role.is_super { fail detailed(not_to("alter role"), "Only roles with the SUPERUSER attribute may alter roles with the SUPERUSER attribute.") }
+    if c.is_manager(s, mut w, v, me, role)? { return c.check_attributes(ast, me, options, "alter role", "change")? }
+    for i in 0..options.len {
+        let allowed = match ast.role_option(ast.item(options, i)).kind {
+            .Password(_) => role.id == me.id
+            // The statement that these are asks for the right to give the role.
+            .Members { .. } | .Sysid => true
+            .Flag { .. } | .Connections(_) | .ValidUntil(_) => false
+        }
+        if !allowed { fail detailed(not_to("alter role"), "Only roles with the CREATEROLE attribute and the ADMIN option on role \"${role.name}\" may alter this role.") }
+    }
 }
 
 // ---- options ----

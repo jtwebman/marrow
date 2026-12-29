@@ -37,19 +37,34 @@ The user wants to hear of each of these when it's made, and can change any of th
 - **Users and passwords** (2026-12-28). Reasons: it must start without any setup, as SQLite does, and never be open to a network by accident.
   - A new database has no users, and programs on the same computer get in by any name. As soon as one user has a password, everybody who connects needs one. The server doesn't listen beyond this computer before that.
   - Opening the file never asks for a password: whoever can read the file has the data anyway.
-  - Until every statement checks rights, users can only be made as `SUPERUSER`, because one that's said to have few rights and has all is worse than an error.
   - From outside, a wrong password can't be told from a name that doesn't exist. Only SCRAM, no MD5: Postgres is giving that up too.
   - A dump leaves out users, as `pg_dump` does.
 - **Owners and grants** (2026-12-28, S6-13d).
   - Sessions, owners and grants go by a user's number, never by the name, so a rename or a new user of the same name changes nobody's rights.
-  - Only what's unusual is written down: an object without a row belongs to the database's owner and has a new one's rights. Old files need no change, and a database with one user pays nothing.
+  - Only what's unusual is written down: an object without a row belongs to the database's owner and has a new one's rights. A database with one user pays nothing.
   - Changes of users and memberships wait for each other. Stock lets two at once make a circle.
   - A dump leaves out owners and grants and warns of it, since the users aren't in it either and a new file has none.
-  - `GRANT` keeps rights before anything checks them, which is safe only because everyone is still a superuser. The docs say so.
   - Rights on Postgres's own objects, on functions and on system columns can't be changed (`0A000`): nothing of ours would follow them, and saying yes would be a lie.
   - What the right to give rests on goes with it, by Postgres's rules, also where those leave something behind: with roles in roles, a right can outlast its giver's.
   - A default that leaves an owner nothing is followed. Postgres takes it for no default, which gives more than was asked for.
   - Postgres's own schemas and tables, `public` aside, can't change owner (`0A000`), and `public` belongs to the database's owner, not to the made-up role `pg_database_owner`.
+  - The catalog's format went up with the first user who may not do everything, or an older Marrow would open the file and let them do it all.
+  - Only a superuser can remove the last password. Any other way, whoever has the only one could give it up and then come in by the owner's name.
+  - A kind of statement or function that nobody has thought through is `0A000` for users that aren't superusers. The compiler or `Change.plan` finds the ones that were forgotten.
+  - A right that's gone counts at once, also in a transaction that keeps to an old snapshot. Only `USAGE` on a schema goes by the snapshot there, because that's how names are found, and rights on the table itself still count.
+  - A query in `WITH` that nobody reads takes its rights too, where Postgres doesn't look. Too strict is safe, and it's a query without use.
+  - Settings kept for a role or the database count for logins to the server, not for the library, `marrow shell` or `marrow dump`. Those open the file as its owner, and a `statement_timeout` or `role` meant for an app shouldn't change what they do.
+  - What's kept is the text as it was given, as in Postgres. It's checked when it's kept and again at each login, so one that a later version of Marrow doesn't take is a warning, not a login that fails.
+  - All that's kept for one role in one database takes at most 64 KB, because every login reads it before its memory is counted.
+- **Rules about rows** (S6-13b, 2026-12-28), with Postgres's `CREATE POLICY`.
+  - They're kept in the row of their table, as their own words, like a `CHECK`. So whatever changes a table changes its rules in the same step, and old snapshots see the old ones.
+  - A rule belongs to its table, whatever joins and queries are around it: it's checked where the rows are read, before every other condition, even one that needs no row. Postgres lets functions that it knows to tell nothing go first. We don't need that list, because an index only compares, and nothing else goes before a rule.
+  - Whoever plans a way to a table's rows asks whether its rules were added, and fails (`XX000`) if not. So a new kind of statement that forgets them is refused and not a hole.
+  - In a transaction that keeps to an old snapshot, a table whose rules changed since gives `40001`. Postgres puts the new rules on the old rows, but the old table may lack what they name, and the old rules would show what somebody may no longer see.
+  - The catalog's format went up with this, or an older Marrow would open the file and show every row.
+  - A plan is kept with what it asked of the session, such as `current_setting('app.tenant')`, and made again when that's another. So the setting is a plain value in the plan and finds an index.
+  - A query in a rule, a sequence, and `'name'::regclass` are refused in rules for now. The first comes with views, which keep a query's tables by number: by name, somebody could put another table in its place.
+  - `marrow dump` writes the rules with the names of their roles, warns which users must be there first, and has them after the rows. A rule for the database's owner is written as `current_user`.
 - **`VACUUM` does nothing and `VACUUM FULL` is refused.**
 - **One file is one database,** and other names are refused.
 - **Two rows with one key in a repeatable read** give `40001`, where Postgres shows both.

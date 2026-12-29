@@ -33,6 +33,8 @@ pub enum Part {
     Filter
     /// What EXECUTE gives.
     Execute
+    /// USING and WITH CHECK of a policy
+    Policy
 }
 
 /// What Postgres says instead of allowing an aggregate, or "".
@@ -57,6 +59,7 @@ priv fn no_aggregates(p: Part) -> str {
         .IndexWhere => "aggregate functions are not allowed in index predicates"
         .Filter => "aggregate functions are not allowed in FILTER"
         .Execute => "aggregate functions are not allowed in EXECUTE parameters"
+        .Policy => "aggregate functions are not allowed in policy expressions"
     }
 }
 
@@ -69,6 +72,7 @@ priv fn clause(p: Part) -> str {
         .Filter => "FILTER"
         .Limit => "LIMIT"
         .Offset => "OFFSET"
+        .Policy => "POLICY"
         _ => "WHERE"
     }
 }
@@ -148,9 +152,20 @@ pub struct Tree {
     priv most: u64
     /// It locks rows itself. Those inside it may do so too.
     locks_rows: bool
+    /// Which rows of a table there are for whoever asks, by its place. See `add_rule`.
+    priv rules: Vec<(u32, Bound)> = []
 }
 
 /// Checks the expressions of one query, in the order Postgres does: the first mistake is the one reported.
+/// A column that a statement reads.
+@derive(Copy, Eq, Ord)
+pub struct ReadColumn {
+    /// `table` is the number of a table that the statement changes, and otherwise its place among those that it names.
+    pub is_changed: bool
+    pub table: u32
+    pub column: u32
+}
+
 pub struct Binder {
     ast: view sql.Ast
     /// For literals such as 'now' and '2020-01-01 00:00' as a timestamptz.
@@ -162,6 +177,10 @@ pub struct Binder {
     pub warnings: Vec<str>
     /// The tables that the statement names.
     named: Vec<NamedTable>
+    /// Every column of a table that the statement reads: whoever runs it needs a right for each.
+    pub read: std.BTreeSet<ReadColumn>
+    /// It makes nodes for columns that nobody asked for.
+    is_quiet: bool
     /// The query that's being checked, and those around it, the outermost first.
     pub now: Level
     outside: Vec<Level>
@@ -225,7 +244,7 @@ pub struct Level {
 }
 
 pub fn Binder.new(ast: sql.Ast, scope: Scope, params: Params, env: types.Env) -> Binder {
-    Binder { ast, env, params: params.clone(), spent: 0, warnings: [], named: [], now: Level.new(scope, env), outside: [], shelves: [], defining: [], building: [] }
+    Binder { ast, env, params: params.clone(), spent: 0, warnings: [], named: [], read: std.BTreeSet.new<ReadColumn>(), is_quiet: false, now: Level.new(scope, env), outside: [], shelves: [], defining: [], building: [] }
 }
 
 fn Level.new(scope: Scope, env: types.Env) -> Level {
@@ -559,11 +578,23 @@ fn Binder.own_column(mut b: Binder, names: sql.Names, at: u32) -> u32 fails { Er
 }
 
 fn Binder.column_node(mut b: Binder, place: Place, at: u32) -> u32 {
+    if !b.is_quiet { b.note_read(place) }
     let c = column_at(b.now.scope, place)
     let id = put(mut b.now.all, Node { kind: .Column { place, nulled: b.now.nulled.get_cloned(place.table.to_u64()) ?? false }, of: .Some(c.of), typmod: c.typmod, start: at })
     if b.now.within == 0 && b.now.column is .None { b.now.column = .Some(id) }
     b.now.columns += 1
     id
+}
+
+priv fn Binder.note_read(mut b: Binder, place: Place) {
+    let t = b.now.scope.table(place.table.to_u64())
+    let from: Option<(bool, u32)> = match t.origin {
+        .Stored { at } => .Some((false, at))
+        // The row that ON CONFLICT couldn't put in belongs to no table yet.
+        .Itself => if t.id == 0 { .None } else { .Some((true, t.id)) }
+        .Query { .. } | .Shelf { .. } => .None
+    }
+    if from is .Some((is_changed, table)) { let _ = b.read.insert(ReadColumn { is_changed, table, column: place.column }) }
 }
 
 /// The column a name means. Errors have no position yet.
@@ -863,7 +894,7 @@ priv fn Binder.about_session(mut b: Binder, source: str, args: [u32], of: types.
             if b.has_null(args) { return .Some(put_const(mut b.now.all, .Null, .Some(of), at)) }
             let .Some(.Text(name)) = b.known(args[0]) else { return .None }
             let may_miss = if args.len() < 2 { false } else if b.known(args[1]) is .Some(.Bool(yes)) { yes } else { return .None }
-            if setting_of(who, name) is .Some(value) { .Text(value) } else if may_miss || who.only_describes { .Null } else {
+            if setting_of(who, name) is .Some(value) { .Text(value) } else if who.is_partial { return .None } else if may_miss || who.only_describes { .Null } else {
                 fail b.error("42704", "unrecognized configuration parameter \"$name\"", sql.NOWHERE)
             }
         }

@@ -15,6 +15,7 @@ from decimal import Decimal
 import aggregate_scripts
 import alter_scripts
 import ask_scripts
+import box_scripts
 import change_scripts
 import conflict_scripts
 import cursor_scripts
@@ -26,12 +27,16 @@ import join_scripts
 import rows_scripts
 import record_scripts
 import grant_scripts
+import key_scripts
 import lock_scripts
 import moved_scripts
 import network_scripts
+import policy_scripts
+import rule_scripts
 import prepared_scripts
 import regex_scripts
 import sequence_scripts
+import semi_scripts
 import advice_scripts
 import chance_scripts
 import composite_scripts
@@ -614,6 +619,7 @@ KINDS = {
     "aggregates": (aggregate_scripts, 2),
     "subqueries": (sub_scripts, 2),
     "ask": (ask_scripts, 3),
+    "semis": (semi_scripts, 3),
     "with": (with_scripts, 3),
     "rows": (rows_scripts, 3),
     "records": (record_scripts, 2),
@@ -631,9 +637,13 @@ KINDS = {
     "locks": (lock_scripts, 2),
     "networks": (network_scripts, 2),
     "grants": (grant_scripts, 2),
+    "policies": (policy_scripts, 2),
+    "rules": (rule_scripts, 2),
     "prepared": (prepared_scripts, 2),
     "cursors": (cursor_scripts, 2),
     "composite": (composite_scripts, 2),
+    "boxes": (box_scripts, 2),
+    "keys": (key_scripts, 2),
 }
 
 
@@ -1117,6 +1127,10 @@ def spelled_out(line, answer, named):
     return line
 
 
+THROWN_AWAY = "values that are thrown away, so nobody works them out"
+USED_UP = "numbers that a failed INSERT used up"
+
+
 def allowed(statement, a, b, before, script):
     """Why a difference is all right, if it is (docs/queries.md). `before` is what stock said until then, and `script`
     what it was asked."""
@@ -1126,6 +1140,12 @@ def allowed(statement, a, b, before, script):
         return IN_PIECES
     if a.startswith("err\t55006") and b.startswith("ok"):
         return "a table changes under a cursor"
+    if a.startswith("err\t42809") and a.split("\t")[3] == "" and b.split("\t")[:3] == a.split("\t")[:3]:
+        return "a detail that stock doesn't give"
+    if a.startswith("err\t0A000\tcannot alter type of a column used in a policy definition") and a.split("\t")[:3] == b.split("\t")[:3]:
+        return "another of the policies that use the column"
+    if a.startswith("err\t2BP01\trole ") and a.split("\t")[:3] == b.split("\t")[:3] and set(a.split("\t")[3].split("\\n")) == set(b.split("\t")[3].split("\\n")):
+        return "what goes along in another order"
     if a.startswith("err\t55000\tcursor can only scan forward") and b.startswith("ok"):
         return "a cursor that goes back though nobody said that it must"
     if b.startswith("err\t0A000\tnot supported yet"):
@@ -1172,8 +1192,6 @@ def allowed(statement, a, b, before, script):
         return "a deadlock with one of several that share a row is told at once"
     if any(x.startswith("err\t40P01") and re.search(r"\t@\d\terr\t40P01", y) for x, y in ((a, b), (b, a))):
         return "either of those that wait for each other is told"
-    if "nullable side of an outer join" in b and a.startswith("ok") and re.search(r"\bwhere\b.*\bexists \(", statement):
-        return "an outer join that only an EXISTS makes a plain one"
     if "nullable side of an outer join" in a and b.startswith("ok\tSELECT 0"):
         return "a query that can't give rows isn't looked at any further"
     if key_share_met_a_commit(a, b, before, script):
@@ -1213,6 +1231,19 @@ def allowed(statement, a, b, before, script):
         return "either of two equal texts, one with more spaces"
     if re.match(r"err\t42703\tcolumn \w+\.count does not exist", b) and re.match(r"err\t42803\taggregate functions are not allowed", a):
         return "t.count as another way to write count(t)"
+    if a.startswith("ok") and b.startswith("ok") and re.search(r"from \(select b, nextval\(.*\) x where b ", statement):
+        return "numbers for rows that are left out later"
+    if a.startswith("ok") and b.startswith("ok") and re.search(r"from \(select (distinct d|d, .* group by d)\b.*where d::text", statement):
+        return "either of two equal numbers"
+    if a.startswith("err") and "overriding user value values (" in statement and "), (" in statement:
+        return THROWN_AWAY
+    # Which of a failing row's outputs were worked out.
+    asked = [x for x in script.split("\n") if x.startswith("insert into ")]
+    if asked and " values (" not in asked[-1]:
+        if re.match(r"select (next|curr)val\('\w+'\)$", statement) and any(x.startswith("err") for x in before.rstrip("\n").split("\n")[-3:]):
+            return USED_UP
+        if statement == asked[-1] and {x.split("\t")[1] for x in (a, b)} <= {"22012", "21000", "55000"}:
+            return "the first of two mistakes"
     if same_but_for_ties(statement, a, b):
         return "the order of rows that are sorted alike"
     if a.startswith("ok\tALTER TABLE") and b.startswith("err\t40001") and "not null" in statement:
@@ -1264,6 +1295,10 @@ def allowed(statement, a, b, before, script):
         return "the first of two mistakes, as all rows are read before any is stored"
     if statement.startswith("insert") and "(select " in statement and a.startswith(("waits", "err\t23", "err\t40", "err\t21000\tON CONFLICT")) and b.startswith("err\t21000\tmore than one row returned by a subquery"):
         return "the first of two mistakes, as all rows are read before any is stored"
+    if statement.startswith("update") and "(select " in statement and a.startswith("err\t22") and b.startswith("err\t23"):
+        return "the first of two mistakes, as rows are changed while others are read"
+    if a.startswith("err\t42702") and b.startswith("err\t42703") and x[-1] == y[-1] and "(select " in statement:
+        return "a missing column that stock looks for elsewhere, where there are two"
     if re.match(r"insert .*\bvalues\b.*\),? \(", statement) and x[0] == y[0] == "err" and x[1][:2] == y[1][:2] == "22":
         return "the first of two mistakes in several rows"
     if x[0] == "err" and x[:3] == y[:3] and x[1] in ("42P10", "42803", "42846") and x[-1] != y[-1]:
@@ -1276,12 +1311,10 @@ def allowed(statement, a, b, before, script):
         return "DISTINCT ON the number of an output that's there twice"
     if re.match(r"delete from \S+ (as \S+ |\w+ )?using ", statement) and a.startswith("ok") and b.startswith("ok") and a.count("\t|") == b.count("\t|"):
         return "a deleted row may be joined to any that match"
-    if a.startswith(("err\t42703", "err\t42P01")) and a.split("\t")[:3] == b.split("\t")[:3] and "it cannot be referenced" in a + b:
+    if a.startswith(("err\t42703", "err\t42P01")) and a.split("\t")[:3] == b.split("\t")[:3] and ("cannot be referenced" in a + b or "(select " in statement and "Perhaps you meant" in b):
         return "a hint about a name that can't be used there"
     if a.startswith("err\t42803\tsubquery uses ungrouped column") and b.startswith("err\t42803"):
         return "other words for a column that isn't grouped"
-    if a.startswith("err\t42804\tUNION types") and "null" in statement and " values " in statement:
-        return "a null in VALUES can be of any type"
     head = lambda x: re.sub(r":character(?: varying)?\(\d+\)|:character varying(?=\t|$)|:bpchar", ":", x.split("\t|")[0])
     if re.search(r"\b(union|intersect|except)\b", statement) and head(a) == head(b) and (a.split("\t|")[1:] == b.split("\t|")[1:] or "order by" not in outermost(statement) and rows_sorted(a)[1:] == rows_sorted(b)[1:]):
         return "the length of a type if only one side of a UNION is left"
@@ -1418,8 +1451,8 @@ def main():
         reason = allowed(statement, a, b, said, "\n".join(script))
         if reason:
             skipped[reason] += 1
-            reads = reason in ("a mistake without its place", IN_PIECES) or statement.startswith("select") and "begin" not in "".join(script) and "@" not in "".join(script)
-            skip = not reads and (not a.startswith("err") or not b.startswith("err") or "begin" in "".join(script) or "@" in "".join(script))
+            reads = reason not in (USED_UP, THROWN_AWAY) and (reason in ("a mistake without its place", IN_PIECES) or statement.startswith("select") and "begin" not in "".join(script) and "@" not in "".join(script))
+            skip = reason in (USED_UP, THROWN_AWAY) or not reads and (not a.startswith("err") or not b.startswith("err") or "begin" in "".join(script) or "@" in "".join(script))
             continue
         skip = True
         wrong += 1

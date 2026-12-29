@@ -1,5 +1,5 @@
-/// Merging a query in a FROM into the one around it. As in Postgres, a lock on its rows then only takes those that the
-/// whole query gives, and not all that the inner one has.
+/// Merging a query in a FROM into the one around it, as Postgres does. Then a condition of either can find rows through an
+/// index, a join can look them up, and a lock only takes those that the whole query gives.
 namespace expr
 
 /// Whether each of its rows is one of what it reads, and it does nothing else with them.
@@ -8,27 +8,169 @@ fn Checked.is_plain(q: Checked) -> bool {
 }
 
 /// Whether it can be part of the query around it, which hasn't been asked to leave it alone.
-fn Inner.is_simple(x: Inner, s: sql.Select) -> bool {
-    if s.locks.len > 0 || s.with.len > 0 || !x.query.is_plain() { return false }
+fn Inner.is_simple(x: Inner, s: sql.Select) -> bool { s.locks.len == 0 && s.with.len == 0 && x.is_like_a_table() }
+
+fn Inner.is_like_a_table(x: Inner) -> bool {
+    if !x.query.is_plain() { return false }
     // An output that counts would be worked out for every use.
     for v in x.query.targets.values { if x.tree.value_inquires(v.node) { return false } }
     true
+}
+
+/// Whether one of its conditions counts, so that it matters how many rows come to it.
+fn Inner.sifts_by_asking(x: Inner) -> bool {
+    if x.query.filter is .Some(c) && x.tree.value_inquires(c.node) { return true }
+    if x.query.froms is .Some(f) { for part in f.parts { if part is .Join { on: .Some(on), .. } && x.tree.value_inquires(on.node) { return true } } }
+    false
 }
 
 /// More nodes than that aren't copied for one query: an output that's used twice in each of many queries, one in the
 /// other, would double every time.
 priv const MOST_COPIED: u64 = 4000
 
-/// Whether the query that makes this table can be merged into the one that reads it.
-pub fn Tree.can_merge(t: Tree, table: u32) -> bool {
+/// Where a condition on the rows of one table belongs, once they've been joined with others.
+@derive(Copy)
+pub enum Spot {
+    Where
+    /// The table's rows can be left out by this join, so only what's in its ON is about them.
+    On { part: u32 }
+    /// A full join. Its ON leaves no rows out.
+    Nowhere
+}
+
+pub fn Froms.spot_of(f: Froms, table: u32) -> Spot {
+    let now: u32 = 0
+    for i in 0..f.parts.len() { if f.parts[i] is .Table { at } && at == table { now = i.to_u32() } }
+    for i in 0..f.parts.len() {
+        let .Join { kind, left, right, .. } = f.parts[i] else { continue }
+        if left != now && right != now { continue }
+        match kind {
+            .Full => return .Nowhere
+            .Left if right == now => return .On { part: i.to_u32() }
+            .Right if left == now => return .On { part: i.to_u32() }
+            _ => now = i.to_u32()
+        }
+    }
+    .Where
+}
+
+/// Whether only plain joins have the table, so that what's in an ON may as well be in the WHERE.
+priv fn Froms.is_only_among_inner(f: Froms, table: u32) -> bool {
+    for i in 0..f.parts.len() { if f.parts[i] is .Join { kind, .. } && !(kind is .Inner) && f.tables[i].has(table) { return false } }
+    true
+}
+
+/// Whether the query that makes this table can be merged into the one that reads it, whose FROM is `around`.
+pub fn Tree.can_merge(t: Tree, table: u32, around: Froms) -> bool {
     let .Query { at } = t.origins[table] else { return false }
     let x = t.inner[at]
-    if !(x.query.froms is .Some(f) && f.may_merge) { return false }
-    let (inside, around) = (sizes_of(x.tree.all), sizes_of(t.all))
+    let .Some(f) = x.query.froms else { return false }
+    if !f.may_merge || !x.tree.rules.is_empty() || f.tops.is_empty() || !x.is_like_a_table() || around.count + f.count > MOST_SOURCES { return false }
+    // Rows that are to be locked are only locked once all else is settled.
+    let is_locked = false
+    for l in around.locks { is_locked = is_locked || l.at == table }
+    if !is_locked && x.sifts_by_asking() { return false }
+    if !t.stays_in_reach(x, f, around, table) { return false }
+    let (inside, outside) = (sizes_of(x.tree.all), sizes_of(t.all))
+    let can_miss = !(around.spot_of(table) is .Where)
     let copied: u64 = 0
-    for n in t.all.nodes { if n.kind is .Column { place, .. } && place.table == table { copied = copied.saturating_add(inside[x.query.targets.values[place.column].node].nodes) } }
+    for n in t.all.nodes {
+        let .Column { place, nulled } = n.kind else { continue }
+        if place.table != table { continue }
+        let value = x.query.targets.values[place.column].node
+        if can_miss && nulled && !x.tree.goes_with_row(value) && x.sure_column().is_none() { return false }
+        copied = copied.saturating_add(inside[value].nodes)
+    }
     // Whoever walks an expression calls itself for every level, and no statement may have more of them.
-    copied <= MOST_COPIED && deepest(inside) + deepest(around) <= sql.MAX_DEPTH
+    copied <= MOST_COPIED && deepest(inside) + deepest(outside) + 1 <= sql.MAX_DEPTH
+}
+
+/// Whether what the query is given of the rows beside it is there wherever its conditions go.
+priv fn Tree.stays_in_reach(t: Tree, x: Inner, f: Froms, around: Froms, table: u32) -> bool {
+    let given: Vec<u32> = []
+    for i in 0..x.tree.outers.len() {
+        let o = x.tree.outers[i]
+        if t.is_of_row(o.arg) || o.beside.is_some() { given.push((x.tree.params.len() + i).to_u32()) }
+    }
+    if !given.is_empty() {
+        let is_free = around.is_only_among_inner(table)
+        if x.tree.is_given_in_join(f, given, is_free) { return false }
+    }
+    match around.spot_of(table) {
+        .Where => true
+        .On { part } => {
+            for o in x.tree.outers { if !around.tables[part].covers(t.tables_read(o.arg)) || o.beside is .Some(b) && !around.tables[part].has(b) { return false } }
+            true
+        }
+        .Nowhere => given.is_empty() && x.query.filter.is_none()
+    }
+}
+
+/// Whether what's given is read by an ON that can't be part of the WHERE. If `is_free`, that of a plain join can, unless
+/// an outer join has that join on one of its sides.
+fn Tree.is_given_in_join(t: Tree, f: Froms, given: Vec<u32>, is_free: bool) -> bool {
+    for i in 0..f.parts.len() {
+        let .Join { kind, on: .Some(on), .. } = f.parts[i] else { continue }
+        if t.reads_any(on.node, given) && !(is_free && kind is .Inner && !f.is_beside_outer(i)) { return true }
+    }
+    false
+}
+
+/// Whether an outer join has this part on one of its sides.
+priv fn Froms.is_beside_outer(f: Froms, part: u64) -> bool {
+    for i in 0..f.parts.len() { if i != part && f.parts[i] is .Join { kind, .. } && !(kind is .Inner) && f.tables[i].covers(f.tables[part]) { return true } }
+    false
+}
+
+/// The nodes that an expression is made of.
+fn Tree.within(t: Tree, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = [id]
+    let at: u64 = 0
+    while at < out.len() {
+        let k = t.all.nodes[out[at]].kind
+        if k is .Let { value, .. } { out.push(value) }
+        out.append_move(arguments(t.all, k))
+        at += 1
+    }
+    out
+}
+
+priv fn Tree.tables_read(t: Tree, id: u32) -> TableSet {
+    let out = TableSet {}
+    for i in t.within(id) { if t.all.nodes[i].kind is .Column { place, .. } { out.add(place.table) } }
+    out
+}
+
+fn Tree.is_of_row(t: Tree, id: u32) -> bool { !t.tables_read(id).is_empty() }
+
+fn Tree.reads_any(t: Tree, id: u32, params: Vec<u32>) -> bool {
+    for i in t.within(id) { if t.all.nodes[i].kind is .Param { number } && params.contains(number) { return true } }
+    false
+}
+
+/// Whether an output is null for certain where a join leaves out the row, and with it all of its columns.
+priv fn Tree.goes_with_row(t: Tree, id: u32) -> bool {
+    match t.all.nodes[id].kind {
+        .Column { .. } => true
+        .Cast { arg, .. } | .Same { arg } | .Negate { arg } | .Not { arg } | .Collate { arg, .. } => t.goes_with_row(arg)
+        .Arith { left, right, .. } | .Compare { left, right, .. } | .Concat { left, right } => t.goes_with_row(left) || t.goes_with_row(right)
+        .Call { args, strict: true, .. } => {
+            for i in 0..args.len { if t.goes_with_row(item(t.all, args, i)) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// A column that none of its rows has a null in.
+priv fn Inner.sure_column(x: Inner) -> Option<Place> {
+    let .Some(f) = x.query.froms else { return .None }
+    for part in f.parts {
+        let .Table { at } = part else { continue }
+        if !(f.spot_of(at) is .Where) { continue }
+        for column in 0..x.tree.not_null[at].len() { if x.tree.not_null[at][column] { return .Some(Place { table: at, column: column.to_u32() }) } }
+    }
+    .None
 }
 
 /// How many levels an expression has, and how many nodes.
@@ -71,24 +213,62 @@ priv struct Move {
     orders: u32
     /// What it was given, as nodes of the tree around it.
     given: Vec<u32>
+    /// What stands for a slot of the tree around it.
+    fills: Vec<(u32, Fill)>
     /// What each slot became, the last one last. Every copy has slots of its own, or two in one expression would share them.
     slots: Vec<(Slotted, u32)>
+    /// What's copied is for where a join may have left out the row.
+    nulls: bool
 }
+
+@derive(Copy)
+priv enum Fill { Node { id: u32 }, Column { place: Place } }
 
 /// A slot of the other tree, or of the one around it.
 @derive(Copy, Eq)
 priv struct Slotted { slot: u32, is_own: bool }
 
-/// Merges the query that makes `table` into `c`, the query of this tree. No outer join may leave out its rows.
+/// Merges the query that makes `table` into `c`, the query of this tree, if `can_merge` says so.
 pub fn Tree.merge(mut t: Tree, table: u32, mut c: Checked) fails { Error } {
     let (.Query { at }, .Some(around)) = (t.origins[table], c.froms.clone()) else { return }
     let .Some(own) = t.inner[at].query.froms.clone() else { return }
-    t.spend(t.inner[at].tree.all.nodes.len() * std.mem.size_of<Node>())?
-    let given: Vec<u32> = []
-    for x in t.inner[at].tree.outers { given.push(x.arg) }
+    t.note_who_depends(table, t.origins.len().to_u32())
     let nobody = Inner { query: Checked.new(Targets.new()), tree: Tree.of(new_nodes(t.all.collations[0])), columns: [] }
-    let m = Move { from: std.mem.replace(mut t.inner[at], nobody), inner: t.inner.len().to_u32(), tables: t.origins.len().to_u32(), orders: t.orders.made.len().to_u32(), given, slots: [] }
-    t.note_who_depends(table, m.tables)
+    let m = t.move_in(std.mem.replace(mut t.inner[at], nobody))?
+    let spot = around.spot_of(table)
+    let more = around
+    if m.from.query.filter is .Some(f) {
+        let filter = t.carry_condition(mut m, f)?
+        match spot {
+            .On { part } => if more.parts[part] is .Join { kind, left, right, on } { more.parts[part] = .Join { kind, left, right, on: .Some(t.both(filter, on)) } }
+            _ => c.filter = .Some(t.both(filter, c.filter))
+        }
+    }
+    c.froms = .Some(t.merge_froms(mut m, more, own, table)?)
+    let can_miss = !(spot is .Where)
+    let sure = m.from.sure_column()
+    for i in 0..t.all.nodes.len() {
+        let .Column { place, nulled } = t.all.nodes[i].kind else { continue }
+        if place.table != table { continue }
+        let value = m.from.query.targets.values[place.column].node
+        m.nulls = can_miss && nulled
+        let made = t.carry(mut m, value, false)?
+        m.nulls = false
+        if can_miss && nulled && !m.from.tree.goes_with_row(value) && sure is .Some(p) { let _ = t.put_unless_missing(made, Place { table: m.tables + p.table, column: p.column }) }
+        // Its last node takes the column's place. If it stayed, the next merge would do its work twice.
+        if (try t.all.nodes.pop()) is .Ok(made) {
+            t.all.nodes[i].kind = made.kind
+            t.all.nodes[i].order = made.order
+        }
+    }
+}
+
+/// Takes in the tables, orders and queries of another tree, but none of its own expressions yet.
+fn Tree.move_in(mut t: Tree, move from: Inner) -> Move fails { Error } {
+    t.spend(from.tree.all.nodes.len() * std.mem.size_of<Node>())?
+    let given: Vec<u32> = []
+    for x in from.tree.outers { given.push(x.arg) }
+    let m = Move { from, inner: t.inner.len().to_u32(), tables: t.origins.len().to_u32(), orders: t.orders.made.len().to_u32(), given, fills: [], slots: [], nulls: false }
     for o in m.from.tree.orders.made { t.orders.made.push(o.clone()) }
     for n in m.from.tree.not_null { t.not_null.push(n.clone()) }
     for o in m.from.tree.origins { t.origins.push(if o is .Query { at: i } { .Query { at: m.inner + i } } else { o }) }
@@ -99,21 +279,7 @@ pub fn Tree.merge(mut t: Tree, table: u32, mut c: Checked) fails { Error } {
         }
         t.inner.push(x)
     }
-    if m.from.query.filter is .Some(f) {
-        let more = t.carry_bound(mut m, f)?
-        c.filter = .Some(if c.filter is .Some(old) { t.both(old, more) } else { more })
-    }
-    c.froms = .Some(t.merge_froms(mut m, around, own, table)?)
-    for i in 0..t.all.nodes.len() {
-        let .Column { place, .. } = t.all.nodes[i].kind else { continue }
-        if place.table != table { continue }
-        let _ = t.carry(mut m, m.from.query.targets.values[place.column].node, false)?
-        // Its last node takes the column's place. If it stayed, the next merge would do its work twice.
-        if (try t.all.nodes.pop()) is .Ok(made) {
-            t.all.nodes[i].kind = made.kind
-            t.all.nodes[i].order = made.order
-        }
-    }
+    m
 }
 
 /// What reads a column of `table` may read no column afterwards. It still has to wait for the tables that replace it.
@@ -137,7 +303,19 @@ priv fn Tree.reads(t: Tree, id: u32, table: u32) -> bool {
     false
 }
 
-priv fn Tree.both(mut t: Tree, a: Bound, b: Bound) -> Bound {
+/// The value of an output, or null where a join left out the row that has it.
+priv fn Tree.put_unless_missing(mut t: Tree, value: u32, sure: Place) -> u32 {
+    let n = t.all.nodes[value]
+    let column = put(mut t.all, Node { kind: .Column { place: sure, nulled: true }, of: .None, start: n.start })
+    let is_missing = put(mut t.all, Node { kind: .IsNull { arg: column, negated: false }, of: .Some(.Bool), start: n.start })
+    let nothing = put_const(mut t.all, .Null, n.of, n.start)
+    let whens = put_ids(mut t.all, [is_missing, nothing])
+    put(mut t.all, Node { kind: .Case { whens, otherwise: value }, ..n })
+}
+
+/// Conditions of a merged query, and those that come after them.
+fn Tree.both(mut t: Tree, a: Bound, after: Option<Bound>) -> Bound {
+    let .Some(b) = after else { return a }
     let args = put_ids(mut t.all, [a.node, b.node])
     Bound { node: put(mut t.all, Node { kind: .And { args }, of: .Some(.Bool), start: t.all.nodes[a.node].start }), ..a }
 }
@@ -159,13 +337,13 @@ priv fn Tree.merge_froms(mut t: Tree, mut m: Move, around: Froms, own: Froms, ta
 }
 
 /// What it reads, as one part.
-priv fn Tree.add_parts(mut t: Tree, mut m: Move, own: Froms, mut out: Froms) -> u32 fails { Error } {
+fn Tree.add_parts(mut t: Tree, mut m: Move, own: Froms, mut out: Froms) -> u32 fails { Error } {
     let places: Vec<u32> = []
     for part in own.parts {
         places.push(match part {
             .Table { at } => out.add(.Table { at: m.tables + at }, [m.tables + at])
             .Join { kind, left, right, on } => {
-                let condition: Option<Bound> = if on is .Some(x) { .Some(t.carry_bound(mut m, x)?) } else { .None }
+                let condition: Option<Bound> = if on is .Some(x) { .Some(t.carry_condition(mut m, x)?) } else { .None }
                 out.add_join(kind, places[left], places[right], condition)
             }
         })
@@ -183,14 +361,91 @@ priv fn Froms.add_join(mut f: Froms, kind: sql.JoinKind, left: u32, right: u32, 
     (f.parts.len() - 1).to_u32()
 }
 
+// ---- rules about rows ----
+
+/// A condition on the rows of one table, which is the only one of its tree, and whether one of those like it is enough.
+pub struct Ruling { pub tree: Tree, pub x: Bound, pub permissive: bool }
+
+/// What has to hold of a row: all that are strict, and one of the others. If there's none of those, nothing is let through.
+priv fn Tree.ruled_by(mut t: Tree, table: u32, move all: Vec<Ruling>) -> Bound fails { Error } {
+    let (strict, others): (Vec<u32>, Vec<u32>) = ([], [])
+    for r in move all {
+        let is_enough = r.permissive
+        let node = t.take_ruling(table, move r)?
+        if is_enough { others.push(node) } else { strict.push(node) }
+    }
+    strict.push(if others.is_empty() { put_const(mut t.all, .Bool(false), .Some(.Bool), 0) } else { t.joined(others, false) })
+    Bound { node: t.joined(strict, true), of: .Some(.Bool), typmod: types.NO_TYPMOD, has_aggregates: false }
+}
+
+priv fn Tree.joined(mut t: Tree, all: [u32], every: bool) -> u32 {
+    if all.len == 1 { return all[0] }
+    let args = put_ids(mut t.all, all)
+    put(mut t.all, Node { kind: if every { .And { args } } else { .Or { args } }, of: .Some(.Bool), start: 0 })
+}
+
+priv fn Tree.take_ruling(mut t: Tree, table: u32, move r: Ruling) -> u32 fails { Error } {
+    let node = r.x.node
+    let m = Move { from: Inner { query: Checked.new(Targets.new()), tree: r.tree, columns: [] }, inner: t.inner.len().to_u32(), tables: table, orders: t.orders.made.len().to_u32(), given: [], fills: [], slots: [], nulls: false }
+    for o in m.from.tree.orders.made { t.orders.made.push(o.clone()) }
+    t.carry(mut m, node, false)?
+}
+
+/// Lets a query see only some rows of one of its tables, each group being the rules for one command. Do this once nothing
+/// more is merged into it.
+pub fn Tree.add_rule(mut t: Tree, table: u32, move groups: Vec<Vec<Ruling>>) fails { Error } {
+    let parts: Vec<u32> = []
+    for all in move groups { parts.push(t.ruled_by(table, move all)?.node) }
+    let node = t.joined(parts, true)
+    t.all.rules.insert(node)
+    t.rules.push((table, Bound { node, of: .Some(.Bool), typmod: types.NO_TYPMOD, has_aggregates: false }))
+}
+
+pub fn Tree.rule_of(t: Tree, table: u32) -> Option<Bound> {
+    for (at, x) in t.rules { if at == table { return .Some(x) } }
+    .None
+}
+
+/// A condition on the rows of a table, with its rule before it.
+pub fn Tree.with_rule(mut t: Tree, table: u32, filter: Option<Bound>) -> Option<Bound> { if t.rule_of(table) is .Some(rule) { .Some(t.both(rule, filter)) } else { filter } }
+
+/// Whether one of these lets a row through.
+pub fn any_of(move all: Vec<Ruling>) -> Option<(Tree, Bound)> fails { Error } {
+    let out: Option<(Tree, Bound)> = .None
+    for r in move all {
+        out = match std.mem.take(mut out) {
+            .None => .Some((r.tree, r.x))
+            .Some((tree, x)) => {
+                let t = tree
+                let node = t.take_ruling(0, move r)?
+                let whole = Bound { node: t.joined([x.node, node], false), ..x }
+                .Some((t, whole))
+            }
+        }
+    }
+    out
+}
+
 // ---- nodes ----
 
-priv fn Tree.carry_bound(mut t: Tree, mut m: Move, x: Bound) -> Bound fails { Error } { Bound { node: t.carry(mut m, x.node, false)?, ..x } }
+fn Tree.carry_condition(mut t: Tree, mut m: Move, x: Bound) -> Bound fails { Error } {
+    let node = t.carry(mut m, x.node, false)?
+    // One that merging made of several is taken apart by its parts.
+    if m.from.tree.all.ahead.contains(x.node) {
+        let args = put_ids(mut t.all, [node])
+        node = put(mut t.all, Node { kind: .And { args }, ..t.all.nodes[node] })
+    }
+    t.all.ahead.insert(node)
+    Bound { node, ..x }
+}
 
 /// Copies a node with all that's under it, from the other tree or with `is_own` from this one.
-priv fn Tree.carry(mut t: Tree, mut m: Move, id: u32, is_own: bool) -> u32 fails { Error } {
+fn Tree.carry(mut t: Tree, mut m: Move, id: u32, is_own: bool) -> u32 fails { Error } {
     t.spend(std.mem.size_of<Node>())?
     let n = if is_own { t.all.nodes[id] } else { m.from.tree.all.nodes[id] }
+    if is_own && n.kind is .Slot { slot, .. } {
+        for (own, by) in m.fills { if own == slot { return match by { .Node { id: made } => made, .Column { place } => put(mut t.all, Node { kind: .Column { place, nulled: false }, ..n }) } } }
+    }
     if !is_own && n.kind is .Param { number } && number.to_u64() >= t.params.len() { return t.carry(mut m, m.given[number.to_u64() - t.params.len()], true)? }
     if n.kind is .Let { slot, value, body } {
         let v = t.carry(mut m, value, is_own)?
@@ -210,7 +465,9 @@ priv fn Tree.carry(mut t: Tree, mut m: Move, id: u32, is_own: bool) -> u32 fails
     let ids = if is_own { arguments(t.all, n.kind) } else { arguments(m.from.tree.all, n.kind) }
     for i in 0..ids.len() { ids[i] = t.carry(mut m, ids[i], is_own)? }
     let kind = with_arguments(mut t.all, t.moved_leaf(m, n.kind, is_own)?, ids)
-    put(mut t.all, Node { kind, ..t.moved(m, n, is_own) })
+    let made = put(mut t.all, Node { kind, ..t.moved(m, n, is_own) })
+    if !is_own && m.from.tree.all.ahead.contains(id) { t.all.ahead.insert(made) }
+    made
 }
 
 priv fn Tree.new_slot(mut t: Tree, mut m: Move, slot: u32, is_own: bool) -> u32 {
@@ -240,7 +497,7 @@ priv fn Tree.moved_leaf(mut t: Tree, m: Move, k: Kind, is_own: bool) -> Kind fai
             t.all.consts.push(v)
             .Const((t.all.consts.len() - 1).to_u32())
         }
-        .Column { place, nulled } if !is_own => .Column { place: Place { table: m.tables + place.table, column: place.column }, nulled }
+        .Column { place, nulled } if !is_own => .Column { place: Place { table: m.tables + place.table, column: place.column }, nulled: nulled || m.nulls }
         .Query { at, args, gives, inquires } if !is_own => .Query { at: m.inner + at, args, gives, inquires }
         .Collate { arg, collation } if !is_own => .Collate { arg, collation: collation_id(mut t.all, m.from.tree.all.collations[collation]) }
         _ => k

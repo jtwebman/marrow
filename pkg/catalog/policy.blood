@@ -1,0 +1,293 @@
+/// The rules of CREATE POLICY, which say which rows of a table a role sees and changes. They're part of its definition.
+namespace catalog
+
+priv const PG_POLICY: u32 = 3256
+
+@derive(Eq)
+pub struct Policy {
+    pub id: u32
+    pub name: str
+    /// Whether a row needs one of the rules like this, or all of them.
+    pub permissive: bool
+    pub command: sql.PolicyFor
+    /// As they were given, or only `EVERYONE`.
+    pub roles: Vec<u32>
+    /// Which rows are there for the command.
+    pub using: Option<Written> = .None
+    /// Which rows it may leave behind.
+    pub check: Option<Written> = .None
+}
+
+fn Policy.conditions(p: Policy) -> Vec<Written> {
+    let out: Vec<Written> = []
+    if p.using is .Some(w) { out.push(w.clone()) }
+    if p.check is .Some(w) { out.push(w.clone()) }
+    out
+}
+
+fn Policy.weight(p: Policy) -> u64 {
+    let sum = std.mem.size_of<Policy>() + p.name.len() + 4 * p.roles.len()
+    for w in p.conditions() { sum += w.weight() }
+    sum
+}
+
+fn Table.policy_named(t: Table, name: str) -> Option<u64> {
+    for i in 0..t.policies.len() { if t.policies[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn no_policy(name: str, table: str) -> expr.Error { refused("42704", "policy \"$name\" for table \"$table\" does not exist") }
+
+/// What says whether a policy lets a row through: only if the answer is true. Its inputs are the table's columns.
+fn Table.policy_in(t: Table, w: Written, env: types.Env, spells: bool) -> Checked fails { expr.Error } {
+    let ast = w.parse(if spells { env.most / 2 } else { env.most })?
+    let known = w.names_in(ast, env)?
+    let b = expr.Binder.new(ast, expr.Scope { tables: [t.named(.None)] }, expr.Params.none(), known)
+    if spells { b.keep_spelling() }
+    let x = b.condition(expression_in(ast)?, .Policy)?
+    Checked { tree: (move b).finish()?, x }
+}
+
+fn Table.policy_name(t: Table, id: u32) -> str fails { expr.Error } {
+    for p in t.policies { if p.id == id { return p.name.clone() } }
+    fail damaged("policy $id is missing")
+}
+
+/// Whether a policy uses any of these columns.
+fn Table.uses_any(t: Table, p: Policy, columns: [u32]) -> bool fails { expr.Error } {
+    for w in p.conditions() { if t.columns_in(w)?.any({ c => columns.contains(c) }) { return true } }
+    false
+}
+
+/// The policies that use a column.
+fn Table.policies_on(t: Table, column: u32) -> Vec<u64> fails { expr.Error } {
+    let out: Vec<u64> = []
+    for i in 0..t.policies.len() { for w in t.policies[i].conditions() { if t.columns_in(w)?.contains(column) && !out.contains(i) { out.push(i) } } }
+    out
+}
+
+// ---- rows ----
+
+priv const COMMANDS: [sql.PolicyFor; 5] = [.All, .Select, .Insert, .Update, .Delete]
+
+priv fn policy_key(table: u32, policy: u32) -> Vec<u8> {
+    let out = table_prefix(table)
+    out.push(5)
+    out.push_u32_be(policy)
+    out
+}
+
+fn Table.policy_row(t: Table, p: Policy) -> Put {
+    let command: i16 = 0
+    let all: [sql.PolicyFor] = COMMANDS
+    for i in 0..all.len() { if all[i] == p.command { command = i.to_i16() } }
+    let values: Vec<types.Value> = [text(p.name), .Bool(p.permissive), .Int2(command), text(places_text(p.roles))]
+    push_written(mut values, p.using)
+    values.push(names_text(p.using))
+    push_written(mut values, p.check)
+    values.push(names_text(p.check))
+    Put { key: policy_key(t.id, p.id), part: .Policy, values, is_new: true }
+}
+
+/// What the table's policies need: they say so for roles, and `type_need_rows` for types.
+fn Table.policy_need_rows(t: Table) -> Vec<Put> {
+    let roles: Vec<u32> = []
+    for p in t.policies { for r in p.roles { if r != EVERYONE && !roles.contains(r) { roles.push(r) } } }
+    roles.map { r => need_row(r, t.id, 0, .Policy) }
+}
+
+priv fn policy_from(x: Item) -> Policy fails { expr.Error } {
+    let all: [sql.PolicyFor] = COMMANDS
+    let command = x.small(2)
+    if command < 0 || command.to_u64() >= all.len() { fail damaged("a policy for an unknown command") }
+    if x.key.len() != 10 { fail damaged("a row with half a key") }
+    let roles = places_in(x.text(3), std.u32.MAX.to_u64())?
+    if roles.is_empty() { fail damaged("a policy for nobody") }
+    Policy { id: std.bytes.load_u32_be(x.key, 6), name: x.text(0), permissive: x.flag(1), command: all[command.to_u64()], roles, using: x.written(4, 9), check: x.written(10, 15) }
+}
+
+// ---- the statements ----
+
+/// Refuses conditions that a command has no use for.
+priv fn check_parts(command: sql.PolicyFor, given: sql.Policy, is_new: bool) fails { expr.Error } {
+    match command {
+        .Insert => if given.using.is_some() { fail refused("42601", "only WITH CHECK expression allowed for INSERT") }
+        .Select | .Delete => if given.check.is_some() { fail refused("42601", if is_new { "WITH CHECK cannot be applied to SELECT or DELETE" } else { "only USING expression allowed for SELECT, DELETE" }) }
+        _ => ()
+    }
+}
+
+/// The roles by number, or only `EVERYONE`.
+priv fn Change.policy_roles(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, ast: sql.Ast, list: sql.List<sql.Role>, x: Session) -> Vec<u32> fails { store.Stop, expr.Error } {
+    if list.len == 0 { return [EVERYONE] }
+    let out: Vec<u32> = []
+    for i in 0..list.len {
+        if !(ast.role(ast.item(list, i)) is .Public) {
+            out.push(c.role_meant(s, mut w, v, ast, ast.role(ast.item(list, i)), x)?.id)
+            continue
+        }
+        if list.len > 1 { c.notices.push(Notice { code: "22023", message: "ignoring specified roles other than PUBLIC", hint: "All roles are members of the PUBLIC role.", warning: true }) }
+        return [EVERYONE]
+    }
+    out
+}
+
+/// The table that a policy is on, held alone. Nothing if everything has to be looked up again.
+priv fn Change.policy_table(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, on: sql.Id<sql.From>, x: Session) -> Option<Table> fails { store.Stop, expr.Error } {
+    let n = name_of(ast, on, x, true)?
+    let (id, schema) = c.table_for(s, mut w, v, x, n, "\"${n.name}\" is not a table")?
+    c.must_own(s, mut w, v, id, "table", n.name)?
+    c.hold_table(s, mut w, mut t, v, id, schema)?
+}
+
+/// Types whose words name an object, which may get another name later.
+priv const NAMERS: [str; 9] = ["regclass", "regtype", "regnamespace", "regproc", "regprocedure", "regoper", "regoperator", "regrole", "regcollation"]
+
+/// Checks a policy's condition and keeps its words.
+priv fn condition_for(ast: sql.Ast, t: Table, given: Option<sql.Condition>, env: types.Env) -> Option<Written> fails { expr.Error } {
+    let .Some(c) = given else { return .None }
+    let b = expr.Binder.new(ast, expr.Scope { tables: [t.named(.None)] }, expr.Params.none(), env)
+    let _ = b.condition(c.of, .Policy)?
+    let _ = (move b).finish()?
+    let w = Written { text: ast.text(c.source).trim(), now: env.now, zone: env.zone.name.clone(), order: env.order }
+    w.learn_names(env)?
+    if !w.sequences.is_empty() { fail unsupported("policies that use sequences", 0) }
+    for (_, name) in w.parse()?.type_names() { if NAMERS.contains(name) { fail unsupported("policies that name an object as $name", 0) } }
+    .Some(w)
+}
+
+/// Both conditions, for a table that's held. Nothing if it takes more memory first.
+priv fn Change.conditions_for(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, on: Table, given: sql.Policy, x: Session, mut env: types.Env) -> Option<(Option<Written>, Option<Written>)> fails { store.Stop, expr.Error } {
+    let who = x.clone()
+    if !c.know_names(s, mut w, mut t, v, ast, x, mut who)? { return .None }
+    c.hold_enums(s, mut t, on)?
+    if c.stale { return .None }
+    know_enums(mut who.env, on)
+    c.reader.show_enums(s, mut w, v, x, mut who.env.enums)?
+    who.env.most = c.most
+    env = who.env.clone()
+    c.take_room(s)?
+    let got: Result<(Option<Written>, Option<Written>), expr.Error> = try { (condition_for(ast, on, given.using, who.env)?, condition_for(ast, on, given.check, who.env)?) }
+    s.give_memory(c.most)
+    if got is .Err(e) && e.code == "53200" {
+        c.ask_for_more()
+        return .None
+    }
+    .Some(got?)
+}
+
+fn Change.plan_create_policy(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, given: sql.Policy, x: Session) fails { store.Stop, expr.Error } {
+    check_parts(given.command, given, true)?
+    let roles = c.policy_roles(s, mut w, v, ast, given.roles, x)?
+    let .Some(old) = c.policy_table(s, mut w, mut t, v, ast, given.table, x)? else { return }
+    for id in roles { if id != EVERYONE { c.hold_role(s, mut w, mut t, v, x, id)? } }
+    if c.stale { return }
+    let env = x.env.clone()
+    let .Some((using, check)) = c.conditions_for(s, mut w, mut t, v, ast, old, given, x, mut env)? else { return }
+    let name = ast.text(given.name).to_owned()
+    if old.policy_named(name).is_some() { fail refused("42710", "policy \"$name\" for table \"${old.name}\" already exists") }
+    let new = old.clone()
+    new.policies.push(Policy { id: c.id(s, 1)?, name, permissive: given.permissive, command: given.command, roles, using, check })
+    c.put_policies(s, old, mut new, env)?
+}
+
+fn Change.plan_alter_policy(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, given: sql.Policy, x: Session) fails { store.Stop, expr.Error } {
+    let roles = c.policy_roles(s, mut w, v, ast, given.roles, x)?
+    let .Some(old) = c.policy_table(s, mut w, mut t, v, ast, given.table, x)? else { return }
+    for id in roles { if id != EVERYONE { c.hold_role(s, mut w, mut t, v, x, id)? } }
+    if c.stale { return }
+    let env = x.env.clone()
+    let .Some((using, check)) = c.conditions_for(s, mut w, mut t, v, ast, old, given, x, mut env)? else { return }
+    let name = ast.text(given.name).to_owned()
+    let i = old.policy_named(name) ?? fail no_policy(name, old.name)
+    check_parts(old.policies[i].command, given, false)?
+    let new = old.clone()
+    if given.roles.len > 0 { new.policies[i].roles = roles }
+    if using.is_some() { new.policies[i].using = using }
+    if check.is_some() { new.policies[i].check = check }
+    c.put_policies(s, old, mut new, env)?
+}
+
+fn Change.plan_drop_policy(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, name: str, on: sql.Id<sql.From>, if_exists: bool, x: Session) fails { store.Stop, expr.Error } {
+    if if_exists {
+        let n = name_of(ast, on, x, false)?
+        match look_up(mut c.reader, s, mut w, v, x, n)? {
+            .NoSchema => return c.note("00000", "schema \"${n.schema ?? ""}\" does not exist, skipping", "")
+            .Nothing => return c.note("00000", "relation \"${n.name}\" does not exist, skipping", "")
+            // Without the policy there's nothing to refuse either.
+            .Table { id, schema, .. } => {
+                let there = c.reader.kept_table(s, mut w, v, id, schema)? ?? fail damaged("table $id has a name and nothing else")
+                if there.policy_named(name).is_none() { return c.note("00000", "policy \"$name\" for relation \"${there.name}\" does not exist, skipping", "") }
+            }
+            _ => ()
+        }
+    }
+    let n = name_of(ast, on, x, false)?
+    let (id, schema) = c.table_for(s, mut w, v, x, n, "\"${n.name}\" is not a table")?
+    let there = c.reader.kept_table(s, mut w, v, id, schema)? ?? fail damaged("table $id has a name and nothing else")
+    if there.policy_named(name).is_none() { fail no_policy(name, there.name) }
+    c.must_own(s, mut w, v, id, "relation", n.name)?
+    let .Some(old) = c.hold_table(s, mut w, mut t, v, id, schema)? else { return }
+    let i = old.policy_named(name) ?? fail no_policy(name, old.name)
+    let gone = old.policies[i].id
+    c.forget_object(s, mut w, v, gone)?
+    let new = old.clone()
+    new.policies = new.policies.filter { p => p.id != gone }
+    c.put_policies(s, old, mut new, x.env)?
+}
+
+priv fn Change.put_policies(mut c: Change, s: store.Store, old: Table, mut new: Table, env: types.Env) fails { store.Stop, expr.Error } {
+    new.stamp = c.id(s, 0)?
+    new.take_enums(env)?
+    new.date_expressions(new.stamp)
+    c.put_in_place(old, new, [])?
+}
+
+fn Table.rename_policy(mut t: Table, from: str, to: str) fails { expr.Error } {
+    if t.policy_named(to).is_some() { fail refused("42710", "policy \"$to\" for table \"${t.name}\" already exists") }
+    let i = t.policy_named(from) ?? fail no_policy(from, t.name)
+    t.policies[i].name = to.clone()
+}
+
+// ---- roles that go ----
+
+/// The policies that are for a role: each table that has some, and their places.
+fn Change.policies_for(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, role: u32) -> Vec<(Table, Vec<u64>)> fails { store.Stop, expr.Error } {
+    let out: Vec<(Table, Vec<u64>)> = []
+    for (id, _, need) in c.reader.needs(s, mut w, v, role)? {
+        if !(need is .Policy) { continue }
+        let t = c.user_table(s, mut w, v, id)?
+        let places: Vec<u64> = []
+        for i in 0..t.policies.len() { if t.policies[i].roles.contains(role) { places.push(i) } }
+        out.push((t, places))
+    }
+    out
+}
+
+/// DROP OWNED: leaves these roles out of all policies, and drops those that are for nobody then. `gone` are the tables that go anyway.
+fn Change.leave_policies(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, roles: [u32], gone: [u32], x: Session) fails { store.Stop, expr.Error } {
+    let tables: Vec<(u32, str)> = []
+    for role in roles {
+        for (on, places) in c.policies_for(s, mut w, v, role)? {
+            if gone.contains(on.id) { continue }
+            if !c.is_mine(s, mut w, v, on.id)? {
+                let who = c.reader.name_of_role_at(s, mut w, v, x, role)?
+                for i in places { c.notices.push(Notice { code: "01006", message: "role \"$who\" could not be removed from policy \"${on.policies[i].name}\" for table \"${on.name}\"", warning: true }) }
+                continue
+            }
+            c.lock(s, mut t, on.id, .Alone)?
+            if !tables.any({ y => y.0 == on.id }) { tables.push((on.id, on.schema.clone())) }
+        }
+    }
+    if c.stale { return }
+    for (id, schema) in tables {
+        for p in c.user_table(s, mut w, v, id)?.policies { if p.roles.all({ r => roles.contains(r) }) { c.forget_object(s, mut w, v, p.id)? } }
+        c.tasks.push(.LeavePolicies { id, schema: schema.clone(), roles: roles.to_vec() })
+    }
+}
+
+fn Table.without_roles(mut t: Table, roles: [u32]) {
+    for i in 0..t.policies.len() { t.policies[i].roles = t.policies[i].roles.filter { r => !roles.contains(r) } }
+    t.policies = t.policies.filter { p => !p.roles.is_empty() }
+    t.keep_used_enums()
+}

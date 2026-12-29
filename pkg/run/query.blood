@@ -36,6 +36,8 @@ pub struct Query {
     /// If it locks rows, all outputs are late ones, and its rows have the columns that those and the locking need.
     locking: Option<Box<Locking>>
     sort: Vec<SortKey>
+    /// Whether its steps give the rows in that order already, unless they say otherwise at work.
+    sorts_if_told: bool
     /// For DISTINCT: how many of the sort's keys rows are told apart by. Only the first of those that share them counts.
     shared: u64
     limit: Option<expr.Program>
@@ -52,7 +54,7 @@ pub struct Query {
 }
 
 fn Query.empty() -> Query {
-    Query { outputs: [], params: [], warnings: [], source: .Nothing, path: whole_table(), filter: .None, totals: .None, having: .None, values: [], late: [], locking: .None, sort: [], shared: 0, limit: .None, offset: .None, asks: [], own: [], shelves: [], returned: .None, conflict: .None }
+    Query { outputs: [], params: [], warnings: [], source: .Nothing, path: whole_table(), filter: .None, totals: .None, having: .None, values: [], late: [], locking: .None, sort: [], sorts_if_told: false, shared: 0, limit: .None, offset: .None, asks: [], own: [], shelves: [], returned: .None, conflict: .None }
 }
 
 /// Adds an INSERT's RETURNING and ON CONFLICT.
@@ -163,13 +165,11 @@ fn shelves_of(mut t: expr.Tree, set: Setting) -> (Vec<Shelved>, Vec<(u32, Handed
 
 /// The same without what it asks. In the order in which Postgres works out what's constant, since that can fail.
 priv fn compile_alone(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Query fails { expr.Error } {
-    if c.froms is .Some(f) && !f.locks.is_empty() {
-        let whole = c.clone()
-        merge_locked(mut whole, mut t, set)?
-        if whole.froms is .Some(all) && locks_tables(all, t) { return compile_locking(whole, all.clone(), mut t, set)? }
-        return compile_reading(whole, mut t, set)?
-    }
-    compile_reading(c, mut t, set)?
+    let whole = c.clone()
+    merge_queries(mut whole, mut t, set)?
+    if whole.froms is .Some(f) { set.rule_tables(mut t, f)? }
+    if whole.froms is .Some(f) && locks_tables(f, t) { return compile_locking(whole, f.clone(), mut t, set)? }
+    compile_reading(whole, mut t, set)?
 }
 
 /// The same for one that locks no rows itself.
@@ -203,9 +203,11 @@ priv fn compile_reading(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Quer
     for k in c.sort { q.sort.push(SortKey { by: if k.at is .Some(at) { .Output { at } } else { .Value { program: t.compile(k.value, .Value)? } }, order: k.order, text: t.text_order(k.value)? }) }
     q.shared = c.shared
     let froms: expr.Froms = if c.froms is .Some(f) { f.clone() } else { expr.Froms.new() }
-    let only: Option<Only> = if c.groups.is_none() { set.only_table(t, froms) } else { .None }
-    let is_plain = only.is_some() || c.groups.is_none() && froms.tops.is_empty()
-    if is_plain && c.filter is .Some(f) { q.filter = .Some(t.compile(f, .Filter)?) }
+    let only: Option<Only> = if c.groups.is_none() { set.only_table(t, froms)? } else { .None }
+    let is_joined = c.filter is .Some(f) && !t.probes(f, froms, false).is_empty()
+    let is_plain = only.is_some() && !is_joined || c.groups.is_none() && froms.tops.is_empty()
+    let filter = if only is .Some(x) { t.with_rule(x.at, c.filter) } else { c.filter }
+    if is_plain && filter is .Some(f) { q.filter = .Some(t.compile(f, .Filter)?) }
     if c.having is .Some(h) { q.having = .Some(t.compile(h, .Filter)?) }
     if c.offset is .Some(o) { q.offset = .Some(t.compile(o, .Value)?) }
     if c.limit is .Some(l) { q.limit = .Some(t.compile(l, .Value)?) }
@@ -229,13 +231,13 @@ priv fn compile_reading(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Quer
     if !is_plain {
         let (steps, gives_order) = steps_of(mut t, move froms, c.filter, set, q.columns(), if want.is_limited { want.sort } else { [] })?
         q.read_steps(Steps.of(move steps, mut t, set)?)
-        if gives_order { q.sort = [] }
+        q.take_order(gives_order)
         return q
     }
     let .Some(x) = only else { return q }
     t.spend(x.shape.weight())?
     q.source = .Table { shape: x.shape.clone() }
-    let (path, gives_order, spent) = path_for(t, c.filter, x.shape, x.at, want, set.blind)?
+    let (path, gives_order, spent) = path_for(t, filter, x.shape, x.at, want, set.blind)?
     t.spent = spent
     q.path = path
     if gives_order && want.sort.len() > 0 {
@@ -247,13 +249,27 @@ priv fn compile_reading(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Quer
     q
 }
 
+/// What's left to sort if its steps give their rows in this order.
+fn Query.take_order(mut q: Query, order: Order) {
+    match order {
+        .Lost => ()
+        .Kept => {
+            q.sort = []
+            q.shared = 0
+        }
+        // What asks for something each time does so in the order of sorted rows.
+        .Likely => q.sorts_if_told = q.locking.is_some() || !q.values.any({ p => p.inquires() })
+    }
+}
+
 /// The one table that a query reads, and its place in the scope.
 priv struct Only { at: u32, shape: Shape }
 
-priv fn Setting.only_table(set: Setting, t: expr.Tree, f: expr.Froms) -> Option<Only> {
+priv fn Setting.only_table(set: Setting, t: expr.Tree, f: expr.Froms) -> Option<Only> fails { expr.Error } {
     if f.tops.len() != 1 { return .None }
     let .Table { at } = f.parts[f.tops[0]] else { return .None }
     let .Some(shape) = set.shape(t.origins[at]) else { return .None }
+    set.must_be_ruled(t, at)?
     .Some(Only { at, shape })
 }
 
