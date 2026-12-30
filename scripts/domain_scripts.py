@@ -926,6 +926,15 @@ def script(r):
         if r.random() < 0.5:
             return ["select %s" % r.choice(["%s::%s", "(%s::text)::%s", "cast(%s as %s)", "(%s::varchar)::%s"]) % (x, to)]
         name = "c%d" % r.randint(1, 10 ** 6)
+        if many and r.random() < 0.3:
+            # It keeps the domain's rules below a name of its own.
+            return ["create domain %s as %s[]" % (name, d), *["select %s" % q % (x, name) for q in ("%s::%s", "(%s::text)::%s")], "prepare %s as select $1::%s" % (name, name), "execute %s(%s)" % (name, x), "drop domain %s" % name]
+        if r.random() < 0.4:
+            # Beside its own cast, before it or after it, and again once the plan is made anew.
+            pair = ["$1", "$1::%s" % to]
+            r.shuffle(pair)
+            how = r.choice(["coalesce(%s, %s)", "nullif(%s, %s)", "greatest(%s, %s)", "case when 1 < 2 then %s else %s end", "%s = %s", "%s, %s", "%s is null or %s is null"]) % tuple(pair)
+            return ["create table %s (n int)" % name, "insert into %s values (1)" % name, "prepare %s as select %s, n = $2 from %s" % (name, how, name), "execute %s(%s, 1)" % (name, x), "alter table %s alter n type bigint" % name, "execute %s(%s, 1)" % (name, x), "execute %s(null, 1)" % name, "deallocate %s" % name, "drop table %s" % name]
         how = r.choice(["$1::%s", "$1::%s, $1::%s" % (to.replace("%", "%%"), "%s"), "array[$1]::%s[]" if not many else "$1::%s", "($1::text)::%s"]) % to
         return ["prepare %s as select %s" % (name, how), "execute %s(%s)" % (name, x)]
 
