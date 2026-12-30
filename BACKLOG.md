@@ -1323,13 +1323,14 @@ After step 6. No benchmarks and no connection tests before it.
 - done when: one damaged page costs only its own rows and room, and cleaning goes on with everything else.
 
 ### S2-8j `Store.trace` that knows the transaction's own changes
-- status: todo (after 0.2.0)
+- status: done
 - deps: S6-7
 - `Store.trace` finds where a row went since a snapshot, and passes over the caller's own changes. So a statement mustn't ask it about a row that its transaction has changed itself before: it would get the row as it was before that. Three places got that wrong before 0.2.0: `UPDATE` and `DELETE`, `MERGE`, and `SELECT .. FOR UPDATE`. Now each of them makes sure of it, some by a check and some because it can't happen.
 - done when: the caller tells its transaction, and trace gives the newest version if that's the transaction's own from an earlier step; no caller has to know; and a test for each kind of statement that comes to such a row fails if trace doesn't do it.
+- note: `trace` takes a `View`, with the caller's transaction in it. The three callers still don't look again when someone only holds the row, because there's nothing new to see, so no statement gets to `trace` with a row that it changed itself. To see that they needn't know, those checks were taken out once: `foreign_tests` (`UPDATE`, `DELETE`, `MERGE`) and `apps/sql_diff/lock_tests` (`FOR UPDATE`) then pass, and fail with the old `trace`. The model in `trail_tests.blood` has it for good.
 
 ### S2-8l An update sees that a unique key is held before it changes the row
-- status: todo
+- status: doing
 - deps: S2-8j
 - do: whoever changes or deletes a row waits for those who keep one of its other unique keys only when it comes to that index, after it has changed the row. If the one it waits for then wants the row too, that one gets `40P01`, where Postgres lets it go on and the other one waits or fails. It takes a second unique column (`homes (id primary key, code unique)`) and one of these: `FOR KEY SHARE` by hand beside a change of `code`; or a new child whose foreign key refers to `code`, beside a delete of the parent or a change of `code`. Foreign keys to the primary key are right (`pkg/marrow/overtake_tests.blood`). Perhaps as Postgres does: a foreign key's check keeps the row too, and an update takes `.Update` when a unique value really changes, not just because its column is set (ORMs set them all). First of the tasks about locks.
 - done when: the test has the foreign key to `code` and `FOR KEY SHARE` with each of its changes, whoever holds the row goes on in all of them, the pairs beside stock show nothing new, and updates that change no key are as fast as before.

@@ -12,7 +12,7 @@ priv struct Spotted { key: u64, seed: u64 }
 @derive(Copy)
 priv enum Undone { Key { key: u64, name: Option<u64> }, Name { name: u64, was: Option<Spotted> } }
 
-priv struct Mover { x: Txn, done: Vec<Undone>, mark: Option<(Option<row.Past>, u64)>, touched: Vec<u64> }
+priv struct Mover { x: Txn, done: Vec<Undone>, mark: Option<(Option<row.Past>, u64)>, touched: Vec<u64>, last: u64 }
 
 priv struct Herd {
     r: std.rand.Rng
@@ -25,11 +25,12 @@ priv struct Herd {
     /// Without them.
     safe: Map<u64, Spotted>
     next: u64
+    steps: u64
 }
 
 priv fn Herd.new(seed: u64) -> Herd {
-    let h = Herd { r: std.rand.seeded(seed), names: Map.new<u64, u64>(), spots: Map.new<u64, Spotted>(), held: Map.new<u64, u64>(), movers: [], safe: Map.new<u64, Spotted>(), next: 0 }
-    for _ in 0..MOVERS { h.movers.push(Mover { x: Txn.new(), done: [], mark: .None, touched: [] }) }
+    let h = Herd { r: std.rand.seeded(seed), names: Map.new<u64, u64>(), spots: Map.new<u64, Spotted>(), held: Map.new<u64, u64>(), movers: [], safe: Map.new<u64, Spotted>(), next: 0, steps: 0 }
+    for _ in 0..MOVERS { h.movers.push(Mover { x: Txn.new(), done: [], mark: .None, touched: [], last: 0 }) }
     h
 }
 
@@ -44,6 +45,7 @@ priv fn Herd.set_key(mut h: Herd, me: u64, key: u64, name: Option<u64>) {
 priv fn Herd.set_spot(mut h: Herd, me: u64, name: u64, spot: Option<Spotted>) {
     h.movers[me].done.push(.Name { name, was: h.spots.lookup(name) })
     h.movers[me].touched.push(name)
+    h.movers[me].last = h.steps
     if spot is .Some(x) { h.spots.insert(name, x) } else { let _ = h.spots.remove(name) }
 }
 
@@ -130,10 +132,10 @@ priv fn Herd.step(mut h: Herd, s: Store, mut pw: PageWriter, mut w: Worker, t: T
     .None
 }
 
-/// Where the row is that `was` shows under `key`.
-priv fn traced(s: Store, mut pw: PageWriter, mut w: Worker, was: Snapshot, now: Snapshot, t: Tree, key: u64) -> Option<Spotted> needs { std.sys.Fs } fails { Error, Stop } {
+/// Where the row is that `was` shows under `key`, as the transaction `txn` sees it if that isn't 0.
+priv fn traced(s: Store, mut pw: PageWriter, mut w: Worker, was: Snapshot, now: Snapshot, t: Tree, key: u64, txn: u64 = 0) -> Option<Spotted> needs { std.sys.Fs } fails { Error, Stop } {
     let z = Trail.new(story_key(key))
-    let there = loop { match try s.trace(mut w, was, now, t, mut z) { .Ok(x) => break x, .Err(stop) => settle_with(s, mut pw, mut w, stop)? } }
+    let there = loop { match try s.trace(mut w, was, View { at: now, txn }, t, mut z) { .Ok(x) => break x, .Err(stop) => settle_with(s, mut pw, mut w, stop)? } }
     if !there { return .None }
     let settled: Vec<u8> = []
     assert (try row.push_with_change(z.row, .None, mut settled)).is_ok()
@@ -142,7 +144,7 @@ priv fn traced(s: Store, mut pw: PageWriter, mut w: Worker, was: Snapshot, now: 
     .Some(Spotted { key: std.bytes.load_u64_be(z.key, 0), seed })
 }
 
-priv struct Sighting { snap: Snapshot, spots: Map<u64, Spotted> }
+priv struct Sighting { snap: Snapshot, step: u64, spots: Map<u64, Spotted> }
 
 test "a row is found again wherever others moved it, or found to be gone, and never taken for another" (seed: u64) {
     provide { std.sys.MemFs } {
@@ -152,11 +154,12 @@ test "a row is found again wherever others moved it, or found to be gone, and ne
         let h = Herd.new(seed ^ 41)
         let (w, reader, helper, c) = (Worker.new(4096, 4), Worker.new(4096, 4), Worker.new(4096, 4), Cleaner.new())
         let looks: Vec<Sighting> = []
-        let (moved, gone) = (0u64, 0u64)
-        for step in 0u64..9_000 {
-            if step >= 900 && moved > 20 && gone > 20 { break }
+        let (moved, gone, own, passed) = (0u64, 0u64, 0u64, 0u64)
+        for step in 0u64..40_000 {
+            if step >= 900 && moved > 20 && gone > 20 && own > 20 && passed > 10 { break }
             if h.step(s, mut pw, mut w, t)? is .Some(_) { s.flush()? }
-            if step % 40 == 7 { looks.push(Sighting { snap: s.snapshot(std.u64.MAX), spots: h.safe.clone() }) }
+            h.steps = step
+            if step % 40 == 7 { looks.push(Sighting { snap: s.snapshot(std.u64.MAX), step, spots: h.safe.clone() }) }
             if step % 90 == 50 {
                 s.retire(mut w)
                 s.flush()?
@@ -176,6 +179,24 @@ test "a row is found again wherever others moved it, or found to be gone, and ne
                 std.test.assert_eq("step $step: row $name, last seen at $x", found, h.safe.lookup(name))
                 if found is .Some(y) { if y.key != x.key { moved += 1 } } else { gone += 1 }
             }
+            let me = h.r.below(MOVERS)
+            let id = h.movers[me].x.id
+            if id != 0 {
+                // What it has changed itself is as it left it. A statement that began later sees that.
+                if looks[one].step >= h.movers[me].last { for name in h.spots.keys_view() {
+                    let .Some(x) = h.spots.lookup(name) else { continue }
+                    if h.held.lookup(x.key) != .Some(me) || h.safe.lookup(name) == .Some(x) { continue }
+                    std.test.assert_eq("step $step: row $name, changed at $x by the one who asks", traced(s, mut pw, mut reader, looks[one].snap, now, t, x.key, id)?, .Some(x))
+                    own += 1
+                } }
+                // It may have put another row where one was that others took away.
+                for name in was.keys_view() {
+                    let .Some(x) = was.lookup(name) else { continue }
+                    if h.movers[me].touched.contains(name) { continue }
+                    std.test.assert_eq("step $step: row $name, last seen at $x by someone who changes others", traced(s, mut pw, mut reader, looks[one].snap, now, t, x.key, id)?, h.safe.lookup(name))
+                    if h.held.lookup(x.key) == .Some(me) { passed += 1 }
+                }
+            }
             s.let_go(now)
             if looks.len() > 5 {
                 s.let_go(looks[one].snap)
@@ -183,12 +204,12 @@ test "a row is found again wherever others moved it, or found to be gone, and ne
                 looks.truncate(looks.len() - 1)
             }
         }
-        assert moved > 20 && gone > 20
+        assert moved > 20 && gone > 20 && own > 20 && passed > 10
         for l in looks { s.let_go(l.snap) }
         // Whoever was cut off is told.
         let (was, now) = (s.snapshot(1), s.snapshot(std.u64.MAX))
         let _ = s.snapshots.cut_off(2)
-        assert (try s.trace(mut reader, was, now, t, mut Trail.new(story_key(1)))) is .Err(.TimedOut)
+        assert (try s.trace(mut reader, was, View { at: now, txn: 0 }, t, mut Trail.new(story_key(1)))) is .Err(.TimedOut)
         s.let_go(now)
     }
 }
@@ -237,7 +258,7 @@ test "whoever follows a row isn't fooled by a rollback that ends meanwhile" {
         let now = s.snapshot(std.u64.MAX)
         let z = Trail.new(story_key(1))
         let stop = loop {
-            match try s.trace(mut reader, was, now, t, mut z) {
+            match try s.trace(mut reader, was, View { at: now, txn: 0 }, t, mut z) {
                 .Ok(_) => { assert false; return }
                 .Err(.Old { at }) => break at
                 .Err(stop) => settle_with(s, mut pw, mut reader, stop)?
@@ -246,10 +267,43 @@ test "whoever follows a row isn't fooled by a rollback that ends meanwhile" {
         while (try s.roll_back(mut w, mut x)) is .Err(e) { settle_with(s, mut pw, mut w, e)? }
         drop_all_unread(s, mut pw, mut w)?
         s.fetch_old(mut reader, stop)?
-        let there = loop { match try s.trace(mut reader, was, now, t, mut z) { .Ok(b) => break b, .Err(e) => settle_with(s, mut pw, mut reader, e)? } }
+        let there = loop { match try s.trace(mut reader, was, View { at: now, txn: 0 }, t, mut z) { .Ok(b) => break b, .Err(e) => settle_with(s, mut pw, mut reader, e)? } }
         let settled: Vec<u8> = []
         row.push_with_change(z.row, .None, mut settled)?
         assert there && settled == herd_body(1) && z.is_held()
+        s.let_go(was)
+        s.let_go(now)
+    }
+}
+
+test "a transaction that follows a row gets it as it has made it itself, and doesn't take its own new row for one that others deleted" {
+    provide { std.sys.MemFs } {
+        let t = first_tree(4096)?
+        let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, MIN_FRAMES, 8)?
+        defer s.close()
+        let (w, x, y) = (Worker.new(4096, 4), Txn.new(), Txn.new())
+        for key in 1u64..=3 { assert do_write(s, mut pw, mut w, mut x, t, key, .Insert { body: herd_body(key) })? is .Done }
+        let _ = s.commit(mut w, mut x)?
+        s.flush()?
+        let was = s.snapshot(std.u64.MAX)
+        // Others move one away and delete another. Then the transaction puts rows of its own there.
+        assert do_write(s, mut pw, mut w, mut y, t, 2, .Move { to: story_key(5) })? is .Done
+        assert do_write(s, mut pw, mut w, mut y, t, 5, .Insert { body: herd_body(5) })? is .Done
+        assert do_write(s, mut pw, mut w, mut y, t, 3, .Delete)? is .Done
+        let _ = s.commit(mut w, mut y)?
+        s.flush()?
+        for seed in 10u64..12 { assert do_write(s, mut pw, mut w, mut x, t, 1, .Update { body: herd_body(seed) })? is .Done }
+        for key in 2u64..=4 { assert do_write(s, mut pw, mut w, mut x, t, key, .Insert { body: herd_body(10 + key) })? is .Done }
+        let now = s.snapshot(std.u64.MAX)
+        for (key, there) in [(1u64, Option.Some(Spotted { key: 1, seed: 11 })), (2, .Some(Spotted { key: 5, seed: 5 })), (3, .None), (4, .Some(Spotted { key: 4, seed: 14 }))] {
+            std.test.assert_eq("$key", traced(s, mut pw, mut w, was, now, t, key, x.id)?, there)
+        }
+        std.test.assert_eq("for others", traced(s, mut pw, mut w, was, now, t, 1)?, .Some(Spotted { key: 1, seed: 1 }))
+        // That it's gone is for whoever deleted it to know.
+        assert do_write(s, mut pw, mut w, mut x, t, 1, .Delete)? is .Done
+        std.test.assert_eq("deleted", traced(s, mut pw, mut w, was, now, t, 1, x.id)?, .Some(Spotted { key: 1, seed: 1 }))
+        assert do_write(s, mut pw, mut w, mut x, t, 4, .Delete)? is .Done
+        std.test.assert_eq("its own, deleted", traced(s, mut pw, mut w, was, now, t, 4, x.id)?, .None)
         s.let_go(was)
         s.let_go(now)
     }
