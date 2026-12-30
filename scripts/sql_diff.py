@@ -1245,11 +1245,30 @@ def changes_a_view(statement, a, b, script):
     return None
 
 
+def of_the_type_below(statement, a, b):
+    """Whether only the type of a result differs: a parameter without a type may be what the domain refuses, so beside an
+    array of a domain ours is an array of what that's over."""
+    (x, *xs), (y, *ys) = a.split("\t|"), b.split("\t|")
+    xs, ys, x, y = [r.strip() for r in xs], [r.strip() for r in ys], x.strip().split("\t"), y.strip().split("\t")
+    return "$" in statement and x[0] == "ok" and xs == ys and len(x) == len(y) and all(p == q or p.endswith(":own") and q.endswith("[]") and p.rsplit(":", 1)[0] == q.rsplit(":", 1)[0] for p, q in zip(x, y))
+
+
+def but_for_literals(text):
+    """A definition without its literals, their types and what length or precision they have."""
+    text = re.sub(r"\((\d+)(,\d+)?\)(?= with| \[|\[|\)| )", "", text)
+    text = re.sub(r"\(?'(?:[^']|\'\')*'::[a-z ]+(?:\(\d+(?:,\d+)?\))?(?: without time zone)?\)?", "?", text)
+    return re.sub(r"\(?-?\d+(?:\.\d+)?\)?", "?", text)
+
+
 def allowed(statement, a, b, before, script):
     """Why a difference is all right, if it is (docs/queries.md). `before` is what stock said until then, and `script`
     what it was asked."""
     if b.startswith("err\tXX"):
         return None
+    if of_the_type_below(statement, a, b):
+        return "the type below an array of a domain"
+    if statement.startswith("select pg_get_constraintdef(oid)") and "create domain ds as" in script and but_for_literals(a) == but_for_literals(b):
+        return "a literal that has its domain's precision already"
     if through := changes_a_view(statement, a, b, script):
         return through
     if a.startswith("ok\tFETCH ") and a.split("\t|")[0] == b.split("\t|")[0] and statement not in cursor_scripts.QUERIES:
