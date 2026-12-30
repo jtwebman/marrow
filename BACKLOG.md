@@ -767,11 +767,11 @@ Before step 5, because everything should work before we test connections and spe
 - found (2026-12-29): for a generated column, `with w as (insert ..)` says `domain public.d does not allow null values` where the same insert alone says `domain d`, as stock does. `Client.know_types` gives only the statement's own table the names that the session sees, not the ones that a `WITH` changes. Nothing else differs.
 - done when: both say the same.
 
-### S6-10i Arrays of domains: a foreign key and a literal that stock treats otherwise
+### S6-10i What stock treats otherwise beside a domain or an array of one
 - status: todo
 - deps: none
-- found (2026-12-30), both beside arrays of a domain `num` over `int`: 1. a foreign key from an `int[]` to a `num[]` key is taken, where stock says `42804`. 2. a literal beside such an array is read as its base type, so `n || '{-1}'` gives an `integer[]`, and `n <> '{-1}'` compares, where stock says `23514` because -1 breaks the domain's check. In a definition it's shown as the domain's array if the domain takes it, and else as the base type (`Binder.takes_literal`), so it means the same after a dump. Nothing wrong gets stored: `pkg/marrow/domain_tests.blood` tries `INSERT`, `UPDATE`, `ON CONFLICT`, `MERGE`, `COPY`, defaults and generated columns.
-- done when: both do as stock, and a database that has such a definition from before still opens, dumps and loads.
+- found (2026-12-30), both beside arrays of a domain `num` over `int`: 1. a foreign key from an `int[]` to a `num[]` key is taken, where stock says `42804`. 2. a literal beside such an array is read as its base type, so `n || '{-1}'` gives an `integer[]`, and `n <> '{-1}'` compares, where stock says `23514` because -1 breaks the domain's check. Since 2026-12-30 a literal that the domain takes has its length and precision (`Binder.fit_bare`), so only what's refused is left. In a definition it's shown as the domain's array if the domain takes it, and else as the base type (`Binder.takes_literal`), so it means the same after a dump. Nothing wrong gets stored: `pkg/marrow/domain_tests.blood` tries `INSERT`, `UPDATE`, `ON CONFLICT`, `MERGE`, `COPY`, defaults and generated columns. 3. a literal beside a plain column of a domain, only in `lag` and `lead`: `lag(n, 1, '1.25')` gives 1.25 for a `numeric(4,1)`, stock 1.3. 4. after `ALTER COLUMN .. TYPE text[]` of an array of a domain over `varchar(5)`, a check with `CASE` or `COALESCE` and a literal no longer refuses values longer than 5, where stock casts them to the old domain (`22001`).
+- done when: all do as stock, and a database that has such a definition from before still opens, dumps and loads.
 
 ### S6-3q Two gaps in counting how deep a query nests
 - status: todo
