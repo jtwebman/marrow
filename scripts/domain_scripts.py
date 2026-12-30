@@ -904,9 +904,30 @@ def script(r):
     def value(c=None, d=None):
         d, many = columns[c] if c else (d, "")
         one = lambda: r.choice(WORTH[over[d]])
+        if many and r.random() < 0.3:
+            return r.choice(["%s", "%s::{0}[]", "(%s::text)::{0}[]"]).replace("{0}", d) % braced(d)
         if many:
             return r.choice(["null", "array[%s]::%s[]" % (", ".join(one() for _ in range(r.randint(1, 3))), d), "array[%s::%s]" % (one(), d), "'{}'"])
         return r.choice([one()] * 4 + ["%s::%s" % (one(), d)] + ["default"] * (c is not None))
+
+    def braced(d):
+        """A text that's read as an array of what a domain is over."""
+        each = [x[1:-1] if x[0] == "'" else x for x in (r.choice(WORTH[over[d]]) for _ in range(r.randint(0, 3)))]
+        return "'{%s}'" % ",".join(x if x == "null" else '"%s"' % x for x in each)
+
+    def read():
+        """Texts, literals and parameters cast to a domain, to an array of it and to an array of what it's over."""
+        d = r.choice([x for x in over if over[x] != "int[]"] or ["a"])
+        if over[d] == "int[]":
+            return ["select %s::%s" % (r.choice(WORTH["int[]"]), d)]
+        many = r.random() < 0.7
+        x = braced(d) if many else r.choice(WORTH[over[d]])
+        to = r.choice([d, d, d, over[d]]) + ("[]" if many else "")
+        if r.random() < 0.5:
+            return ["select %s" % r.choice(["%s::%s", "(%s::text)::%s", "cast(%s as %s)", "(%s::varchar)::%s"]) % (x, to)]
+        name = "c%d" % r.randint(1, 10 ** 6)
+        how = r.choice(["$1::%s", "$1::%s, $1::%s" % (to.replace("%", "%%"), "%s"), "array[$1]::%s[]" if not many else "$1::%s", "($1::text)::%s"]) % to
+        return ["prepare %s as select %s" % (name, how), "execute %s(%s)" % (name, x)]
 
     def fixed(c):
         for _ in range(9):
@@ -1000,6 +1021,9 @@ def script(r):
             continue
         if r.random() < 0.06:
             out.append(records())
+            continue
+        if r.random() < 0.08:
+            out += read()
             continue
         roll = r.random()
         if roll < 0.2:

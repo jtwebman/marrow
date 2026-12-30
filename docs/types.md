@@ -76,6 +76,7 @@ A domain goes along with the type it's over, and with a type or sequence that it
 - **A new label can be used at once,** in the transaction that added it. Postgres gives `55P04`. It can't take the label out of an index again if the transaction fails, and we undo every change.
 - **A domain over an enum compares like the enum.** Postgres has no operator for it (`status = 'open'` gives `42883` there), nor for an array of a domain beside an array of the type below.
 - **Parameters that are declared as a domain are described as the type below it,** since that's what a driver has to send. They're checked all the same.
+- **A wrong default of an array of a domain,** such as `code[] DEFAULT '{much too long}'`, is refused when a row would get it. Postgres refuses the table.
 - **Arrays of a domain that's over an array** are `0A000`, because an array here can't have arrays inside.
 - **Arrays of a domain** can show other casts in definitions, as in `pg_get_expr`, such as `(ARRAY[1])::pos[]` for `ARRAY[(1)::pos]`, and so can a check or an index: `('{1}'::integer[])::pos[]` for `'{1}'::pos[]`. It means the same.
 - **Rows from a JSON document** are checked one by one as they're read, so `LIMIT 2` says nothing of a third that breaks a rule. Postgres reads all of them first.

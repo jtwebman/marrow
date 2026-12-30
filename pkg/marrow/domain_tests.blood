@@ -48,6 +48,82 @@ test "a domain's rules and defaults hold for whatever is stored, also after open
     }
 }
 
+priv const TOO_LONG: str = "22001 value too long for type character varying(3)"
+
+test "text that's too long for a domain is refused, not cut, wherever an array of it comes from" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        for q in ["create domain v3 as varchar(3)", "create domain few as varchar(3)[]"] { says(mut c, q, "CREATE DOMAIN") }
+        says(mut c, "create table t (id int primary key, a v3[], f few, v v3)", "CREATE TABLE")
+        says(mut c, "insert into t values (1, '{abc}', '{xyz}', 'abc')", "INSERT 0 1")
+        for q in ["select $1::v3[]", "select $1::few", "select id from t where a = $1::v3[]", "insert into t (id, a) values (2, $1)", "insert into t (id, f) values (2, $1)", "insert into t (id, a) values (2, $1::v3[])"] {
+            says(mut c, "prepare p as $q", "PREPARE")
+            says(mut c, "execute p ('{abc,abcd}')", TOO_LONG)
+            says(mut c, "deallocate p", "DEALLOCATE")
+        }
+        for q in ["select $1::v3", "select ($1 collate \"C\")::v3", "select array[$1]::v3[]", "select array[array[$1, 'x']]::v3[]", "insert into t (id, v) values (2, $1::v3)", "insert into t (id, a) values (2, array[$1]::v3[])"] {
+            says(mut c, "prepare p as $q", "PREPARE")
+            says(mut c, "execute p ('abcd')", TOO_LONG)
+            says(mut c, "deallocate p", "DEALLOCATE")
+        }
+        says(mut c, "prepare p as select $1::varchar(3), $2::v3, array[$2]::v3[]", "PREPARE")
+        says(mut c, "execute p ('abcd', 'abc')", "abc|abc|{abc}")
+        // A value of the library has a type, and a cast of a text to a domain cuts it.
+        for (q, value, want) in [("select $1::v3", "abcd", "abc"), ("select $1::few", "{abcd}", "{abc}"), ("select $1::v3[]", "{abcd}", TOO_LONG), ("insert into t (id, v) values (2, $1)", "abcd", TOO_LONG)] {
+            std.test.assert_eq("$q: $value", told(mut c, q, [.Text(value.clone())]), want)
+        }
+        for q in [
+            "insert into t (id, a) values (2, '{abcd}'::v3[])", "insert into t (id, a) values (2, ('{abcd}'::text)::v3[])", "insert into t (id, a) select 2, x::v3[] from (values ('{abcd}'::text)) v (x)"
+            "insert into t (id, a) select 2, coalesce('{abcd}', a) from t", "insert into t (id, a) select 2, a || '{abcd}' from t", "insert into t (id, a) select 2, '{abcd}' union all select 3, a from t"
+            "update t set a = '{abcd}'::v3[]", "update t set a = a || '{abcd}'", "update t set a[2] = 'abcd'", "update t set a = array_append(a, 'abcd')"
+            "insert into t (id) values (1) on conflict (id) do update set a = t.a || '{abcd}'", "merge into t using (values (1)) s (i) on id = i when matched then update set a = coalesce('{abcd}', a)"
+            "merge into t using (values (9)) s (i) on id = i when not matched then insert (id, a) values (i, null::v3[] || '{abcd}')"
+        ] { says(mut c, q, TOO_LONG) }
+        std.test.assert_eq("COPY", {
+            c.copy_in("copy t (id, a) from stdin")?
+            let how: Result<str, expr.Error> = try {
+                c.send("2\t{abcd}\n")?
+                c.end_copy()?
+            }
+            if how is .Err(e) { "${e.code} ${e.message}" } else { "nothing" }
+        }, TOO_LONG)
+        says(mut c, "select * from t", "1|{abc}|{xyz}|abc")
+    }
+}
+
+test "a wrong default or generated value of a domain is never stored" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        says(mut c, "create domain v3 as varchar(3)", "CREATE DOMAIN")
+        says(mut c, POS, "CREATE DOMAIN")
+        // Postgres refuses most of these tables. Here each row that would get the value is.
+        for (column, want) in [
+            ("v3[] default '{abcd}'", TOO_LONG), ("v3[] default '{abcd}'::v3[]", TOO_LONG), ("v3[] default ('{abcd}'::text)::v3[]", TOO_LONG), ("v3[] default coalesce('{abcd}', null::v3[])", TOO_LONG)
+            ("pos[] default '{-1}'", TOO_LOW), ("pos[] default null::pos[] || '{-1}'", TOO_LOW)
+            ("v3[] generated always as ('{abcd}'::v3[]) stored", TOO_LONG), ("v3[] generated always as (coalesce('{abcd}', b)) stored", TOO_LONG), ("pos[] generated always as (null::pos[] || '{-1}') stored", TOO_LOW)
+        ] {
+            says(mut c, "create table t (id int, b v3[], x $column)", "CREATE TABLE")
+            for q in ["insert into t values (1, '{abc}')", "insert into t values (1, '{abc}', default)", "insert into t (id) select 2", "merge into t using (values (9)) s (i) on id = i when not matched then insert (id) values (i)"] {
+                std.test.assert_eq("$column: $q", asked(mut c, q), want[..5])
+            }
+            let how: Result<str, expr.Error> = try {
+                c.copy_in("copy t (id) from stdin")?
+                c.send("2\n")?
+                c.end_copy()?
+            }
+            std.test.assert_eq("$column: COPY", if how is .Err(e) { "${e.code} ${e.message}" } else { "nothing" }, want)
+            says(mut c, "select count(*) from t", "0")
+            says(mut c, "drop table t", "DROP TABLE")
+        }
+    }
+}
+
 test "parameters and COPY are checked like any other value" {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
         let db = open("app.db", FEW)?

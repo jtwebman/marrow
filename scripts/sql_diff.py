@@ -1577,6 +1577,16 @@ def allowed(statement, a, b, before, script):
         return "goes by the order of rows"
     if statement.startswith("select") and "_recordset(" in statement and " limit " in statement and a.startswith(("err\t22", "err\t23")) and b.startswith("ok"):
         return "a mistake in a row past the limit"
+    # Stock reads such a text element by element, and a literal before it knows whether there's a row for it.
+    if "create domain" in script and re.search(r"'\{.*\}'|\$\d(::text\))?::\w+\[\]", statement) and a.startswith(("err\t22", "err\t23502\tdomain", "err\t23514\tvalue for domain")):
+        if b.startswith(("err\t22", "err\t23502\t", "err\t23514\t", "err\t42601\tmultiple assignments")):
+            return "whether a wrong array of a domain or another mistake is told first"
+        if re.match(r"ok\t(UPDATE|INSERT 0|SELECT|MERGE) 0(\t|$)", b):
+            return "a wrong literal for no row at all"
+        if " default " in statement and b.startswith(("ok\tCREATE TABLE", "ok\tALTER TABLE")):
+            return "a wrong default of an array of a domain is refused when a row would get it"
+    if "create domain" in script and re.search(r"'\{.*\}'::(text|varchar)\)::", statement) and re.match(r"ok\t(UPDATE|INSERT 0|SELECT|MERGE) 0(\t|$)", a) and b.startswith("err\t22"):
+        return "a wrong constant for no row at all"
     # Ours reads a whole row before it checks what domains want of it.
     if re.search("_(record|recordset)\\(", statement) and "create domain" in script and all(x.startswith(("err\t22", "err\t23")) for x in (a, b)):
         return "which of a record's mistakes is told first"

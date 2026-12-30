@@ -92,6 +92,8 @@ priv fn clause(p: Part) -> str {
 pub struct Params {
     priv types: Vec<Option<types.Type>>
     priv allowed: bool
+    /// Which of the types nobody said: they were worked out before, and don't tell of domains.
+    priv worked_out: Vec<u32> = []
 }
 
 /// For queries that can't have parameters.
@@ -99,6 +101,17 @@ pub fn Params.none() -> Params { Params { types: [], allowed: false } }
 
 /// With the types the client gave, if any. More parameters can follow them.
 pub fn Params.of(given: Vec<Option<types.Type>>) -> Params { Params { types: given.clone(), allowed: true } }
+
+/// The same, with the types that an earlier plan worked out for the rest.
+pub fn Params.promised(given: Vec<Option<types.Type>>, said: [types.Type]) -> Params {
+    let out = Params.of(given)
+    for i in 0..said.len() {
+        if i < given.len() && given[i].is_some() { continue }
+        if i < given.len() { out.types[i] = .Some(said[i]) } else { out.types.push(.Some(said[i])) }
+        out.worked_out.push(i.to_u32())
+    }
+    out
+}
 
 priv const MOST_PARAMS: i32 = 65_535
 
@@ -578,7 +591,7 @@ priv fn Binder.other_expr(mut b: Binder, n: sql.Node) -> u32 fails { Error } {
         .Case { arg, whens, otherwise } => b.case_of(arg, whens, otherwise, n.at)?
         .Session { value, precision } => b.session(value, precision, n.at)?
         .Row { items, .. } => b.row_value(b.fields(items)?, n.at)?
-        .Array { items } => b.array(items, .None, types.NO_TYPMOD, n.at)?
+        .Array { items } => b.array(items, .None, n.at)?
         .Access { base, steps } => b.access(base, steps, n.at)?
         .Collate { arg, collation } => b.collate(arg, collation, n.at)?
         .AnyArray { arg, op, all, array } => b.any_array(arg, op, all, array, n.at)?
@@ -640,8 +653,23 @@ priv fn Binder.param(mut b: Binder, number: i32, at: u32) -> u32 fails { Error }
     let id = put(mut b.now.all, Node { kind: .Param(i), of: b.param_type(i), start: at })
     b.now.uses.push(id)
     let .Some(of) = b.params.types[i] else { return id }
-    if of.domain().is_some() { return b.as_domain(id, of.oid(), false, at)? }
+    if of.domain().is_some() { return b.param_in(id, of, at)? }
     if (of.element() ?? of).is_named() { b.named(id, of, at) } else { id }
+}
+
+/// A parameter that's declared as a domain, or as an array of one. What's sent for it isn't cut to fit.
+priv fn Binder.param_in(mut b: Binder, id: u32, of: types.Type, at: u32) -> u32 fails { Error } {
+    let t = declared_as(of, types.NO_TYPMOD, b.env)?
+    let fit = if t.typmod == types.NO_TYPMOD { id } else { b.add_cast(id, t.of, t.typmod, false, at) }
+    b.as_domain(fit, t.domain, false, at)?
+}
+
+/// `$1::email` makes the parameter one of the domain, if nobody said what it is.
+fn Binder.param_as(mut b: Binder, id: u32, t: TypeOf, at: u32) -> Option<u32> fails { Error } {
+    let n = b.node(id)
+    let .Param { number } = n.kind else { return .None }
+    if n.of is .None { let _ = b.type_param(id, number, t.declared(), at)? } else if n.of == .Some(t.of) && b.params.worked_out.contains(number) { b.params.types[number] = .Some(t.declared()) } else { return .None }
+    .Some(b.param_in(id, t.declared(), at)?)
 }
 
 /// What a parameter's values are. The client can say that they're of a domain, and whatever uses them makes sure of it.
@@ -1120,7 +1148,7 @@ priv fn Binder.type_param(mut b: Binder, id: u32, number: u32, to: types.Type, a
         fail detailed(move e, "${b.env.name_of(t)} versus ${b.env.name_of(to)}")
     }
     b.params.types[number] = .Some(to)
-    b.now.all.nodes[id].of = .Some(to)
+    b.now.all.nodes[id].of = .Some(b.env.base_of(to))
     b.now.all.nodes[id].start = leftmost(at, b.at(id))
     id
 }
@@ -1360,7 +1388,7 @@ priv fn Binder.cast(mut b: Binder, arg: sql.Id<sql.Expr>, to: sql.Id<sql.TypeNam
     let t = type_named(b.ast, to, b.env)?
     if t.warning is .Some(w) { b.warnings.push(w.clone()) }
     let inner = b.ast.node(arg)
-    let id = if inner.expr is .Array { items } && t.of is .Array(_) { b.array(items, .Some(t.of), t.typmod, inner.at)? } else { b.expr(arg)? }
+    let id = if inner.expr is .Array { items } && t.of is .Array(_) { b.array(items, .Some(t.clone()), inner.at)? } else { b.expr(arg)? }
     let from = if at == sql.NOWHERE { b.ast.type_name(to).at } else { at }
     b.cast_to(id, t, from)?
 }
@@ -1368,6 +1396,8 @@ priv fn Binder.cast(mut b: Binder, arg: sql.Id<sql.Expr>, to: sql.Id<sql.TypeNam
 /// What `cast` does once its argument is there. Apart from it, so that casts in casts take less of the stack.
 priv fn Binder.cast_to(mut b: Binder, id: u32, t: TypeOf, from: u32) -> u32 fails { Error } {
     if t.domain != 0 && b.node(id).domain == t.domain { return id }
+    if t.domain != 0 && b.param_as(id, t, from)? is .Some(made) { return made }
+    let is_read = b.is_read_as(id, t)
     let made = b.coerce(id, t.of, t.typmod, .Explicit, from)? ?? {
         fail b.error("42846", "cannot cast type ${b.shown_of(id)} to ${b.env.name_of(t.declared())}", from)
     }
@@ -1375,7 +1405,30 @@ priv fn Binder.cast_to(mut b: Binder, id: u32, t: TypeOf, from: u32) -> u32 fail
     if t.domain != 0 && b.now.all.is_noted && made != id && b.node(made).kind is .Cast { arg: under, .. } && under == id {
         return put(mut b.now.all, Node { kind: .Cast { arg: id, explicit: true }, domain: t.domain, ..b.node(made) })
     }
+    if is_read && made != id { b.refuse_long(made) }
     b.as_domain(made, t.domain, true, from)?
+}
+
+/// Whether Postgres reads the value as the domain does, which refuses what's too long, and doesn't cast it to the type
+/// below, which cuts it. It reads every text for an array of a domain, `'{abcd}'::v3[]`, but casts in `'abcd'::v3`. It
+/// also reads a parameter without a type: `param_as` doesn't see one below a COLLATE.
+priv fn Binder.is_read_as(b: Binder, id: u32, t: TypeOf) -> bool {
+    if t.domain == 0 { return false }
+    if types.Type.from_oid(t.domain) is .Some(.Array(_)) { return !(b.node(id).of is .Some(of) && of.is_array()) }
+    let n = b.node(b.uncollated(id))
+    n.of is .None && n.kind is .Param { .. }
+}
+
+/// Makes the cast that was just added one that nobody wrote.
+priv fn Binder.refuse_long(mut b: Binder, made: u32) {
+    let id = b.uncollated(made)
+    if !b.now.all.is_noted && b.node(id).kind is .Cast { arg, .. } { b.now.all.nodes[id].kind = .Cast { arg, explicit: false } }
+}
+
+priv fn Binder.uncollated(b: Binder, id: u32) -> u32 {
+    let at = id
+    while b.node(at).kind is .Collate { arg, .. } { at = arg }
+    at
 }
 
 /// Looks up a type, for a cast or for a column of CREATE TABLE.

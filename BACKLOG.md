@@ -770,7 +770,7 @@ Before step 5, because everything should work before we test connections and spe
 ### S6-10i Arrays of domains: a foreign key and a literal that stock treats otherwise
 - status: todo
 - deps: none
-- found (2026-12-30), both beside arrays of a domain `num` over `int`: 1. a foreign key from an `int[]` to a `num[]` key is taken, where stock says `42804`. 2. a literal beside such an array is read as its base type, so `n || '{-1}'` gives an `integer[]`, and `n <> '{-1}'` compares, where stock says `23514` because -1 breaks the domain's check. In a definition it's shown as the domain's array if the domain takes it, and else as the base type (`Binder.takes_literal`), so it means the same after a dump.
+- found (2026-12-30), both beside arrays of a domain `num` over `int`: 1. a foreign key from an `int[]` to a `num[]` key is taken, where stock says `42804`. 2. a literal beside such an array is read as its base type, so `n || '{-1}'` gives an `integer[]`, and `n <> '{-1}'` compares, where stock says `23514` because -1 breaks the domain's check. In a definition it's shown as the domain's array if the domain takes it, and else as the base type (`Binder.takes_literal`), so it means the same after a dump. Nothing wrong gets stored: `pkg/marrow/domain_tests.blood` tries `INSERT`, `UPDATE`, `ON CONFLICT`, `MERGE`, `COPY`, defaults and generated columns.
 - done when: both do as stock, and a database that has such a definition from before still opens, dumps and loads.
 
 ### S6-3q Two gaps in counting how deep a query nests
