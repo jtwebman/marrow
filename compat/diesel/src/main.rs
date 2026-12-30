@@ -32,11 +32,21 @@ fn migrate() {
     step("change a table", || tool("diesel", &["migration", "run"]).map(|_| vec![]));
 }
 
-/// `diesel setup` starts a new project with a migration that makes two functions in PL/pgSQL. An app can do without.
+/// In a database that had migrations before. Diesel's own first one isn't run there.
 fn setup() {
     step("setup of a new project", || {
         std::fs::create_dir_all("/tmp/new/migrations")?;
         tool("diesel", &["setup", "--migration-dir", "/tmp/new/migrations"]).map(|_| vec![])
+    });
+}
+
+/// As the guide does it, in an empty database: without a folder, `diesel setup` makes one, with a migration that makes two
+/// functions in PL/pgSQL. It isn't run if the database has migrations already.
+fn setup_as_in_the_guide() {
+    step("setup as in the guide", || {
+        std::fs::create_dir_all("/tmp/guide/src")?;
+        std::fs::write("/tmp/guide/Cargo.toml", "[package]\nname = \"guide\"\nversion = \"0.1.0\"\n")?;
+        tool("sh", &["-c", "cd /tmp/guide && DATABASE_URL=$SECOND_URL diesel setup"]).map(|_| vec![])
     });
 }
 
@@ -60,6 +70,7 @@ fn schema() {
         Ok(found)
     });
     setup();
+    setup_as_in_the_guide();
 }
 
 fn main() {

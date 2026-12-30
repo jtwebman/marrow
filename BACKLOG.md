@@ -1165,8 +1165,16 @@ Before step 5, because everything should work before we test connections and spe
 - status: todo
 - deps: S6-14
 - do: anonymous blocks in PL/pgSQL, properly: variables, IF, loops, PERFORM, INTO, EXECUTE, RAISE, blocks with EXCEPTION, each a savepoint. Nothing that only knows one tool's text. Until then `DO` is `0A000`.
+- waits for: the user's answer to "PL/pgSQL" under "To decide" in `plan.md`. That also covers functions and triggers, which `diesel setup` makes in every new project (step "setup as in the guide").
 - note: `dotnet ef database update` and `Migrate()` of Entity Framework Core (Npgsql) send one before the first migration, in a transaction that has begun with READ COMMITTED, so no migration of theirs runs without it: `DO $EFHistory$ BEGIN IF pg_catalog.to_regclass('"__EFMigrationsHistory"') IS NULL THEN BEGIN CREATE TABLE IF NOT EXISTS "__EFMigrationsHistory" (migration_id character varying(150) NOT NULL, product_version character varying(32) NOT NULL, CONSTRAINT pk___ef_migrations_history PRIMARY KEY (migration_id)); EXCEPTION WHEN duplicate_schema OR duplicate_table OR duplicate_object OR unique_violation THEN NULL; END; PERFORM 1 FROM pg_catalog.pg_class LIMIT 1; END IF; END $EFHistory$`.
 - done when: `compat/efcore` gives the same as stock, and random blocks do too.
+
+### S6-14f `CREATE DATABASE` and `DROP DATABASE`
+- status: todo
+- deps: S6-14
+- waits for: the user's answer to "Several databases" under "To decide" in `plan.md`.
+- do: what's decided there. Prisma's `migrate dev` works meanwhile with a second Marrow server as its shadow database (`docs/compat.md`).
+- done when: the steps "prisma migrate dev" and "made without migrations" of `compat/prisma` and `compat/efcore` give the same as stock.
 
 ### S6-14e `pg_stat_activity`
 - status: todo
@@ -1259,7 +1267,7 @@ Before step 5, because everything should work before we test connections and spe
 - do: `COMMENT ON`, kept in the catalog and shown to `\d+`. `marrow docs FILE` writes tables, columns, types, keys, references and comments as Markdown or JSON. `marrow guide [TOPIC]` has the statements, types and functions we support, what's refused and what differs from Postgres, made from the same tables the binder uses so that it can't fall behind.
 - done when: every example in the guide is run as a test, and every function and type the binder knows is in it.
 
-Not planned until someone needs it: functions and triggers in PL/pgSQL (`plan.md`).
+Functions and triggers in PL/pgSQL wait for the user (`plan.md`, "To decide").
 
 ## Step 5: connections, speed and go/no-go
 

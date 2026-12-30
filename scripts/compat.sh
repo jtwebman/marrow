@@ -34,11 +34,11 @@ docker run -d --rm --name "$box" --network none -v "$bin:/marrow:ro" -v "$box:/s
 docker exec "$box" bash /scripts/box.sh start
 
 run() { # NAME SERVER COMMAND [PART]
-  local port=5442 to=build/compat/$1/$2${4:+.$4}
-  [ "$2" = stock ] || port=5443
+  local port=5442 second=5432 to=build/compat/$1/$2${4:+.$4}
+  [ "$2" = stock ] || { port=5443 second=5434; }
   timeout "${COMPAT_TIMEOUT:-300}" docker run --rm --name "$box-app" --network "container:$box" -v "$box:/step" \
     -e PGHOST=127.0.0.1 -e PGPORT=$port -e PGUSER=postgres -e PGPASSWORD=postgres -e PGDATABASE=app \
-    -e DATABASE_URL="postgres://postgres:postgres@127.0.0.1:$port/app" -e STEP_FILE=/step/now -e TZ=UTC \
+    -e DATABASE_URL="postgres://postgres:postgres@127.0.0.1:$port/app" -e SECOND_URL="postgres://postgres:postgres@127.0.0.1:$second/second" -e STEP_FILE=/step/now -e TZ=UTC \
     "marrow-compat-$1" "$3" >> "$to.txt" 2>> "$to.err" ||
     { echo "$1 with $2, $3: exit $?"; docker rm -f "$box-app" >/dev/null 2>&1 || true; }
 }

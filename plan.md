@@ -109,6 +109,71 @@ The user wants to hear of each of these when it's made, and can change any of th
   - An object's name as a constant in a view, such as `'people'::regclass`, is refused until S6-9c. The name would silently mean another object after a rename.
   - Changing rows through a view is a task of its own (S6-9b) and gets an error until then.
 
+## To decide
+Written on 2026-12-30 for S6-14d and S6-14f. Nothing of it is built. Where it says "seen", it's from our own runs; the rest is what we know of these tools and haven't run.
+
+### PL/pgSQL
+**Who meets it**
+- **Entity Framework Core, always (seen).** Every `dotnet ef database update` and `Migrate()` first sends this, and no migration runs without it:
+  ```sql
+  DO $EFHistory$ BEGIN
+      IF pg_catalog.to_regclass('"__EFMigrationsHistory"') IS NULL THEN
+          BEGIN
+              CREATE TABLE IF NOT EXISTS "__EFMigrationsHistory" (..);
+          EXCEPTION WHEN duplicate_schema OR duplicate_table OR duplicate_object OR unique_violation THEN NULL;
+          END;
+          PERFORM 1 FROM pg_catalog.pg_class LIMIT 1;
+      END IF;
+  END $EFHistory$
+  ```
+  Scripts for production (`dotnet ef migrations script --idempotent`) put every single change in a block: `DO $EF$ BEGIN IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE ..) THEN CREATE TABLE ..; END IF; END $EF$`.
+- **Diesel, in every new project (seen).** `diesel setup` makes two functions, one that sets `updated_at` as a trigger and one that runs `EXECUTE format('CREATE TRIGGER ..')`.
+- **Migrations that people write themselves.** Laravel, Prisma and Rails need none of their own, but triggers for `updated_at`, audit tables and search columns are common in raw SQL migrations, and they're the first thing that stops an existing schema from moving to Marrow.
+
+**The choices**
+1. **Know EF's blocks by their text.** Turned down. In an idempotent script the block holds any SQL there is, so we'd have to run what's inside anyway. It would break with their next version, and it does nothing for Diesel or triggers.
+2. **A real PL/pgSQL that grows (recommended).** One parser and one interpreter from the start, in four parts that are each useful. What a part doesn't have is `0A000`, when the block or function is made and not only when that line is reached.
+   - **`DO`:** variables, `IF`, `CASE`, all loops, `PERFORM`, `INTO`, `EXECUTE .. USING`, `RAISE`, `FOUND`, `GET DIAGNOSTICS`, and blocks with `EXCEPTION`. This is all that EF needs.
+   - **`CREATE FUNCTION`** in PL/pgSQL and SQL, called by itself (`SELECT f(1)`, `CALL`). With it `diesel setup` works.
+   - **Triggers:** before and after, for each row or statement, with `NEW`, `OLD` and `WHEN`.
+   - **Functions anywhere in a query,** and those that give rows.
+3. **Leave it out,** as "Not in the first version" says now. EF then has no migrations with Marrow, and its users don't come.
+
+**How it would work**
+- **`DO` runs its statements as a client would,** one after the other in one transaction, through the same `Client.step`. So locks, stops, rights, rules about rows and errors are those we have. A block with `EXCEPTION` is a savepoint. An expression is a small query whose parameters are the variables, as in Postgres.
+- **The hard part comes with triggers and functions in queries:** a statement must stop halfway, let another run, and go on. Foreign keys that cascade and checks that wait already do that after a row has changed (`pkg/run/bonds.blood`), so triggers after a row are close to it. Those before a row need a new place to stop in `INSERT` and `UPDATE`.
+
+**It's code from outside, so:**
+- **Memory:** variables, calls and the parsed text are counted before they're allocated, and too much is `53200`. Calls are kept in a list and not on the thread's stack, and past a fixed depth it's `54001`. A `FOR` over a query reads on as it goes and holds no rows.
+- **Time:** each step of the interpreter counts as work, so an endless `LOOP` gives others on its thread their turn. It ends with a cancel, `statement_timeout`, or at the latest `transaction_timeout`, which is 10 minutes unless changed.
+- **Rights:** it can do what its user can do in SQL and no more. It has no files, network or programs. `SECURITY DEFINER` stays `0A000` until it's been thought through for itself.
+
+**Costs:** it's big. The language alone is about 8,000 lines in the user's Ferrogres, and there it doesn't have to stop and go on. Functions and triggers have to be stored, so the catalog's format goes up with the second part, which means a dump and load; `DO` alone needs neither. `NEW` and `OLD` need values that are whole rows, which composite types (S6-10h) need too.
+
+### Several databases
+**Who meets it**
+- **Prisma's `migrate dev`** makes a shadow database and drops it again (seen). A second Marrow server does the job today (seen, `docs/compat.md`), but one has to know that.
+- **EF Core's `EnsureDeleted()`** is `DROP DATABASE` (seen).
+- **Test runs:** Django makes `test_app` and drops it, Rails has `db:create` and `app_test`, Laravel and others make one for each process that tests. A developer meets this on the first day, so it stops more people than Prisma alone.
+
+**The choices**
+1. **All in one file (recommended).** Each database has a catalog tree of its own in the same file. Log, cache, history, memory limit and helper threads stay shared.
+   - **With one database nothing changes:** the same file, the same work, and still one file to copy. With several, a copy holds all of them, so a backup can't forget one. That's how a Postgres server works too.
+   - **`CREATE DATABASE`** is an ordinary transaction that writes a name and an empty catalog, and touches no other file. **`DROP DATABASE`** gives the pages back as `DROP SCHEMA .. CASCADE` does. Both are all or nothing after a crash. Neither runs in a transaction block (`25001`), as in Postgres.
+   - **The price:** one database can't be copied or deleted as a file, only dumped. After a `DROP` the file doesn't shrink, but its room is used again. A long reader in one keeps old rows for all.
+2. **A file for each,** beside the first one.
+   - Each can be copied alone, and a dropped one gives its room back to the disk.
+   - Each needs a log, a cache, a part of the memory and at least five threads of its own, and every event loop has to juggle several stores. `CREATE` and `DROP` have to be made safe against crashes with files. Users would live in one of the files, so a copy of another has owners that nobody knows. And whoever copies `app.db` doesn't notice that there was more.
+3. **None, and a second server where one is needed,** as now. It costs nothing and helps Prisma, but not tests in Django or Rails.
+
+**How the first would work**
+- **Connections:** the login picks the database, and it stays that for the session. Every event loop serves every database, and an idle connection takes 4 bytes more. Kept plans, advisory locks and `NOTIFY` go by database too. `DROP` is `55006` while somebody is connected; `WITH (FORCE)` ends them with `57P01`.
+- **Names:** any database that isn't there is `3D000`, as today. A client that names none goes on getting the first one. Tools that make databases first connect to `postgres` (`diesel` does, seen), so an empty one of that name would always be there, and cost nothing.
+- **Users belong to the file,** as they belong to the server in Postgres, with one password for all. Tables, schemas and rights belong to a database, and `CONNECT` and `CREATEDB`, which we keep already, begin to matter. `DROP ROLE` looks in all of them.
+- **`TEMPLATE`** other than an empty one is `0A000` at first.
+- **It changes a decision:** "One file is one database" becomes "one file holds everything, and most hold one database". The library and the shell open the first one unless told otherwise.
+- **Costs:** middling. The catalog's root is named in 14 places in 7 files, and numbers of tables are never used twice in a file, so storage hardly changes. The catalog's format goes up. The work is in tests: that nothing of one database shows in another.
+
 ## Where it runs
 - **Linux on Intel/AMD and ARM, macOS on ARM, Windows on Intel/AMD.** Linux is where speed and durability are judged.
 - **Not Intel Macs or Windows on ARM** (the user's call, 2026-12-27): few people develop on them now.
