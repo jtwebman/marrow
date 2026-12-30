@@ -40,11 +40,12 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 - landed (2026-12-30): v0.2.0 is a49a6122, with downloads for Windows, Linux, ARM Linux and the Mac, all tried with `installer/try-release.sh`, and the site is up to date. On its code 545 tests passed on Windows (calls, expr, catalog, run, marrow, front, desk and the program). What wasn't run is under `tested`: do that first when work goes on, on `main`, and fix what it finds in a 0.2.1 if it's serious.
 
 ### S0-K Say how fast we are
-- status: doing
+- status: done
 - deps: S0-I
 - note: the user's call (2026-12-29). Before any other work goes on: helpers, builds and containers all stopped, so the machine is quiet.
 - do: run `scripts/race-sample.sh` with longer rounds on the released 0.2.0, stock Postgres 19 beside it, at least twice, with memory in use and the time to load. Put the numbers in `docs/speed.md` and a short table in `README.md`, beside what works and what doesn't yet. Say what machine it was, and where Postgres wins.
 - done when: two runs agree well enough to quote, both files have the numbers, and it's pushed.
+- landed (2026-12-30): two runs of three rounds with 0.2.0, in `docs/speed.md` and shorter in `README.md`. Postgres is 1.6 to 4 times faster with single rows and short lists, and 3 to 10 times over whole tables. For S5-1: big joins (10 times) and `GROUP BY` (9 times) are furthest behind, lookups gain only 4 times from 1 to 16 clients where Postgres gains 10, and we hold 535 MB where Postgres holds 110.
 
 ### S0-L A smaller program
 - status: todo

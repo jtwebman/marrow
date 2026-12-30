@@ -142,27 +142,32 @@ Rerun: `querybench FOLDER [SECONDS [PART [COUNT]]]`.
 
 Rerun: `sortbench FOLDER [SECONDS [PART [COUNT]]]`.
 
-## A first look beside Postgres (2026-12-28)
+## Marrow 0.2.0 beside Postgres 19 (2026-12-30)
 
-`scripts/race-sample.sh`: a server each, over TCP, with `pgbench` and prepared statements, 1 GB of cache, all rows in memory, full durability and the same disk. 200,000 people and 400,000 orders. Two rounds of 4 seconds, in turns. **The machine had about four times more work than it could do** (load 16 on 4 CPUs), and Postgres itself differs by up to 6 times between the rounds, so this only shows roughly where we are. Queries a second:
+`scripts/race-sample.sh`: a server each, over TCP, with `pgbench` and prepared statements, up to 1 GB of memory for the cache (Postgres) or for everything (Marrow), all rows in memory, full durability and the same disk. 200,000 people and 400,000 orders. Two runs with three rounds of 6 seconds each, in turns. The numbers are queries a second, the middle of the six rounds:
 
-| Query | Clients | Postgres 19 | Marrow |
-|---|---|---|---|
-| Look up by key | 1 | 35,045, 38,308 | 9,983, 11,333 |
-| Look up by key | 16 | 55,198, 22,391 | 23,257, 15,936 |
-| 100 rows in key order | 1 | 11,919, 12,695 | 3,712, 8,549 |
-| 100 rows in key order | 16 | 4,864, 3,013 | 8,599, 3,201 |
-| One person's orders (join) | 1 | 4,826, 17,750 | 1,498, 1,495 |
-| One person's orders (join) | 16 | 36,248, 19,570 | 8,914, 3,281 |
-| Update a row, flushed | 1 | 278, 45 | 82, 79 |
-| Update a row, flushed | 16 | 334, 479 | 107, 184 |
-| `GROUP BY` over 200,000 rows | 1 | 15.6, 24.2 | 4.8, 5.9 |
-| Join of 400,000 and 200,000 rows, grouped | 1 | 3.4, 1.9 | 0.8, 0.9 |
-| First 10 by a number without an index | 1 | 17.2, 8.9 | 4.2, 5.9 |
-| `LIKE '%99%'` over 200,000 rows | 1 | 10.4, 9.9 | 6.2, 8.3 |
+| Query | Clients | Postgres 19 | Marrow 0.2.0 | Postgres is faster by |
+|---|---|---|---|---|
+| Look up by key | 1 | 22,173 | 13,975 | 1.6 times |
+| Look up by key | 16 | 226,928 | 57,091 | 4.0 times |
+| 100 rows in key order | 1 | 15,580 | 9,027 | 1.7 times |
+| 100 rows in key order | 16 | 107,894 | 44,429 | 2.4 times |
+| One person's orders (join) | 1 | 18,629 | 11,999 | 1.6 times |
+| One person's orders (join) | 16 | 154,887 | 57,491 | 2.7 times |
+| Update a row, flushed | 1 | 598 | 345 | 1.7 times |
+| Update a row, flushed | 16 | 5,027 | 3,019 | 1.7 times |
+| `GROUP BY` over 200,000 rows | 1 | 93.2 | 10.7 | 8.7 times |
+| Join of 400,000 and 200,000 rows, grouped | 1 | 20.0 | 1.9 | 10 times |
+| First 10 by a number without an index | 1 | 111 | 21.4 | 5.2 times |
+| `LIKE '%99%'` over 200,000 rows | 1 | 95.3 | 28.3 | 3.4 times |
 
-- **Postgres is ahead nearly everywhere, mostly 2 to 5 times.** Nothing has been tuned yet, by choice: first everything works.
-- **Small joins look worst:** about 0.7 ms each. A lookup over the network takes about 0.1 ms, though the library does one in 2 us, so most of the time isn't in finding the row.
-- Loading the 600,000 rows took 3.2 seconds, and 1.3 in Postgres.
+- **Postgres is faster at all of them.** With single rows and short lists it's 1.6 to 4 times, and 3 to 10 times where a query reads whole tables. Little has been tuned in Marrow yet, by choice: first everything works.
+- **Furthest behind:** big joins and `GROUP BY`. Postgres may also spread such a query over several CPUs, with its usual settings. Marrow runs each query on one.
+- **Many clients at once** gain less than in Postgres: from 1 to 16 clients, lookups by key get 4 times faster here and 10 times there.
+- **Loading the 600,000 rows** took 1.9 seconds, and 0.8 in Postgres.
+- **Memory afterwards:** 535 MB, and 110 MB for all of Postgres's processes together, each allowed 1 GB. We haven't looked into why yet. This one is from a single short run after the others, and shared memory is counted once.
+- **How sure this is:** nothing else of ours ran, but the PC had other programs open. The rounds of one query differ by 2 to 23%, mostly by less than 10. It's one PC and one small set of data that fits in memory, so it says nothing of other machines or bigger data.
 
-Rerun, on a quiet machine: `DOCKER_ARGS="-v /bench" scripts/linux.sh scripts/race-sample.sh`.
+An earlier look on 2026-12-28, on a machine that was far too busy, showed Postgres ahead by 2 to 5 times at most things.
+
+Rerun, on a quiet machine: `DOCKER_ARGS="-v /bench" scripts/linux.sh scripts/race-sample.sh 6 3`.

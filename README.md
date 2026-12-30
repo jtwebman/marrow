@@ -80,7 +80,22 @@ Only programs on the same computer can connect until someone has a password. [Ho
 - **Users, passwords and rights:** `CREATE USER .. PASSWORD ..` with SCRAM, `GRANT` and `REVOKE` for tables, columns, sequences, schemas and types, and roles in roles, as in Postgres ([Rights](docs/server.md#rights)). Rules about rows (`CREATE POLICY`) let each customer of an app see only their own ([how](docs/server.md#rules-about-rows)). TLS isn't there yet.
 - **Drivers and ORMs:** we ran the same small apps with 15 setups beside Postgres 19, and 578 of 604 steps came out the same. Diesel, Drizzle, GORM, Kysely, lib/pq, PHP PDO and postgres.js do everything the same. With pgx, Laravel, Npgsql with Dapper, Prisma, tokio-postgres and sqlx nearly everything works, and Entity Framework Core works without its migrations. psycopg and node-postgres are tested too. [What works with which](docs/compat.md)
 
-**Not yet:** TLS, triggers, functions of your own and `DO`, materialized views, extensions, serializable transactions, composite types and ranges, `IGNORE NULLS` in window functions, and some of what tools ask the system tables. You get a clear error for those, never a wrong answer. **It's also slower than Postgres at most things,** because little has been tuned ([what we measured](docs/speed.md)). [The backlog](BACKLOG.md) has the order they're coming in.
+**Not yet:** TLS, triggers, functions of your own and `DO`, materialized views, extensions, serializable transactions, composite types and ranges, `IGNORE NULLS` in window functions, and some of what tools ask the system tables. You get a clear error for those, never a wrong answer. **It's also slower than Postgres** ([how much](#how-fast-is-it)). [The backlog](BACKLOG.md) has the order they're coming in.
+
+## How fast is it?
+
+**Slower than Postgres, so far.** We built the features first and have tuned little. These are queries a second for Marrow 0.2.0 and Postgres 19 on the same PC, with every commit flushed to disk and all data in memory:
+
+| | Clients | Postgres 19 | Marrow 0.2.0 |
+|---|---|---|---|
+| Look up a row by its key | 1 | 22,173 | 13,975 |
+| Look up a row by its key | 16 | 226,928 | 57,091 |
+| Update a row | 16 | 5,027 | 3,019 |
+| One person's orders (small join) | 16 | 154,887 | 57,491 |
+| `GROUP BY` over 200,000 rows | 1 | 93 | 11 |
+| Join of 400,000 and 200,000 rows, grouped | 1 | 20 | 1.9 |
+
+For an app that reads and writes a few rows at a time that's plenty. For reports over whole tables, Postgres is the better choice for now. [All the numbers, and how we measured](docs/speed.md#marrow-020-beside-postgres-19-2026-12-30).
 
 ## Tell us what breaks
 

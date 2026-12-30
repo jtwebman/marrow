@@ -48,5 +48,12 @@ done
 same() { sql "$1" -At -c "select sum(score::bigint), count(*) from people where city < 0 or id > 0" -c "select city, count(*) from people group by city order by city limit 1"; }
 same 5432 | tail -1; same 5433 | tail -1
 grep -E 'VmHWM' /proc/$ours/status || true
+# Shared memory counts once: each process has its part of it. In a container, only its own user may look at a process.
+cat > /tmp/held.sh <<'E'
+for p in "$@"; do cat "/proc/$p/smaps_rollup"; done | awk '/^Pss:/{n += $2} END {if (n) printf "%d MB", n / 1024; else printf "unknown"}'
+E
+chmod 755 /tmp/held.sh
+echo "memory now, postgres / marrow: $(su postgres -c "bash /tmp/held.sh $(pgrep -x postgres | tr '\n' ' ')") / $(bash /tmp/held.sh $ours)"
+echo "$(nproc) CPUs: $(sed -n 's/^model name.*: //p' /proc/cpuinfo | head -1)"
 uptime
 kill $ours; su postgres -c "$B/pg_ctl -D $W/pg -m fast stop >/dev/null"
