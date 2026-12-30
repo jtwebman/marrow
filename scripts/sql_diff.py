@@ -1299,6 +1299,10 @@ def allowed(statement, a, b, before, script):
         return "a default that says the same with other casts"
     if statement.startswith("alter table") and a.startswith(("err\t42", "err\t22")) and b.startswith("err\t0A000\tcannot alter type of a column used by a view or rule"):
         return "the first of two mistakes"
+    if statement.startswith("alter table") and a.startswith("err\t0A000\tcannot alter type of a column used by a generated column") and b.startswith("err\t0A000\tcannot alter type of a column used by a view or rule"):
+        return "which of several things is in the way of a column's type"
+    if " generated always as (" in script and statement.startswith("insert") and a.startswith(("err\t23502\tdomain", "err\t23514\tvalue for domain")) and b.startswith("err\t23502\tnull value in column"):
+        return "the first of two mistakes"
     if statement.startswith("prepare ") and a == "ok\tPREPARE" and b.startswith("err\t22"):
         return "a constant that doesn't fit is told at PREPARE"
     if statement.startswith("prepare ") and a.startswith("err\t42704") and b.startswith("err\t42P01"):
