@@ -60,10 +60,59 @@ fn move_money(mut c: Connection, mut r: std.rand.Rng) needs { std.sys.Fs, std.sy
 /// `refusals` says how often there was too little memory just then.
 struct Shift { jobs: Vec<i64>, moves: i64, refusals: u64 }
 
+fn Shift.ran_out(mut x: Shift, s: Shortage) {
+    x.refusals += 1
+    let _ = s.refusals.fetch_add(1, .AcqRel)
+}
+
 /// So many in one thread mean that it never gets on.
 const MOST_REFUSALS: u64 = 10_000
 
-fn work_a_shift(db: Db, all: crew.Crew, who: u64, seed: u64) -> Result<Shift, str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+/// What the workers and whoever takes memory from them know of each other.
+struct Shortage { working: std.sync.Atomic<u64>, refusals: std.sync.Atomic<u64> }
+
+/// Takes away more and more of the free memory until someone runs out, gives it back, and so on until all work is done.
+fn squeeze(db: Db, s: Shortage, seed: u64) needs { std.sys.Clock } {
+    let (all, r): (view store.Store, std.rand.Rng) = (db.house.store, std.rand.seeded(seed))
+    while s.working.load(.Acquire) > 0 {
+        let seen = s.refusals.load(.Acquire)
+        let (room, held): (u64, u64) = (256 << 10, 0)
+        while s.refusals.load(.Acquire) == seen && s.working.load(.Acquire) > 0 {
+            held += take_all_but(all, room)
+            room /= 2
+            std.sys.Clock.sleep(std.time.Duration { ns: 100_000 })
+        }
+        all.give_shared(held)
+        std.sys.Clock.sleep(std.time.Duration { ns: (r.below(1000) * 1000).to_i64() })
+    }
+}
+
+fn be_in_the_way(db: Db, all: crew.Crew, s: Shortage, is_short: bool, seed: u64) -> Result<Shift, str> needs { std.sys.Clock, std.tasks.Tasks } {
+    all.gather()
+    if is_short { squeeze(db, s, seed) }
+    .Ok(Shift { jobs: [], moves: 0, refusals: 0 })
+}
+
+/// Returns how much it took.
+fn take_all_but(s: store.Store, room: u64) -> u64 {
+    let (took, part): (u64, u64) = (0, 16 << 20)
+    while part > 0 {
+        if s.take_shared(part + room) {
+            s.give_shared(room)
+            took += part
+        }
+        part /= 2
+    }
+    took
+}
+
+fn work_a_shift(db: Db, all: crew.Crew, s: Shortage, who: u64, seed: u64) -> Result<Shift, str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let got = work_with(db, all, s, who, seed)
+    let _ = s.working.fetch_sub(1, .AcqRel)
+    got
+}
+
+fn work_with(db: Db, all: crew.Crew, s: Shortage, who: u64, seed: u64) -> Result<Shift, str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let r = std.rand.seeded(std.hash.mix64(seed * 100 + who))
     // Everyone has a connection before anyone uses up the memory.
     let got = try db.connect()
@@ -83,7 +132,7 @@ fn work_a_shift(db: Db, all: crew.Crew, who: u64, seed: u64) -> Result<Shift, st
             }
             .Ok(.None) => idle += 1
             .Err(e) => {
-                if memory.contains(e.code) { did.refusals += 1 } else if e.code != "40P01" && e.code != "40001" { return .Err("job: ${e.code} ${e.message}") }
+                if memory.contains(e.code) { did.ran_out(s) } else if e.code != "40P01" && e.code != "40001" { return .Err("job: ${e.code} ${e.message}") }
                 if (try c.run("rollback")).is_err() { return .Err("no way back") }
             }
         }
@@ -91,7 +140,7 @@ fn work_a_shift(db: Db, all: crew.Crew, who: u64, seed: u64) -> Result<Shift, st
         match try move_money(mut c, mut r) {
             .Ok(_) => did.moves += 1
             .Err(e) => {
-                if memory.contains(e.code) { did.refusals += 1 } else if e.code != "40P01" { return .Err("money: ${e.code} ${e.message}") }
+                if memory.contains(e.code) { did.ran_out(s) } else if e.code != "40P01" { return .Err("money: ${e.code} ${e.message}") }
                 if (try c.run("rollback")).is_err() { return .Err("no way back") }
             }
         }
@@ -99,24 +148,18 @@ fn work_a_shift(db: Db, all: crew.Crew, who: u64, seed: u64) -> Result<Shift, st
     .Ok(did)
 }
 
-/// Lets threads do all the jobs, and checks them. Another transaction holds `held` rows, which takes memory from them.
-/// Returns how often there was too little.
-fn do_the_jobs(held: u64, seed: u64) -> u64 needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { expr.Error } {
+/// Lets threads do all the jobs, and checks them. If memory `is_short`, returns how often there was too little.
+fn do_the_jobs(is_short: bool, seed: u64) -> u64 needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { expr.Error } {
     // Whoever waited this long would have waited for ever.
-    let db = open("app.db", Options { memory_mb: 15, most_connections: THREADS + 2, lock_wait_ms: 60_000 })?
+    let db = open("app.db", Options { memory_mb: 13, most_connections: THREADS + 1, lock_wait_ms: 60_000 })?
     defer db.close()
     let c = db.connect()?
     defer c.close()
     let _ = c.run("create table kinds (id int primary key, rank int); insert into kinds values (0, 2), (1, 1), (2, 3); create table jobs (id int primary key, kind int references kinds, done bool not null default false, who int, times int default 0); insert into jobs select i, i % 3 from generate_series(1, $CHORES) i; create table purses (id int primary key, n int not null, moves int default 0); insert into purses select i, 100 from generate_series(0, ${PURSES - 1}) i")?
-    let other = db.connect()?
-    defer other.close()
-    if held > 0 {
-        let _ = other.run("create table held (a int primary key); insert into held select i from generate_series(1, $held) i; begin")?
-        let _ = other.query("select count(*) from (select a from held for update offset 0) x", [])?
-    }
-    let all = crew.Crew.new(THREADS)
-    let ends = std.tasks.for_n_bounded(THREADS, THREADS, { who =>
-        work_a_shift(db, all, who, seed)
+    let all = crew.Crew.new(THREADS + 1)
+    let s = Shortage { working: std.sync.Atomic.new<u64>(THREADS), refusals: std.sync.Atomic.new<u64>(0) }
+    let ends = std.tasks.for_n_bounded(THREADS + 1, THREADS + 1, { who =>
+        if who < THREADS { work_a_shift(db, all, s, who, seed) } else { be_in_the_way(db, all, s, is_short, seed) }
     })
     let taken: Set<i64> = Set.new<i64>()
     let moves: i64 = 0
@@ -139,16 +182,15 @@ fn do_the_jobs(held: u64, seed: u64) -> u64 needs { std.sys.Fs, std.sys.Random, 
 }
 
 test "threads that take jobs with FOR UPDATE do each of them once, and what's locked before it's changed is never lost" (seed: u64) {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } { let _ = do_the_jobs(0, seed)? }
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } { let _ = do_the_jobs(false, seed)? }
 }
 
 test "jobs are done once and no change is lost when there's too little memory for some of them" (seed: u64) {
     let (refusals, rounds): (u64, u64) = (0, 0)
-    while refusals < 30 && rounds < 50 {
-        provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } { refusals += do_the_jobs(if rounds % 2 == 0 { 4000 } else { 2000 }, seed * 100 + rounds)? }
+    while refusals < 30 {
+        provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } { refusals += do_the_jobs(true, seed * 100 + rounds)? }
         rounds += 1
     }
-    std.test.assert_eq("it ran out often enough", refusals >= 30, true)
 }
 
 test "holding more rows than the memory allows is refused, and all of them are free again" {
