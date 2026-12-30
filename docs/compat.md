@@ -33,6 +33,7 @@ So with all of them you can read, filter, sort, page, join, group, insert, upser
 - **Prisma: `prisma migrate dev` fails,** because it makes a second database to try migrations in, and a Marrow server has only one. `prisma migrate deploy`, `migrate status`, `migrate reset`, `db push` and `db pull` work.
 - **Laravel: `php artisan db:show` fails,** because it counts the connections in `pg_stat_activity`. `migrate` with all its variants, `db:table`, `db:wipe` and `Schema::getTables()` and the like work.
 - **No library can use serializable transactions.** The error is `0A000`, never a weaker level instead. `READ COMMITTED` and `REPEATABLE READ` work.
+- **Postgres's `pg_dump` can't read from Marrow.** It stops at a system table that we don't have. `marrow dump` writes the whole database as SQL, and `marrow load` reads it. Postgres can read it too, as long as it has nothing that only Marrow takes.
 - **No types made of others:** `CREATE TYPE .. AS (..)` and ranges are `0A000`. Enums and domains work, also with drivers that look them up.
 
 Tools that read tables or columns without `ORDER BY` can list them in another order than with Postgres, which promises none either.

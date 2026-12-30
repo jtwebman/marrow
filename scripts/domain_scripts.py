@@ -766,8 +766,62 @@ SHOWN = ["select conname, contype, convalidated, contypid::regtype, pg_get_const
          "select attname, format_type(atttypid, atttypmod), attisdropped from pg_attribute where attrelid = 't'::regclass and attnum > 0 order by attnum"]
 
 
+def renamed(r):
+    """Labels in definitions, through domains and arrays, while they get other names."""
+    labels = ["a", "b", "c", "d"]
+    out = ["create type m as enum ('a', 'b', 'c', 'd')", "create domain m1 as m", "create domain m2 as m1", "create domain m3 as m2 default '%s'" % r.choice(labels), "create domain m4 as m3", "create domain m5 as m1 check (value::m <> '%s')" % r.choice(labels)]
+    if r.random() < 0.3:
+        out.append("alter domain m3 drop default")
+    kinds = ["m", "m1", "m2", "m3", "m4", "m5"]
+    k, l = r.choice(kinds), r.choice(kinds[:3])
+    lab = lambda: r.choice(labels)
+    out.append("create table t (id int primary key, x %s%s, l %s[]%s, y bool%s)" % (k, r.choice(["", " default '%s'" % lab()]), l, r.choice(["", " default '{%s}'" % lab(), " check (l <> '{%s}')" % lab()]), r.choice(["", " generated always as (l = '{%s}') stored" % lab()])))
+    has_view = False
+
+    def rename():
+        i = r.randrange(4)
+        new = r.choice([n for n in ["a", "b", "c", "d", "e", "f"] if n not in labels])
+        old, labels[i] = labels[i], new
+        return "alter type m rename value '%s' to '%s'" % (old, new)
+
+    def swap():
+        i, j = r.sample(range(4), 2)
+        new = r.choice([n for n in ["a", "b", "c", "d", "e", "f"] if n not in labels])
+        said = ["alter type m rename value '%s' to '%s'" % (labels[i], new), "alter type m rename value '%s' to '%s'" % (labels[j], labels[i])]
+        labels[j], labels[i] = labels[i], new
+        return said
+
+    n = 0
+    for _ in range(r.randint(5, 12)):
+        what = r.random()
+        n += 1
+        if what < 0.3:
+            out += swap() if r.random() < 0.6 else [rename()]
+        elif what < 0.55:
+            out.append("insert into t (id%s) values (%d%s)" % r.choice([("", n, ""), (", x", n, ", '%s'" % lab()), (", l", n, ", '{%s}'" % lab()), (", x, l", n, ", '%s', '{%s,%s}'" % (lab(), lab(), lab()))]))
+        elif what < 0.85:
+            made = ["alter table t alter x set default '%s'" % lab(), "alter table t alter l set default '{%s}'" % lab(), "alter table t alter x drop default", "alter table t add check (l <> '{%s}')" % lab(), "alter table t add check (x::m <> '%s') not valid" % lab(),
+                    "create unique index on t ((array_position(l, '%s'))) where l <> '{%s}'" % (lab(), lab()), "create index on t (id) where x::m = '%s'" % lab(), "alter domain m1 set default '%s'" % lab(), "alter domain m5 add check (value::m <> '%s') not valid" % lab()]
+            if has_view:
+                made += ["alter view v alter x set default '%s'" % lab()] * 3
+            else:
+                made += ["create view v as select id, x, l from t where l <> '{%s}' or l is null" % lab(), "create view v as select id, x, l from t where x::m <> '%s' or x is null" % lab()]
+            out.append(r.choice(made))
+            has_view = has_view or out[-1].startswith("create view")
+        elif has_view:
+            out.append(r.choice(["select * from v order by id", "insert into v (id) values (%d)" % (n + 50)]))
+        else:
+            out.append("select id from t where l = '{%s}' or x::m = '%s' order by id" % (lab(), lab()))
+    out += ["insert into t (id) values (91)", "insert into t (id, x, l) values (92, '%s', '{%s}')" % (lab(), lab())]
+    if has_view:
+        out += ["insert into v (id) values (93)", "select * from v order by id"]
+    return out + ["select * from t order by id", "select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 't'::regclass order by 1", "select indexdef from pg_indexes where tablename = 't' order by indexname", DEFAULTS.replace(" where ", " where attname <> 'l' and ")]
+
+
 def script(r):
     """A few domains, one over another, a table with columns of them, and all sorts of statements about it."""
+    if r.random() < 0.15:
+        return renamed(r)
     over = {}
     out = []
 
