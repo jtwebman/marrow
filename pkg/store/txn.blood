@@ -7,6 +7,9 @@ pub struct Txn {
     pub id: u64
     /// Its last change. Keep a copy as a savepoint, for `undo_to`.
     pub last: Option<row.Past>
+    /// While a value is undone: the change that listed its pages, and how many of them are done. Without it, undoing would
+    /// look at all of them again after each stop, and never end if they don't fit into memory together.
+    priv undoing: Option<(row.Past, u64)>
     /// What its changes are marked with: see `next_step`.
     pub step: u32
     /// Whether it's in the list of those that wait.
@@ -34,8 +37,8 @@ pub struct Txn {
     /// The keys it keeps, and the trees that it keeps every key of.
     priv keeps: Vec<Keep>
     priv whole: Vec<u32>
-    /// What it was after when somebody who holds the row was in the way.
-    priv wish: Option<RowWish>
+    /// What it was after when somebody else had the row.
+    priv lacks: Option<Lacks>
     /// What it says and listens to once it's committed, if anything.
     speech: Vec<Speech>
 }
@@ -43,7 +46,7 @@ pub struct Txn {
 /// Whether it holds a table, or anything else that `Store.lock` gives.
 pub fn Txn.holds_any(t: Txn) -> bool { !t.locks.is_empty() }
 
-pub fn Txn.new() -> Txn { Txn { id: 0, last: .None, step: 0, waits: false, cleans: false, drops_trees: false, changes_tables: false, blocks: [], locks: [], sought: .None, place: .None, freed: false, session: 0, asked: .None, advice: [], held: [], keeps: [], whole: [], wish: .None, speech: [] } }
+pub fn Txn.new() -> Txn { Txn { id: 0, last: .None, undoing: .None, step: 0, waits: false, cleans: false, drops_trees: false, changes_tables: false, blocks: [], locks: [], sought: .None, place: .None, freed: false, session: 0, asked: .None, advice: [], held: [], keeps: [], whole: [], lacks: .None, speech: [] } }
 
 /// Lets whoever asks for this tell its own changes from those that the transaction made before: a row that it changed
 /// says `step` from now on. The first step is free, and later ones cost each row four bytes. False if there were too many.
@@ -112,8 +115,8 @@ priv enum Did {
     /// The page had no room for `len` bytes when its last change was at `lsn`.
     Full { lsn: u64, len: u64 }
     TooBig
-    /// Another transaction isn't done with the row. With a `wish`, all it does is hold it.
-    Blocked { txn: u64, wish: Option<RowWish> }
+    /// Another transaction isn't done with the row.
+    Blocked { txn: u64, lacks: Lacks }
     OverBudget
     Unflushed
     TimedOut
@@ -145,7 +148,7 @@ pub fn Store.write(s: Store, mut w: Worker, mut t: Txn, tree: Tree, key: [u8], w
             }
             .Not { why } => return why
             _ => {
-                if how is .Blocked { wish, .. } { t.wish = wish }
+                if how is .Blocked { lacks, .. } { t.lacks = .Some(lacks) }
                 s.get_past(mut w, how, tree, key, at.page, mut tries, mut splits)?
             }
         }
@@ -193,7 +196,7 @@ priv fn Store.write_in(s: Store, mut b: Body, page: u64, tree: Tree, key: [u8], 
         .Row { change, .. } => {
             if change is .Some(c) && c.txn != t.id {
                 match s.stands(c.txn) {
-                    .Open => return .Blocked { txn: c.txn, wish: .None }
+                    .Open => return .Blocked { txn: c.txn, lacks: s.change_of(tree, key) }
                     .Unflushed => return .Unflushed
                     .Since { at } => if seen is .Some(x) && (at >= x.at || c.txn >= x.next) && (c.deleted || !(what is .Insert { .. })) { return .Not { why: .Changed } }
                 }
@@ -436,12 +439,12 @@ priv fn all_held(t: Txn) -> Vec<RowGrip> {
 /// Undoes everything after `to`, which is a `last` this transaction had. If it stops, call it again to go on.
 pub fn Store.undo_to(s: Store, mut w: Worker, mut t: Txn, to: Option<row.Past>) fails { Stop } {
     s.stop_waiting(mut t)
-    let any = t.last != to
-    while t.last != to && t.last is .Some(at) { s.undo_one(mut w, mut t, at)? }
-    if any {
-        s.waits.look_again(t.id)
-        t.freed = true
-    }
+    if t.last == to { return }
+    let rows: Vec<GivenRow> = []
+    let got = try { while t.last != to && t.last is .Some(at) { s.undo_one(mut w, mut t, at, mut rows)? } }
+    // Also if it stopped on the way, because what's done so far isn't undone again.
+    s.give_rows_back(mut t, rows)
+    got?
 }
 
 /// Where a transaction is, for a savepoint.
@@ -458,6 +461,7 @@ pub fn Store.go_back(s: Store, mut w: Worker, mut t: Txn, to: Mark) fails { Stop
     if t.advice.len() <= to.advice { return }
     s.give_back_advice(t.advice[to.advice..], Bearer { session: t.session, txn: t.id }, 0)
     t.advice.truncate(to.advice)
+    t.freed = true
 }
 
 /// Undoes the whole transaction. If it stops, call it again to go on.
@@ -481,25 +485,37 @@ pub fn Store.roll_back(s: Store, mut w: Worker, mut t: Txn) fails { Stop } {
     s.give_back_advice(was.advice, Bearer { session: was.session, txn: was.id }, 0)
 }
 
-fn Store.undo_one(s: Store, mut w: Worker, mut t: Txn, at: row.Past) fails { Stop } {
+/// What others may have now goes into `rows`.
+fn Store.undo_one(s: Store, mut w: Worker, mut t: Txn, at: row.Past, mut rows: Vec<GivenRow>) fails { Stop } {
     let bytes = s.read_old(mut w, at)?
-    let done = try s.undo_old(mut w, t.id, at, bytes)
+    let pages = match t.undoing { .Some((of, n)) if of == at => n, _ => 0 }
+    let done = try s.undo_old(mut w, t.id, at, bytes, mut pages, mut rows)
     w.draft.old = bytes
     w.draft.old_at = .Some(at)
+    t.undoing = if done.is_ok() { .None } else { .Some((at, pages)) }
     t.last = done?
-    s.unkeep_after(mut t, at)
+    s.unkeep_after(mut t, at, mut rows)
 }
 
-/// Returns the change before this one.
-priv fn Store.undo_old(s: Store, mut w: Worker, txn: u64, at: row.Past, bytes: [u8]) -> Option<row.Past> fails { Stop } {
+/// Returns the change before this one. `undone` is how many of its pages are done.
+priv fn Store.undo_old(s: Store, mut w: Worker, txn: u64, at: row.Past, bytes: [u8], mut undone: u64, mut rows: Vec<GivenRow>) -> Option<row.Past> fails { Stop } {
     s.ready()?
     let .Some(o) = Old.read(bytes, at, s.pager.file.database) else { fail .HistoryLost { at } }
     if o.txn != txn { fail .HistoryLost { at } }
     match o.what {
-        .Nothing { tree, key } => s.restore(mut w, tree, key, txn, o.prev, .None)?
-        .Row { tree, key, body, .. } => s.restore(mut w, tree, key, txn, o.prev, .Some(body))?
+        .Nothing { tree, key } => {
+            s.restore(mut w, tree, key, txn, o.prev, .None)?
+            s.take_back(txn, tree.id, key, .None, mut rows)
+        }
+        .Row { tree, key, body, .. } => {
+            s.restore(mut w, tree, key, txn, o.prev, .Some(body))?
+            s.take_back(txn, tree.id, key, .Some(body), mut rows)
+        }
         .Pages { first, pages } => {
-            for i in 0..pages.len() { s.free_made(pages.at(i), first, txn)? }
+            while undone < pages.len() {
+                s.free_made(pages.at(undone), first, txn)?
+                undone += 1
+            }
             s.start_ending()?
             let _ = s.record(.Unmade { txn, next: o.prev }, mut w.draft.record)
             s.done()
@@ -628,9 +644,14 @@ pub fn Store.hold_less(s: Store, mut t: Txn, id: u32, was: HeldAs) {
 /// once `may_go` says so. Whoever waits for one of those that it returns may go at once.
 pub fn Store.wait_for(s: Store, mut t: Txn, holder: u64) -> Vec<u64> fails { Stop } {
     let how = s.add_wait(t.id, holder, t.lacks(), t.session_name())
-    let .Waits { free } = how else { fail .Deadlock }
-    t.waits = true
-    free
+    match how {
+        .Goes => []
+        .Deadlock => fail .Deadlock
+        .Waits { free } => {
+            t.waits = true
+            free
+        }
+    }
 }
 
 /// The name by which others may wait for its session, or 0.
@@ -639,7 +660,7 @@ fn Txn.session_name(t: Txn) -> u64 { if t.session != 0 { name_of_session(t.sessi
 priv fn Txn.lacks(t: Txn) -> Lacks {
     if t.asked is .Some(asked) { return .Advice { asked } }
     if t.sought is .Some(sought) { return .Table { sought } }
-    if t.wish is .Some(wish) { .Row { wish } } else { .End }
+    t.lacks ?? .End
 }
 
 /// Whether there's a point in trying again what `t` waits to do.
@@ -648,13 +669,11 @@ pub fn Store.may_go(s: Store, t: Txn) -> bool {
     let .Some(holder) = s.waits.look(t.id) else { return true }
     if t.asked is .Some(x) { return s.advisory.in_the_way(x, t.id) != .Some(holder) }
     if t.sought is .Some(x) { return !s.locks.all_in_the_way(x, t.id, true).contains(holder) }
-    if !(s.stands(holder) is .Open) { return true }
-    // It may have gone back to before it held the row.
-    t.wish is .Some(x) && !s.keeps.in_the_way(x, t.id).contains(holder)
+    !(s.stands(holder) is .Open)
 }
 
 /// Whether what stopped the last step is someone who holds the row, and not a change of it.
-pub fn Txn.waits_for_holder(t: Txn) -> bool { t.wish.is_some() }
+pub fn Txn.waits_for_holder(t: Txn) -> bool { t.lacks is .Some(.Row { .. }) }
 
 /// It won't do again what it waited to do.
 pub fn Store.stop_waiting(s: Store, mut t: Txn) {
@@ -664,7 +683,7 @@ pub fn Store.stop_waiting(s: Store, mut t: Txn) {
 
 /// It does something, so it doesn't wait any more. It keeps its place in line for a table.
 fn Store.go_on(s: Store, mut t: Txn) {
-    t.wish = .None
+    t.lacks = .None
     t.sought = .None
     if t.waits {
         s.waits.remove(t.id)

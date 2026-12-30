@@ -346,7 +346,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 
 | When | Postgres | Marrow |
 |---|---|---|
-| Repeatable read: a key that was deleted after the snapshot is used again | Works, and the transaction may then see two rows with one primary key | `40001` |
+| Repeatable read: a key whose row was deleted after the snapshot, or got another key, is used again, also by `ON CONFLICT DO UPDATE` or `DO NOTHING` | Adds the row, and the transaction may then see two rows with one primary key | `40001` |
 | A unique value is taken, and another transaction is changing other columns of that row | Waits, then `23505` | `23505` at once |
 | `ON CONFLICT (b) DO NOTHING`, and another transaction is changing other columns of the row that's in the way | Waits | Leaves the new row out at once, unless `b` is the primary key |
 | A row that others can refer to by `a` or by `b` gets another `a`, and before that's committed someone adds a row that refers to its `b` | Waits | Goes on, because `b` stays the same |
@@ -364,8 +364,9 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `FOR KEY SHARE`, read committed: a row's other columns were changed, and that was committed after the statement began | Gives the new row if it had to wait for it, and otherwise the one before | Always the new one |
 | `FOR KEY SHARE` with `NOWAIT` or `SKIP LOCKED`, and someone changed the row and then took it `FOR UPDATE` or deleted it | Waits all the same | Fails or skips it |
 | Repeatable read: a row got another `b`, which is unique, after the snapshot, and then a row is added that refers to its `a` | `40001` | Works, because `a` stayed the same |
+| Repeatable read: a row was deleted after the snapshot and another one has its `a` now, and then a row is added that refers to that `a` | `40001`, at the commit if the foreign key is deferred | Works, because there's a row with that `a` |
 | A row is added that refers to another one's `a`, and before that's committed someone changes that one's `b`, which is unique too | Waits, because all keys that a foreign key could refer to count | Goes on, because `a` stays the same |
-| A table has a second unique column `b`. One transaction adds a row that refers to another one's `b`, or holds that one `FOR KEY SHARE`; a second one waits to change that `b`, or to delete the row that's referred to; and then the first one changes that row or holds it more strongly | Goes on | `40P01`, because the second one has the row already and waits for the key. Not if the foreign key is to the primary key |
+| A table has a second unique column `b`. One transaction adds a row that refers to another one's `b`, or holds that one `FOR KEY SHARE`; a second one waits to change that `b`, or to delete the row that's referred to; and then the first one changes that row or holds it more strongly | Goes on | `40P01`, because the second one has the row already and waits for the key. `NOWAIT` gives `55P03`, and `SKIP LOCKED` leaves the row out. Not if the foreign key is to the primary key |
 | Repeatable read: the row changed after the snapshot, and someone is changing it again | `40001` at once | Waits for them, then `40001`, or `40P01` if they wait for this one |
 | `MERGE` would give a row a value that it can't have, such as a null for `NOT NULL`, while another transaction is changing that row | Told at once | Waits for them, and then looks again which `WHEN` fits. So it's told only if it's still so |
 | Repeatable read: a row was changed, and then deleted | "concurrent update" | "concurrent delete", with the same `40001` |

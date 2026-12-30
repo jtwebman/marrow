@@ -1,0 +1,340 @@
+/// A step may need a few pages at once: a way down a tree, and a neighbour. Everything else that it had can be gone when
+/// it's called again, because others use the memory too. So whatever takes many pages must keep its place, or it starts
+/// from the front for ever.
+namespace store
+
+/// As many of the pages asked for last stay in memory.
+priv const LEFT_IN: u64 = 8
+
+/// Works with the smallest cache there is. After each stop somebody else needs all of it.
+priv struct Robbed { pw: PageWriter, w: Worker, others: (u64, u64), asked: Vec<u64>, what: str, stops: u64, most: u64 }
+
+/// The next thing it does may stop this often.
+priv fn Robbed.does(mut h: Robbed, what: str, most: u64) {
+    h.what = what.clone()
+    h.stops = 0
+    h.most = most
+}
+
+priv fn Robbed.wait(mut h: Robbed, s: Store, stop: Stop) needs { std.sys.Fs, std.test.Asserts } fails { Error, Stop } {
+    h.stops += 1
+    if h.stops > h.most { std.test.fail_msg("${h.what}: stopped more than ${h.most} times, the last time for ${why(stop)}, after ${h.asked}") }
+    let _ = s.write_some(mut h.pw, std.u64.MAX)?
+    for page in h.others.0..h.others.1 { let _ = s.pager.load(page)? }
+    for page in h.asked { let _ = s.pager.load(page)? }
+    if stop is .Read { page, .. } {
+        h.asked.push(page)
+        if h.asked.len() > LEFT_IN { let _ = try h.asked.remove(0) }
+    }
+    settle_with(s, mut h.pw, mut h.w, stop)?
+}
+
+priv fn why(stop: Stop) -> str {
+    match stop { .Read { page, .. } => "page $page", .Old { .. } => "an old version", .Memory => "memory", .Again => "a second try", .NoRoom { .. } => "room", _ => "something else" }
+}
+
+priv fn Robbed.write(mut h: Robbed, s: Store, mut x: Txn, t: Tree, key: u64, what: Write) -> Wrote needs { std.sys.Fs, std.test.Asserts } fails { Error, Stop } {
+    h.does("a write", 40)
+    loop { match try s.write(mut h.w, mut x, t, story_key(key), what, .None) { .Ok(how) => return how, .Err(stop) => h.wait(s, stop)? } }
+}
+
+priv fn Robbed.commit(mut h: Robbed, s: Store, mut x: Txn) needs { std.sys.Fs, std.test.Asserts } fails { Error, Stop } {
+    h.does("a commit", 10)
+    while (try s.commit(mut h.w, mut x)) is .Err(stop) { h.wait(s, stop)? }
+    s.flush()?
+}
+
+/// `work` is about how many rows and pages it has to touch.
+priv fn Robbed.undo_to(mut h: Robbed, s: Store, mut x: Txn, to: Option<row.Past>, work: u64) needs { std.sys.Fs, std.test.Asserts } fails { Error, Stop } {
+    h.does("undoing", 10 + 10 * work)
+    while (try s.undo_to(mut h.w, mut x, to)) is .Err(stop) { h.wait(s, stop)? }
+}
+
+priv fn Robbed.roll_back(mut h: Robbed, s: Store, mut x: Txn, work: u64) needs { std.sys.Fs, std.test.Asserts } fails { Error, Stop } {
+    h.does("a rollback", 10 + 10 * work)
+    while (try s.roll_back(mut h.w, mut x)) is .Err(stop) { h.wait(s, stop)? }
+}
+
+priv fn Robbed.clean(mut h: Robbed, s: Store, work: u64) needs { std.sys.Fs, std.test.Asserts } fails { Error, Stop } {
+    let c = Cleaner.new()
+    for _ in 0..2 {
+        s.flush()?
+        h.does("cleaning", 10 + 10 * work)
+        while (try s.clean(mut h.w, mut c)) is .Err(stop) { h.wait(s, stop)? }
+    }
+    h.does("merging what's left over", 10 + 10 * work)
+    while (try s.merge_left_over(mut h.w)) is .Err(stop) { h.wait(s, stop)? }
+    s.drop_history()
+}
+
+priv fn Robbed.save(mut h: Robbed, s: Store, mut x: Txn, t: Tree, bytes: [u8]) -> Outside needs { std.sys.Fs, std.test.Asserts } fails { Error, Stop } {
+    h.does("storing a value", 10 + bytes.len() / 400)
+    let v = s.begin_value(bytes.len())?
+    loop { match try s.save(mut h.w, mut x, t, mut v, bytes) { .Ok(o) => return o, .Err(stop) => h.wait(s, stop)? } }
+}
+
+priv const ROWS: u64 = 700
+priv const LONG: u64 = 400_000
+priv const LONG_PAGES: u64 = LONG / 4000
+
+/// A store whose memory holds less than half of its tree, and the pages of another tree that others use.
+priv fn robbed_store() -> (Store, Robbed) needs { std.sys.Fs } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = with_tree(MIN_FRAMES, .Share)?
+    errdefer s.close()
+    let h = Robbed { pw, w: Worker.new(4096, 4), others: (0, 0), asked: [], what: "", stops: 0, most: 0 }
+    let first = s.pages()
+    let other = s.create_tree(9)?
+    fill(s, mut h, other, 900)?
+    h.others = (first, s.pages())
+    fill(s, mut h, TREE, ROWS)?
+    save(s, mut h.pw)?
+    (move s, h)
+}
+
+priv fn fill(s: Store, mut h: Robbed, t: Tree, rows: u64) needs { std.sys.Fs } fails { Error, Stop } {
+    for key in 0..rows {
+        let x = Txn.new()
+        assert do_write(s, mut h.pw, mut h.w, mut x, t, key, .Insert { body: row_of(key, 600) })? is .Done
+        loop { match try s.commit(mut h.w, mut x) { .Ok(_) => break, .Err(stop) => settle_with(s, mut h.pw, mut h.w, stop)? } }
+        if key % 50 == 0 { s.flush()? }
+    }
+    let_go(s, mut h.pw, mut h.w)?
+}
+
+test "changing rows, undoing and cleaning go on whatever others throw out of memory" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs } {
+        let (s, h) = robbed_store()?
+        defer s.close()
+        for round in 0u64..4 {
+            let x = Txn.new()
+            for _ in 0u64..15 { change_one(s, mut h, mut r, mut x)? }
+            let mark = x.last
+            for _ in 0u64..60 { change_one(s, mut h, mut r, mut x)? }
+            if round % 2 == 0 { h.undo_to(s, mut x, mark, 60)? }
+            if round < 2 { h.commit(s, mut x)? } else { h.roll_back(s, mut x, 75)? }
+            h.clean(s, 75)?
+        }
+        // Most rows go, so that pages are merged, and with them branches.
+        let x = Txn.new()
+        for key in 0..ROWS { if key % 7 != 0 { let _ = h.write(s, mut x, TREE, key, .Delete)? } }
+        h.commit(s, mut x)?
+        h.clean(s, ROWS)?
+        let round = Round.new()
+        h.does("VACUUM", 20 * s.pages())
+        loop { match try s.go_round(mut h.w, TREE, mut round, 50) { .Ok(more) => if !more { break }, .Err(stop) => h.wait(s, stop)? } }
+        assert look_at_count(s, mut h.pw)? > 0
+    }
+}
+
+priv fn change_one(s: Store, mut h: Robbed, mut r: std.rand.Rng, mut x: Txn) needs { std.sys.Fs, std.test.Asserts } fails { Error, Stop } {
+    let key = r.below(ROWS)
+    let body = row_of(r.next(), 100 + r.below(500))
+    match r.below(4) {
+        0 => { let _ = h.write(s, mut x, TREE, key, .Delete)? }
+        1 => if h.write(s, mut x, TREE, key, .Move { to: story_key(ROWS + 1 + key) })? is .Done { let _ = h.write(s, mut x, TREE, ROWS + 1 + key, .Insert { body })? }
+        2 => { let _ = h.write(s, mut x, TREE, key, .Insert { body })? }
+        _ => { let _ = h.write(s, mut x, TREE, key, .Update { body })? }
+    }
+}
+
+test "holding, finding and reading rows go on whatever others throw out of memory" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs } {
+        let (s, h) = robbed_store()?
+        defer s.close()
+        let old = s.snapshot(std.u64.MAX)
+        // One row gets many versions, and another moves many times.
+        for n in 0u64..30 {
+            let x = Txn.new()
+            assert h.write(s, mut x, TREE, 5, .Update { body: row_of(n, 500) })? is .Done
+            assert h.write(s, mut x, TREE, 1000 + n, .Move { to: story_key(1001 + n) })? is .Done || n == 0
+            assert h.write(s, mut x, TREE, 1001 + n, .Insert { body: row_of(n, 500) })? is .Done
+            h.commit(s, mut x)?
+            if n == 0 { s.let_go(old); old = s.snapshot(std.u64.MAX) }
+            let _ = s.history.spill()?
+        }
+        let v = View { at: old, txn: 0 }
+        let body: Vec<u8> = []
+        h.does("reading an old version", 200)
+        loop { match try s.read(mut h.w, v, TREE, story_key(5), mut body) { .Ok(there) => { assert there; break }, .Err(stop) => h.wait(s, stop)? } }
+        assert body.len() > 0
+        let (now, z) = (s.snapshot(std.u64.MAX), Trail.new(story_key(1001)))
+        h.does("following a row", 400)
+        assert loop { match try s.trace(mut h.w, old, now, TREE, mut z) { .Ok(there) => break there, .Err(stop) => h.wait(s, stop)? } }
+        std.test.assert_eq("where the row went", z.key == story_key(1030), true)
+
+        let (range, rows, seen) = (Range.new([], .None, .Up), Rows.new(), 0u64)
+        h.does("reading all rows", 20 * s.pages())
+        loop {
+            match try s.scan_seen(mut h.w, v, TREE, mut range, mut rows, 50) {
+                .Ok(more) => {
+                    seen += rows.len()
+                    if !more { break }
+                }
+                .Err(stop) => h.wait(s, stop)?
+            }
+        }
+        std.test.assert_eq("rows that the old snapshot shows", seen, ROWS + 1)
+
+        let x = Txn.new()
+        for _ in 0u64..40 {
+            let (key, other) = (r.below(ROWS), r.below(ROWS))
+            h.does("holding a row", 40)
+            loop { match try s.hold_row(mut h.w, mut x, TREE, story_key(key), .Update, .None) { .Ok(_) => break, .Err(stop) => h.wait(s, stop)? } }
+            let k = Keeping.new()
+            h.does("keeping a key", 40)
+            loop { match try s.keep_key(mut h.w, mut x, TREE, story_key(other), now, mut k) { .Ok(_) => break, .Err(stop) => h.wait(s, stop)? } }
+            body.clear()
+            h.does("asking who has a key", 40)
+            loop { match try s.holder(mut h.w, mut x, TREE, story_key(key), .None, mut body) { .Ok(_) => break, .Err(stop) => h.wait(s, stop)? } }
+            h.does("asking for the last change", 40)
+            loop { match try s.last_change(mut h.w, TREE, story_key(key)) { .Ok(_) => break, .Err(stop) => h.wait(s, stop)? } }
+        }
+        h.roll_back(s, mut x, 80)?
+        s.let_go(old)
+        s.let_go(now)
+
+        let m = Measure.new()
+        h.does("measuring", 20 * s.pages())
+        loop { match try s.measure(mut h.w, TREE, mut m) { .Ok(n) => { assert n > 100; break }, .Err(stop) => h.wait(s, stop)? } }
+        h.does("guessing", 40)
+        loop { match try s.guess_leaves(mut h.w, TREE) { .Ok(n) => { assert n > 10; break }, .Err(stop) => h.wait(s, stop)? } }
+        h.does("overwriting", 40)
+        loop { match try s.overwrite(mut h.w, TREE, story_key(8), row_of(8, 600)) { .Ok(end) => { assert end.is_some(); break }, .Err(stop) => h.wait(s, stop)? } }
+        h.clean(s, 100)?
+    }
+}
+
+test "long values are stored, read, dropped and undone whatever others throw out of memory" {
+    provide { std.sys.MemFs } {
+        let (s, h) = robbed_store()?
+        defer s.close()
+        let bytes = value_bytes(1, LONG)
+        let before = s.pages()
+        let x = Txn.new()
+        let _ = h.save(s, mut x, TREE, bytes)?
+        h.roll_back(s, mut x, LONG_PAGES)?
+        save(s, mut h.pw)?
+        std.test.assert_eq("pages once it's undone", s.pages(), before)
+
+        let y = Txn.new()
+        let o = h.save(s, mut y, TREE, bytes)?
+        assert h.write(s, mut y, TREE, 2000, .Insert { body: row_bytes(Cell { seed: 1, len: 100, big: [] }, [o]) })? is .Done
+        h.commit(s, mut y)?
+        let (reading, out) = (o.read_from(0), Vec.new<u8>())
+        h.does("reading a value", 10 * LONG_PAGES)
+        loop { match try s.read_some(mut reading, mut out) { .Ok(more) => if !more { break }, .Err(stop) => h.wait(s, stop)? } }
+        assert out == bytes
+        let z = Txn.new()
+        assert h.write(s, mut z, TREE, 2000, .Delete)? is .Done
+        h.commit(s, mut z)?
+        h.clean(s, LONG_PAGES)?
+        save(s, mut h.pw)?
+        std.test.assert_eq("pages once it's dropped", s.pages(), before)
+    }
+}
+
+/// Lists pages for a value that's then given up before any is made, so others get them.
+priv fn Robbed.give_up_value(mut h: Robbed, s: Store, mut x: Txn, pages: u64) -> Vec<u64> needs { std.sys.Fs, std.test.Asserts } fails { Error, Stop } {
+    let numbers: Vec<u64> = []
+    s.numbers.with { mut n => for _ in 0..pages { numbers.push(n.reserve()) } }
+    h.does("listing pages", 10)
+    while (try s.note_pages(mut h.w, mut x, numbers[0], numbers)) is .Err(stop) { h.wait(s, stop)? }
+    s.numbers.with { mut n => for page in numbers { n.give_back(page) } }
+    numbers
+}
+
+test "undoing a value that was given up ends, though others have its pages and they don't fit into memory" {
+    provide { std.sys.MemFs } {
+        let (s, h) = robbed_store()?
+        defer s.close()
+        let x = Txn.new()
+        let listed = h.give_up_value(s, mut x, LONG_PAGES)?
+        let bytes = value_bytes(2, LONG)
+        let y = Txn.new()
+        let theirs = h.save(s, mut y, TREE, bytes)?
+        h.commit(s, mut y)?
+        save(s, mut h.pw)?
+        assert listed.contains(theirs.page)
+        let pages = s.pages()
+        h.roll_back(s, mut x, LONG_PAGES)?
+        save(s, mut h.pw)?
+        std.test.assert_eq("pages in use", s.pages(), pages)
+        let (reading, out) = (theirs.read_from(0), Vec.new<u8>())
+        h.does("reading a value", 10 * LONG_PAGES)
+        loop { match try s.read_some(mut reading, mut out) { .Ok(more) => if !more { break }, .Err(stop) => h.wait(s, stop)? } }
+        assert out == bytes
+    }
+}
+
+test "undoing that was broken off begins anew with what came on top" {
+    provide { std.sys.MemFs } {
+        let (s, h) = robbed_store()?
+        defer s.close()
+        let before = s.pages()
+        let x = Txn.new()
+        let _ = h.save(s, mut x, TREE, value_bytes(3, LONG))?
+        let mark = x.last
+        h.does("undoing half of it", 10 * LONG_PAGES)
+        while !(x.undoing is .Some((_, n)) && n > LONG_PAGES / 2) {
+            let .Err(stop) = try s.undo_to(mut h.w, mut x, .None) else {
+                std.test.fail_msg("it was undone at once")
+                return
+            }
+            h.wait(s, stop)?
+        }
+        assert x.last == mark
+        let _ = h.save(s, mut x, TREE, value_bytes(4, LONG))?
+        h.undo_to(s, mut x, mark, LONG_PAGES)?
+        h.roll_back(s, mut x, LONG_PAGES)?
+        save(s, mut h.pw)?
+        std.test.assert_eq("pages once all is undone", s.pages(), before)
+    }
+}
+
+test "undoing goes on where only the record that it's done was missing" {
+    provide { std.sys.MemFs } {
+        let (s, h) = robbed_store()?
+        defer s.close()
+        let before = s.pages()
+        let x = Txn.new()
+        let o = h.save(s, mut x, TREE, value_bytes(5, 20_000))?
+        let .Some(at) = x.last else {
+            std.test.fail_msg("nothing to undo")
+            return
+        }
+        let shape = shape(o.len, 4096)
+        let pages = s.read_list(o.page, o.page, shape, 0)?.pages
+        pages.push(o.page)
+        for page in pages { s.free_made(page, o.page, x.id)? }
+        x.undoing = .Some((at, pages.len()))
+        h.roll_back(s, mut x, 1)?
+        save(s, mut h.pw)?
+        std.test.assert_eq("pages once it's undone", s.pages(), before)
+    }
+}
+
+test "trees are made, undone, dropped and freed whatever others throw out of memory" {
+    provide { std.sys.MemFs } {
+        let (s, h) = robbed_store()?
+        defer s.close()
+        let before = s.pages()
+        for undone in [true, false] {
+            let x = Txn.new()
+            h.does("making a tree", 20)
+            let t = loop { match try s.make_tree(mut h.w, mut x, if undone { 20 } else { 21 }) { .Ok(t) => break t, .Err(stop) => h.wait(s, stop)? } }
+            for key in 0u64..500 { assert h.write(s, mut x, t, key, .Insert { body: row_of(key, 600) })? is .Done }
+            if undone { h.roll_back(s, mut x, 600)? } else {
+                h.commit(s, mut x)?
+                let y = Txn.new()
+                h.does("dropping a tree", 20)
+                while (try s.drop_tree(mut h.w, mut y, t)) is .Err(stop) { h.wait(s, stop)? }
+                h.commit(s, mut y)?
+            }
+            h.clean(s, 600)?
+            save(s, mut h.pw)?
+            std.test.assert_eq("pages once it's gone (undone: $undone)", s.pages(), before)
+        }
+    }
+}
