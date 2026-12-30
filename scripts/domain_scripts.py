@@ -1,6 +1,24 @@
 """Scripts about domains, for scripts/sql_diff.py."""
 
 CHOSEN = [
+    *[[
+        "create sequence s",
+        "create domain d as text %s constraint good check (value <> 'bad')" % rule,
+        "create table t (id int primary key, a text, b d generated always as (a) stored)",
+        "create view v as select id, a from t",
+        "insert into t values (0, 'old')",
+        *[q for x in ("null", "'bad'", "'x'") for way in (
+            "insert into t values (1, @)", "insert into t (a, id) values ('m', 2), (@, 1)", "insert into t select n, @ from generate_series(1, 2) n", "insert into t values (1, @, default)",
+            "insert into t values (0, 'm') on conflict (id) do update set a = @", "merge into t using (values (0), (1)) s (i) on id = i when matched then update set a = @ when not matched then insert (id, a) values (i, @)",
+            "update t set a = @, b = default", "insert into v values (1, @)", "update v set a = @",
+        ) for q in (way.replace("@", x), "select * from t order by id", "delete from t where id > 0", "update t set a = 'old'")],
+        "insert into t default values",
+        "alter table t add e d generated always as (a || '!') stored",
+        "insert into t values (3, 'z')",
+        "insert into t values (4, null)",
+        "select * from t order by id",
+        "select nextval('s')",
+    ] for rule in ("not null", "check (value is not null)", "default nextval('s')::text not null", "default 'bad' not null")],
     [
         "create domain pos as int check (value > 0)",
         "create domain nn as int not null",
@@ -774,7 +792,9 @@ def script(r):
         columns["w"] = (r.choice([d for d in over if over[d] != "int[]"] or ["a"]), "[]")
     if over[columns.get("w", ("a", ""))[0]] == "int[]":
         columns.pop("w", None)
-    out.append("create table t (id int primary key, %s)" % ", ".join("%s %s%s%s" % (c, d, many, r.choice(["", "", "", " not null", " default null", " default " + r.choice(WORTH[over[d]]) if not many else ""])) for c, (d, many) in columns.items()))
+    made = [(d, c) for c, (e, many) in columns.items() if not many for d in over if over[d] == over[e]]
+    gen = ", g %s generated always as (%s) stored" % r.choice(made) if made and r.random() < 0.35 else ""
+    out.append("create table t (id int primary key, %s%s)" % (", ".join("%s %s%s%s" % (c, d, many, r.choice(["", "", "", " not null", " default null", " default " + r.choice(WORTH[over[d]]) if not many else ""])) for c, (d, many) in columns.items()), gen))
 
     def value(c=None, d=None):
         d, many = columns[c] if c else (d, "")

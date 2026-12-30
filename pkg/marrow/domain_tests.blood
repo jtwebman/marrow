@@ -202,6 +202,87 @@ test "rows from before a rule can still go, though an index casts them to the do
     }
 }
 
+/// Ways to give the generated column of `kept` a value: `@` is what it's made from. Row 0 is there already.
+const WAYS: [str; 14] = [
+    "insert into kept values (1, @)", "insert into kept (a, id) values ('m', 2), (@, 1)", "insert into kept select 1, @", "insert into kept select n, @ from generate_series(1, 2) n", "insert into kept values (1, @, default)"
+    "insert into kept values (1, @) on conflict (id) do nothing", "insert into kept values (0, 'm') on conflict (id) do update set a = @", "with w as (insert into kept values (1, @) returning *) select from w"
+    "merge into kept using (values (1)) s (i) on id = i when not matched then insert (id, a) values (i, @)", "merge into kept using (values (0)) s (i) on id = i when matched then update set a = @"
+    "update kept set a = @", "update kept set a = @, b = default", "insert into shown values (1, @)", "update shown set a = @"
+]
+
+test "a generated column of a domain gets its value however a row comes, and keeps to the domain's rules" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("create sequence s; create schema k")?
+        for (rule, no_null) in [
+            ("not null", "23502 domain k.d does not allow null values"), ("check (value is not null)", "23514 value for domain k.d violates check constraint \"d_check\"")
+            ("default nextval('s')::text not null", "23502 domain k.d does not allow null values"), ("default 'bad' not null", "23502 domain k.d does not allow null values")
+        ] {
+            says(mut c, "create domain k.d as text $rule constraint good check (value <> 'bad')", "CREATE DOMAIN")
+            says(mut c, "create table kept (id int primary key, a text, b k.d generated always as (a) stored)", "CREATE TABLE")
+            says(mut c, "create view shown as select id, a from kept", "CREATE VIEW")
+            says(mut c, "insert into kept values (0, 'old')", "INSERT 0 1")
+            keeps_out(mut c, rule, "null", .Null, no_null)
+            keeps_out(mut c, rule, "'bad'", .Text("bad"), "23514 value for domain k.d violates check constraint \"good\"")
+            says(mut c, "insert into kept default values", no_null)
+            for way in WAYS {
+                let q = way.replace("@", "'x'")
+                let got = told(mut c, q, [])
+                std.test.assert_eq("$rule: $q gave $got", got.starts_with("2"), false)
+                says(mut c, "select count(*) filter (where b = 'x') > 0, bool_and(a = b) from kept", "t|t")
+                let _ = c.run("delete from kept where id > 0; update kept set a = 'old'")?
+            }
+            std.test.assert_eq("COPY, $rule", copied(mut c, "1\tx\n"), "COPY 1")
+            std.test.assert_eq("bulk load, $rule", bulk_loaded(mut c, [.Int4(2), .Text("y")]), "COPY 1")
+            says(mut c, "alter table kept add e k.d generated always as (a || '!') stored", "ALTER TABLE")
+            says(mut c, "insert into kept values (3, 'z')", "INSERT 0 1")
+            says(mut c, "select * from kept order by id", "0|old|old|old!/1|x|x|x!/2|y|y|y!/3|z|z|z!")
+            let _ = c.run("drop table kept cascade; drop domain k.d")?
+        }
+        // A rule that lets nulls by.
+        says(mut c, "create domain k.d as int default nextval('s') check (value > 0)", "CREATE DOMAIN")
+        says(mut c, "create table kept (a int, b k.d generated always as (a) stored)", "CREATE TABLE")
+        says(mut c, "insert into kept values (4), (null)", "INSERT 0 2")
+        says(mut c, "insert into kept values (0)", "23514 value for domain k.d violates check constraint \"d_check\"")
+        says(mut c, "select a, b from kept order by a", "4|4/null|null")
+        says(mut c, "select nextval('s')", "1")
+    }
+}
+
+/// Whichever way the value is tried, it's refused and nothing changes.
+fn keeps_out(mut c: Connection, rule: str, value: str, given: types.Value, want: str) needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } {
+    for way in WAYS {
+        let q = way.replace("@", value)
+        let got = told(mut c, q, [])
+        std.test.assert_eq("$rule: $q gave $got", got, want)
+    }
+    let line: str = if given is .Text(t) { "1\t$t\n" } else { "1\t\\N\n" }
+    std.test.assert_eq("COPY of $value, $rule", copied(mut c, line), want)
+    std.test.assert_eq("bulk load of $value, $rule", bulk_loaded(mut c, [.Int4(1), given.clone()]), want)
+    says(mut c, "select id, a, b from kept", "0|old|old")
+}
+
+fn copied(mut c: Connection, data: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let how: Result<str, expr.Error> = try {
+        c.copy_in("copy kept from stdin")?
+        c.send(std.bytes.of_str(data))?
+        c.end_copy()?
+    }
+    match how { .Ok(tag) => tag.clone(), .Err(e) => "${e.code} ${e.message}" }
+}
+
+fn bulk_loaded(mut c: Connection, row: [types.Value]) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let how: Result<str, expr.Error> = try {
+        c.copy_in("copy kept from stdin (format binary)")?
+        c.send_row(row)?
+        c.end_copy()?
+    }
+    match how { .Ok(tag) => tag.clone(), .Err(e) => "${e.code} ${e.message}" }
+}
+
 test "a domain takes along what's made of it, and nothing else" {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
         let db = open("app.db", FEW)?
@@ -584,6 +665,13 @@ test "views show columns of domains as they are, and what's changed through them
         says(mut c, "merge into over_v using (values (1, 0)) s (i, n) on over_v.id = s.i when matched then update set a = n", "23514 value for domain pos violates check constraint \"pos_check\"")
         says(mut c, "select id, a, b, w from t order by id", "1|11|20|one/2|30|40|two/3|9|3|w/4|12|3|w")
         says(mut c, "create or replace view over_v as select id, a::int as a from v", "42P16 cannot change data type of view column \"a\" from pos to integer")
+        says(mut c, "create type mood as enum ('sad')", "CREATE TYPE")
+        says(mut c, "create view kinds as select 1::small as s, 'sad'::mood as m, array['sad'::mood] as ms", "CREATE VIEW")
+        says(mut c, "create or replace view kinds as select 1 as s, 'sad'::mood as m, array['sad'::mood] as ms", "42P16 cannot change data type of view column \"s\" from small to integer")
+        says(mut c, "create or replace view kinds as select 1::small as s, 'sad' as m, array['sad'::mood] as ms", "42P16 cannot change data type of view column \"m\" from mood to text")
+        says(mut c, "create or replace view kinds as select 1::small as s, 'sad'::mood as m, 7 as ms", "42P16 cannot change data type of view column \"ms\" from mood[] to integer")
+        says(mut c, "drop view kinds", "DROP VIEW")
+        says(mut c, "drop type mood", "DROP TYPE")
         says(mut c, "alter table t alter a type int", "0A000 cannot alter type of a column used by a view or rule")
         says(mut c, "alter domain pos rename to positive", "ALTER DOMAIN")
         says(mut c, "select pg_get_viewdef('v'::regclass)", "select id, a, w, b::positive as p from t where a > 5;")

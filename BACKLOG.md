@@ -475,6 +475,13 @@ None right now.
 - do: in Blood, `rows(x)[i] == "y"`, `rows(x)[i].name.len()` and `whole(r).name.len()` each copied the whole text, and `.clone()` of one copied it twice, on 0.0.26 too. Our branch `lend-through-calls` lends them instead. Left: a list inside what the call returned (`whole(r).cells[0].len()`), where nothing proves yet that the list stays as it is between fetching the element and its use.
 - done when: none of these copies, reads that need their copy still have it, both are tested in Blood's suite, there's an issue with the diff, the fix is on the fork's `marrow` branch, and Marrow's queries are measured before and after.
 
+### S0-N Put the next stage back as it was first written
+- status: todo
+- deps: S0-I
+- note: a workaround that got into 51c87d65 (2026-12-29). Blood refused to pass a `Vec` field of a `mut` slice's element as a read slice (`live_view`), so `next_stage` in `pkg/run/windowing.blood` was split, with `Windowed.sorted_for` taking half. The fix is ready: anomalyco/blood#12390, commit 3e35d36ab on the fork's branch `reads-through-mut-slice`. It waits because the pin stays for 0.2.0. With it, the function as first written passes `blood check pkg/run` and that package's tests (Windows).
+- do: put the fix on the fork's `marrow` branch (unless a release has it by then) and move the pin. Then put the body of `sorted_for` back into `next_stage`, with `let w = x.view_of_mut()` as its first line and `w[0]` wherever `x.view()` or `w` stands now, so also `found_at(w[0].now, ..)`, which is what Blood refused. `sorted.weigh_stack()?`, which d067998d added since, stays.
+- done when: `Windowed.sorted_for` is gone, and the full set passes with the new pin.
+
 ### S0-B Fix what we worked around in Blood
 - status: todo
 - deps: S0-C
@@ -719,6 +726,12 @@ Before step 5, because everything should work before we test connections and spe
 - deps: S6-3
 - do: each query and step gives those inside it a share of its own share of the memory (`Reader.set_up`, `Merger.new`), so little is left after many levels, though nobody uses what was set aside. With the default memory and tables of two rows, `EXCEPT` with a `LIMIT` gets `53200` between 60 and 70 levels, `EXCEPT` alone between 80 and 90, and a `UNION ALL` in which every level casts another column before 60. The stack would let the first two go to 104 and 176 (`pkg/run/stack.blood`). Share it out by who needs it at once.
 - done when: each shape in `scripts/stack.py` gets its answer on a server with the default memory, at the limit that the script finds, and no statement takes more than its limit.
+
+### S6-3r A domain's name in errors from inside WITH
+- status: todo
+- deps: none
+- found (2026-12-29): for a generated column, `with w as (insert ..)` says `domain public.d does not allow null values` where the same insert alone says `domain d`, as stock does. `Client.know_types` gives only the statement's own table the names that the session sees, not the ones that a `WITH` changes. Nothing else differs.
+- done when: both say the same.
 
 ### S6-3q Two gaps in counting how deep a query nests
 - status: todo

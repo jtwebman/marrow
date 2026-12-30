@@ -1037,6 +1037,18 @@ def cuts_equal_numbers(statement, a, b):
     return a.split("\t|\t")[0] == b.split("\t|\t")[0] and rows[0] == rows[1]
 
 
+def cuts_equal_text(statement, a, b):
+    """Whether they only differ in how many spaces some values of `char(n)` end with, where a limit leaves some of several that are equal."""
+    if not re.search(r"\border by\b.*\b(limit|offset)\b", statement) or not (a.startswith("ok") and b.startswith("ok")):
+        return False
+    (head, *x), (other, *y) = (z.split("\t|\t") for z in (a, b))
+    padded = [c.endswith(":bpchar") for c in head.split("\t")[2:]]
+    if head != other or not any(padded) or not all(r.count("\t") + 1 == len(padded) for r in x + y):
+        return False
+    same = [sorted("\t".join(c.rstrip(" ") if p else c for c, p in zip(r.split("\t"), padded)) for r in rows) for rows in (x, y)]
+    return same[0] == same[1]
+
+
 def items(text):
     """The items of a list, up to its end or whatever closes it, and what's left of the text."""
     out, start, deep, i, quoted = [], 0, 0, 0, False
@@ -1287,6 +1299,10 @@ def allowed(statement, a, b, before, script):
         return "a default that says the same with other casts"
     if statement.startswith("alter table") and a.startswith(("err\t42", "err\t22")) and b.startswith("err\t0A000\tcannot alter type of a column used by a view or rule"):
         return "the first of two mistakes"
+    if statement.startswith("alter table") and a.startswith("err\t0A000\tcannot alter type of a column used by a generated column") and b.startswith("err\t0A000\tcannot alter type of a column used by a view or rule"):
+        return "which of several things is in the way of a column's type"
+    if " generated always as (" in script and statement.startswith("insert") and a.startswith(("err\t23502\tdomain", "err\t23514\tvalue for domain")) and b.startswith("err\t23502\tnull value in column"):
+        return "the first of two mistakes"
     if statement.startswith("prepare ") and a == "ok\tPREPARE" and b.startswith("err\t22"):
         return "a constant that doesn't fit is told at PREPARE"
     if statement.startswith("prepare ") and a.startswith("err\t42704") and b.startswith("err\t42P01"):
@@ -1362,6 +1378,8 @@ def allowed(statement, a, b, before, script):
         return "stock mixes up two parts of grouping sets that are the same for a column that's never null"
     if cuts_equal_numbers(statement, a, b):
         return "which of several equal numbers a limit leaves"
+    if cuts_equal_text(statement, a, b):
+        return "which of several equal texts a limit leaves"
     # How a query in a WITH may read itself is checked before anything else there.
     in_rounds = re.compile(r"err\t(42P19\trecursive (reference|query)|0A000\t(mutual recursion|\S.* in a recursive query is not implemented))")
     if "with recursive " in statement and in_rounds.match(a) and b.startswith(("err\t42", "err\t0A000")):
