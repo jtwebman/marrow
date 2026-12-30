@@ -476,11 +476,9 @@ None right now.
 - done when: none of these copies, reads that need their copy still have it, both are tested in Blood's suite, there's an issue with the diff, the fix is on the fork's `marrow` branch, and Marrow's queries are measured before and after.
 
 ### S0-N Put the next stage back as it was first written
-- status: todo
-- deps: S0-I
-- note: a workaround that got into 51c87d65 (2026-12-29). Blood refused to pass a `Vec` field of a `mut` slice's element as a read slice (`live_view`), so `next_stage` in `pkg/run/windowing.blood` was split, with `Windowed.sorted_for` taking half. The fix is ready: anomalyco/blood#12390, commit 3e35d36ab on the fork's branch `reads-through-mut-slice`. It waits because the pin stays for 0.2.0. With it, the function as first written passes `blood check pkg/run` and that package's tests (Windows).
-- do: put the fix on the fork's `marrow` branch (unless a release has it by then) and move the pin. Then put the body of `sorted_for` back into `next_stage`, with `let w = x.view_of_mut()` as its first line and `w[0]` wherever `x.view()` or `w` stands now, so also `found_at(w[0].now, ..)`, which is what Blood refused. `sorted.weigh_stack()?`, which d067998d added since, stays.
-- done when: `Windowed.sorted_for` is gone, and the full set passes with the new pin.
+- status: doing
+- note: a workaround got into 51c87d65 (2026-12-29): `next_stage` in `pkg/run/windowing.blood` was split because Blood refused to pass a `Vec` field of a `mut` slice's element as a read slice (anomalyco/blood#12390). It's out again, before 0.2.0 and not after it, because the pin had to move anyway: Blood also refused an atomic operation through a `view` in a field (anomalyco/blood#12826), which the library's memory needs. The pin is now 485978283, f3bb183c5907 and those two fixes.
+- done when: the full set passes with the new pin, and Blood's own tests fail nowhere where they didn't with the old one.
 
 ### S0-B Fix what we worked around in Blood
 - status: todo
