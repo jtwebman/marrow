@@ -20,6 +20,27 @@ fn begin_query(mut c: Connection, query: str) -> bool needs { std.sys.Fs, std.sy
     c.fetch()?
 }
 
+/// Lets each run two queries again and again, as a pool does.
+fn warm_up(mut all: Vec<Connection>) needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { expr.Error } {
+    for round in 0i32..3 {
+        for c in mut all {
+            std.test.assert_eq("one row", c.query("select v from t where id = $$1", [.Int4(round + 1)])?.rows.len(), 1)
+            std.test.assert_eq("one row", c.query("select count(*) from t where id < $$1", [.Int4(round + 1)])?.rows.len(), 1)
+        }
+    }
+}
+
+/// How many idle connections have all the plans that they want.
+fn with_plans(db: Db) -> u64 {
+    let n: u64 = 0
+    for slot in 0..db.options.most_connections {
+        let kit = db.take_kit(slot)
+        if kit.len() > 0 && kit[0].plans.sets() == 2 && kit[0].plans.count() == 1 { n += 1 }
+        db.put_kit(slot, move kit)
+    }
+    n
+}
+
 /// Opens connections until there's no memory for another, and gives them with what the last one was told.
 fn open_all(db: Db) -> (Vec<Connection>, str) from { db } {
     let all = Vec.new_linear<Connection>()
@@ -131,8 +152,10 @@ test "a worker never takes more than its connection paid for it" {
             let c = db.connect()?
             defer c.close()
             work_hard(mut c, 4000)
-            let paid = c.room - (cost_of_connection(8192) - store.Worker.cost(8192, FEW_BRANCHES))
-            std.test.assert_eq("with $mb MB it takes ${c.worker.weight()} of $paid", c.worker.weight() <= paid, true)
+            let kit = db.take_kit(c.slot)
+            let (took, paid) = (kit[0].worker.weight(), store.Worker.cost(8192, kit[0].branches))
+            db.put_kit(c.slot, move kit)
+            std.test.assert_eq("with $mb MB it takes $took of $paid", took <= paid, true)
         }
     }
 }
@@ -184,5 +207,58 @@ test "a connection works with as little memory as a database may have" {
         work_hard(mut c, 1000)
         let sorted = c.query("select a.id from t a join t b using (id) order by a.v desc, a.id", [])?
         std.test.assert_eq("rows", sorted.rows.len(), 858)
+    }
+}
+
+test "a usual pool keeps its plans, and gives them up when every connection has a transaction and a query at the same time" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let options = Options {}
+        let db = open("app.db", options)?
+        defer db.close()
+        let first = db.connect()?
+        must_do(mut first, "create table t (id int primary key, v text); insert into t select i, repeat('x', 100) from generate_series(1, 1000) i")
+        first.close()
+        let (all, _) = open_all(db)
+        std.test.assert_eq("connections", all.len_linear(), options.most_connections)
+        let warm = try warm_up(mut all)
+        let (kept, idle) = (with_plans(db), db.memory_used())
+        let (i, told, refused) = (0i32, "", 0u64)
+        for c in mut all {
+            i += 1
+            let both: Result<bool, expr.Error> = try {
+                c.run("begin; insert into t values (${10_000 + i}, 'y'); update t set v = 'z' where id = $i")?
+                begin_query(mut c, "select a.id, b.v from t a join t b on b.id = 1001 - a.id where a.v > 'a'")?
+            }
+            if both is .Err(e) {
+                told = "connection $i with ${db.memory_used()}: ${e.message}"
+                refused += 1
+            }
+        }
+        let used = db.memory_used()
+        for c in mut all { if !((try c.fetch()) is .Ok(true)) { refused += 1 } }
+        close_all(move all)
+        std.test.assert_eq("it warms up", warm.is_ok(), true)
+        std.test.assert_eq("with $idle bytes they kept their plans", kept, options.most_connections)
+        std.test.assert_eq("$refused refused, the last: $told", refused, 0)
+        std.test.assert_eq("they fit", used <= options.memory_mb << 20, true)
+    }
+}
+
+test "places for more connections than there's memory for are refused, and the database can be opened with fewer" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let refused: Result<Db, expr.Error> = try open("app.db", Options { memory_mb: 16, most_connections: 1_000_000 })
+        match move refused {
+            .Ok(db) => {
+                db.close()
+                std.test.fail_msg("there was room after all")
+            }
+            .Err(e) => std.test.assert_eq("refused", e.code, "53200")
+        }
+        let db = open("app.db", Options { memory_mb: 16, most_connections: 10_000 })?
+        defer db.close()
+        std.test.assert_eq("a place is paid", db.memory_used() > 10_000 * std.mem.size_of<std.sync.Mutex<Vec<Kit>>>(), true)
+        let c = db.connect()?
+        defer c.close()
+        must_do(mut c, "select 1")
     }
 }
