@@ -58,9 +58,9 @@ Tools that read tables or columns without `ORDER BY` can list them in another or
 
 ## What else can start
 
-A quick look at more libraries and tools: each connects the way it does by itself, makes a table, puts a row in, reads it and lists the tables, beside stock Postgres. That says that you can start with one, not that all of it works. Tested on 2026-12-30 with `main`; 0.2.0 is older.
+A quick look at more libraries and tools: each connects the way it does by itself, makes a table, puts a row in, reads it and lists the tables and their columns, beside stock Postgres. A few also change a table or run a migration. **Nothing else was tried,** so "yes" says that you can start with one, not that all of it works. Tested on 2026-12-30 with 0.2.1.
 
-| | works | with 0.2.0 |
+| | starts | with 0.2.0 |
 |---|---|---|
 | Ruby on Rails (ActiveRecord 8.1) | yes, but loading a `schema.rb` made with Postgres fails: delete its line `enable_extension "pg_catalog.plpgsql"` | couldn't connect |
 | Hibernate 7.1, and so Spring Boot with JPA | yes | couldn't connect |
