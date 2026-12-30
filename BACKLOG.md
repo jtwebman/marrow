@@ -1125,8 +1125,13 @@ Before step 5, because everything should work before we test connections and spe
 - status: doing
 - deps: S6-13
 - do: look at the choices first and write down the decision: Blood's own TLS, which isn't audited, a proxy in front that we document, or a library that is audited, for which Marrow would need FFI. Then certificates, `sslmode=require` and `verify-full`, and channel binding (`SCRAM-SHA-256-PLUS`).
-- decided (2026-12-30): Blood's own, off until there's a certificate (`plan.md`, "Decided without asking"). To mend in Blood first: it refuses a certificate file with text around the certificate, and one that is its own authority, and `openssl req -x509 -text`, as Postgres's manual has it, makes both.
-- done when: `psql`, psycopg and node-postgres connect with `sslmode=verify-full`, or `docs/server.md` shows a tested way with a proxy.
+- decided (2026-12-30): Blood's own, off until there's a certificate (`plan.md`, "Decided without asking"), and with TLS 1.2, which we add to it.
+- parts, in this order:
+  1. done: Blood reads the certificate and key files that OpenSSL writes (anomalyco/blood#13084 and #12953, branch `tls-certs` of our fork).
+  2. TLS 1.3 in the event loop: after `SSLRequest`, and direct as in Postgres 17. Handshakes run in threads of their own. Files loaded again without a restart. `--allow-plain`.
+  3. TLS 1.2 for servers in Blood (anomalyco/blood#4160), read by someone who didn't write it.
+  4. Channel binding (`SCRAM-SHA-256-PLUS`), and a tested proxy in the docs.
+- done when: `psql`, psycopg, node-postgres and Npgsql connect with `sslmode=verify-full`, also with TLS 1.2, and a client that can't is told why. 1,000 logins at once with an RSA key don't hold up others.
 
 ### S6-13b Who sees which rows and columns
 - status: doing (row-security)
