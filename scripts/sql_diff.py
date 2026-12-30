@@ -1578,7 +1578,7 @@ def allowed(statement, a, b, before, script):
     if statement.startswith("select") and "_recordset(" in statement and " limit " in statement and a.startswith(("err\t22", "err\t23")) and b.startswith("ok"):
         return "a mistake in a row past the limit"
     # Stock reads such a text element by element, and a literal before it knows whether there's a row for it.
-    if "create domain" in script and re.search(r"'\{.*\}'|\$\d(::text\))?::\w+\[\]", statement) and a.startswith(("err\t22", "err\t23502\tdomain", "err\t23514\tvalue for domain")):
+    if "create domain" in script and re.search(r"'\{.*\}'|\$\d(::text\))?::(\w+\[\]|c\d+$)", statement) and a.startswith(("err\t22", "err\t23502\tdomain", "err\t23514\tvalue for domain")):
         if b.startswith(("err\t22", "err\t23502\t", "err\t23514\t", "err\t42601\tmultiple assignments")):
             return "whether a wrong array of a domain or another mistake is told first"
         if re.match(r"ok\t(UPDATE|INSERT 0|SELECT|MERGE) 0(\t|$)", b):
