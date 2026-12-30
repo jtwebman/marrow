@@ -155,6 +155,7 @@ Forgetting a check should be a refusal and not a hole, so there are few places t
 - **A transaction has 10 minutes** unless the client says otherwise, busy or idle. `set transaction_timeout to 0` takes the limit away. Loads and changes to tables get 10 more minutes whenever they get further.
 - **No limit is forgotten.** Stock drops them all after an error, also when the transaction goes on from a savepoint, and doesn't look while a `COPY` waits for its client or a client doesn't read its answer. Here time is up when it's up. A client that doesn't read is cut off without a word.
 - **A limit set in a transaction** replaces the usual one from then on, but not one that the client chose earlier. As in Postgres, that one stays until the transaction ends, or until it's set to 0. A snapshot that was already taken keeps its own 10 minutes, and then reading with it fails with `72000`.
+- **A client that vanished isn't noticed yet,** because there's no TCP keepalive. Its transaction ends at `transaction_timeout`. Outside a transaction it keeps its connection until the server stops, or until `idle_session_timeout`, which is off unless you set it: `ALTER ROLE ALL SET idle_session_timeout = '1h'`. That also ends idle connections of a pool.
 - **The error doesn't say what it waited for,** where stock adds a `CONTEXT` for locks.
 
 ### COPY
