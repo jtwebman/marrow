@@ -14,7 +14,7 @@ NOTICE = """// What Postgres's system tables are like, and what's in them in eve
 
 TYPES = [x for x in OURS if x not in ("_pg_node_tree", "unknown")]
 # Types that no column can have, but that stand in the rows of functions.
-PSEUDO = ["unknown", "cstring", "internal", "record", "void", "trigger"]
+PSEUDO = ["unknown", "cstring", "_cstring", "internal", "record", "void", "trigger", "any", "anyarray", "anyenum", "index_am_handler", "table_am_handler"]
 
 # Tables whose rows we make from the database, or that are empty as long as we don't have what they list.
 OWN = """pg_class pg_attribute pg_namespace pg_index pg_constraint pg_attrdef pg_sequence pg_depend pg_database pg_authid
@@ -24,6 +24,7 @@ OWN = """pg_class pg_attribute pg_namespace pg_index pg_constraint pg_attrdef pg
     pg_seclabel pg_shseclabel pg_default_acl pg_init_privs pg_db_role_setting""".split()
 # Views about the session itself, whose rows it makes when they're read.
 VIEWS = ["pg_prepared_statements", "pg_cursors"]
+CASTS = " and ".join(f"{end} in (select oid from pg_type where typname::text = any (array{TYPES}) and typnamespace = 11)" for end in ("castsource", "casttarget"))
 # Tables with the same rows in every database, and which of them.
 FIXED = {
     "pg_type": f"typname::text = any (array{TYPES + PSEUDO}) and typnamespace = 11",
@@ -31,7 +32,9 @@ FIXED = {
     "pg_proc": f"""oid in (select unnest(array[typinput, typoutput, typreceive, typsend, typmodin, typmodout, typanalyze, typsubscript]::oid[]) from pg_type
         where typname::text = any (array{TYPES + PSEUDO}) and typnamespace = 11 union all select amhandler from pg_am union all
         select lanvalidator from pg_language where lanname = 'internal' union all
+        select castfunc from pg_cast where {CASTS} union all
         select oid from pg_proc where proname in ('enum_in', 'enum_out', 'enum_recv', 'enum_send', 'domain_in', 'domain_recv'))""",
+    "pg_cast": CASTS,
     "pg_am": "amname in ('heap', 'btree')",
     "pg_language": "lanname = 'internal'",
     "pg_tablespace": "true",

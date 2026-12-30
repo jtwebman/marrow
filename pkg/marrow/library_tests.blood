@@ -337,6 +337,70 @@ test "a plan that's kept doesn't keep the time" {
     }
 }
 
+test "intervals are written and read the way IntervalStyle says, and what's kept means the same in every style" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let span = "select '-1 2:03'::interval::text, array['1 day'::interval]::text, row('1 mon'::interval)::text, to_json('1 day'::interval), '2:00'::interval::text || ''"
+        let make = "create table kept (id int, a interval default '-1 2:03', b text default ('-1 2:03'::interval)::text, c bool check (a <> '-7 1:00'))"
+        let steps: [(str, str)] = [
+            ("spans", "-1 days +02:03:00|{\"1 day\"}|(\"1 mon\")|\"1 day\"|02:00:00")
+            ("set intervalstyle to iso_8601", "SET"), ("spans", "P-1DT2H3M|{P1D}|(P1M)|\"P1D\"|PT2H"), ("show intervalstyle", "iso_8601")
+            ("begin", "BEGIN"), ("set local intervalstyle to 'postgres_verbose'", "SET"), ("spans", "@ 1 day -2 hours -3 mins ago|{\"@ 1 day\"}|(\"@ 1 mon\")|\"@ 1 day\"|@ 2 hours"), ("rollback", "ROLLBACK")
+            (make, "CREATE TABLE"), ("create view seen as select a, interval '-1 2:03' as b from kept", "CREATE VIEW"), ("set intervalstyle to sql_standard", "SET")
+            ("spans", "-1 2:03:00|{\"1 0:00:00\"}|(0-1)|\"1 0:00:00\"|2:00:00"), ("insert into kept (id) values (1) returning a::text, b", "+0-0 -1 +2:03:00|+0-0 -1 +2:03:00")
+            ("insert into kept values (2, '-7 1:00') returning a::text", "-7 1:00:00"), ("insert into kept values (2, '-7 +1:00')", "23514"), ("select b::text from seen where a < '-2 day'", "+0-0 -1 +2:03:00")
+            ("create table other (a interval default '-1 2:03')", "0A000"), ("create view other as select interval '-1 2:03' as a", "0A000"), ("alter table kept add check (a <> '-1 2:03')", "0A000"), ("alter table kept alter a set default '-1 2:03'", "0A000")
+            ("create table other (a interval)", "CREATE TABLE"), ("insert into other values ('-1 2:03')", "INSERT 0 1"), ("create table more (a interval default '-1 +2:03')", "CREATE TABLE"), ("insert into more default values", "INSERT 0 1")
+            ("reset intervalstyle", "RESET"), ("select o.a::text, m.a::text from other o, more m", "-1 days -02:03:00|-1 days +02:03:00"), ("set intervalstyle to nope", "22023"), ("show max_identifier_length", "63"), ("set max_identifier_length to 63", "55P02")
+        ]
+        for (query, want) in steps {
+            let got = asked(mut c, if query == "spans" { span } else { query })
+            std.test.assert_eq("$query: $got", got, want)
+        }
+    }
+}
+
+test "what a session knows and what the system has can be read as rows, as drivers and tools do when they connect" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let steps: [(str, str)] = [
+            // pgjdbc, and with it Hibernate and Liquibase
+            ("select count(*), min(word), string_agg(word, ',') filter (where catcode = 'T' and not barelabel) from pg_catalog.pg_get_keywords() where word <> all ('{abort,all}'::text[])", "497|absent|isnull,notnull,overlaps")
+            ("select k from pg_get_keywords() k where word = 'year'", "(year,U,f,unreserved,\"requires AS\")"), ("select (pg_get_keywords()).word order by 1 limit 1", "abort")
+            ("select string_agg(a || baredesc, ' ') from pg_get_keywords() as k (a, b, c) where b = 'T' and a < 'c'", "authorizationcan be bare label binarycan be bare label")
+            ("create table keyed (a int, b int, c int, primary key (c, a))", "CREATE TABLE")
+            ("select string_agg((k).x || ':' || (k).n, ' ') from (select information_schema._pg_expandarray(indkey) as k from pg_index where indrelid = 'keyed'::regclass) q", "3:1 1:2")
+            ("select string_agg(x || n::text, ' ') from information_schema._pg_expandarray(array['a', null, 'c'])", "a1 c3"), ("select count(*) from information_schema._pg_expandarray(null::int[])", "0")
+            ("select _pg_expandarray(array[1])", "42883"), ("select information_schema.pg_get_keywords()", "42883")
+            // pgAdmin and DBeaver
+            ("select set_config('bytea_output', 'hex', false) from pg_show_all_settings() where name = 'bytea_output'", "hex"), ("set work_mem = '8MB'", "SET"), ("begin transaction isolation level repeatable read", "BEGIN")
+            ("select name, setting, unit, context, vartype, source, min_val, max_val, enumvals, boot_val, reset_val, sourceline, pending_restart from pg_settings where name = 'work_mem'", "work_mem|8192|kB|user|integer|session|64|2147483647|-|4096|4096|-|f")
+            ("select setting, source, enumvals from pg_settings where name = 'transaction_isolation'", "repeatable read|override|{serializable,\"repeatable read\",\"read committed\",\"read uncommitted\"}"), ("commit", "COMMIT")
+            ("select setting, context, category from pg_settings where name = 'fsync'", "on|sighup|Write-Ahead Log / Settings"), ("select count(*) from pg_settings where name in ('role', 'is_superuser', 'my.own')", "0")
+            ("select count(*) from pg_available_extensions(), pg_available_extension_versions(), pg_seclabels", "0"), ("select seq_scan, pg_stat_get_numscans(relid), heap_blks_read from pg_stat_user_tables join pg_statio_user_tables using (relid)", "0|0|0")
+            ("select castsource::regtype::text, casttarget::regtype::text, castcontext, castmethod, proname from pg_cast join pg_proc p on p.oid = castfunc where castsource = 23 and casttarget = 20", "integer|bigint|i|f|int8")
+            ("select string_agg(distinct c.tableoid::regclass::text, ','), string_agg(distinct a.tableoid::regclass::text, ',') from pg_class c join pg_attribute a on attrelid = c.oid where c.oid = 'keyed'::regclass", "pg_class|pg_attribute")
+            ("insert into keyed values (1, 2, 3)", "INSERT 0 1"), ("select tableoid = 'keyed'::regclass, a from keyed", "t|1"), ("select k.tableoid::regclass, o.tableoid from keyed k left join keyed o on o.a = 5", "keyed|-"), ("select tableoid from keyed k, keyed o", "42702")
+            // SQLAlchemy and MikroORM
+            ("select pg_collation_is_visible(100), pg_catalog.pg_collation_is_visible(1)", "t|-"), ("select pg_get_function_identity_arguments('enum_in'::regproc), pg_get_function_arguments(1)", "cstring, oid|-"), ("select pg_get_function_result('enum_in'::regproc), pg_get_function_result(1)", "anyenum|-")
+            // asyncpg
+            ("set client_encoding = '''utf-8'''", "SET"), ("show client_encoding", "UTF8"), ("set client_encoding = 'latin1'", "0A000")
+        ]
+        for (query, want) in steps {
+            let got = asked(mut c, query)
+            std.test.assert_eq("$query: $got", got, want)
+        }
+        let all = c.query("show all", [])?
+        assert all.rows.len() > 50 && all.columns.len() == 3
+    }
+}
+
 test "a session can be asked who and where it is, and what's set, also when the query comes again" {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
         let db = open("app.db", FEW)?
