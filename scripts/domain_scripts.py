@@ -676,6 +676,13 @@ CHOSEN += [
         "create domain base as int", "create domain two as base", "create domain three as two", "create table t (id int, a two, b base, c three)", "create view va as select a from t", "create view vb as select b from t", "create view vc as select c, a from t", "create view vn as select 1::three as n", "create view vi as select c from vc", KEPT, LEANING,
         "drop domain base", "drop domain two", "drop domain three", "alter table t drop c", "alter table t alter a type int", "alter table t alter c type two", "drop schema public", "drop domain two cascade", "select * from t", "select relname from pg_class where relkind = 'v' and relnamespace = 'public'::regnamespace order by 1", "drop view vb", "drop domain base", "drop domain base cascade", "select * from t",
     ],
+    # a type that only the defaults of a view's columns name
+    [
+        "create type e as enum ('a', 'b')", "create domain d as e", "create table t (id int, a text, b e)", "create view w1 as select id, a from t", "create view w2 as select * from w1", "create view w3 as select id, b from t", "create view w4 as select id, a, ('a'::e)::text as c from t", "create view w5 as select id, a from w4",
+        "alter view w1 alter a set default ('b'::e)::text", "alter view w2 alter a set default ('b'::d)::text", "alter view w4 alter a set default ('b'::e)::text", "alter view w5 alter a set default ('b'::e)::text", "drop type e", "drop domain d", "drop domain d cascade", "insert into w2 (id) values (1)", "begin", "drop type e cascade", "rollback",
+        "insert into w1 (id) values (2)", "drop type e cascade", "insert into w1 (id) values (3)", "select * from t order by id", "select relname from pg_class where relkind = 'v' and relnamespace = 'public'::regnamespace order by 1", "select count(*) from pg_attrdef",
+        "create schema s", "create type s.x as enum ('q')", "alter view w1 alter a set default ('q'::s.x)::text", "insert into w1 (id) values (4) returning *", "drop schema s cascade", "insert into w1 (id) values (5) returning *",
+    ],
     # rules of a domain that views read
     POS + [
         "create view v as select a, b from t", "alter domain pos add constraint less check (value < 25)", "alter domain pos add constraint less check (value < 35)", "insert into v values (36)", "alter domain pos add check ((select 1) = 1)", "alter domain pos drop constraint less", "insert into t values (4, 36)", "select a from v where a > 35",
