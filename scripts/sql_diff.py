@@ -1290,6 +1290,11 @@ def allowed(statement, a, b, before, script):
         return "a type's name with its schema"
     if re.match(r"alter table .* type ", statement) and (re.match(r"err\t42804\tdefault for column", a) and b.startswith("err\t0A000\tcannot alter type of a column used by") or a.startswith("err\t22003\t") and re.match(r"err\t42804\tdefault for column", b)):
         return "the first of two mistakes"
+    # In `('{1}'::integer[])::num[]`, `num` is a domain over the type inside.
+    if a.startswith("ok") and a != b and a == re.sub(r"\(('(?:[^']|'')*')::[a-z ]+(?:\([\d,]+\))?\[\]\)(::[\w.]+\[\])", r"\1\2", b):
+        return "a cast to an array of a domain says what's in between"
+    if all(x.startswith("err\t42846\tCASE/WHEN could not convert type ") for x in (a, b)):
+        return "a cast that can't be, said with the type below the domain"
     if re.match(r"insert into \w+ values \(.*::text::[kl]\b", statement) and a.startswith("err\t23") and b.startswith("err\t22P02\tinvalid input value for enum"):
         return "the first of two mistakes"
     if a.startswith("err\t22P02\tinvalid input value for enum") and re.match(r"ok\t((UPDATE|DELETE|SELECT) 0(\t[^|]*)?|SELECT 1\tmax:[^|]*\|\t\\N\t\\N\t0\t0\t\\N ?)$", b) and "::text::" in statement:

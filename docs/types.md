@@ -77,7 +77,7 @@ A domain goes along with the type it's over, and with a type or sequence that it
 - **A domain over an enum compares like the enum.** Postgres has no operator for it (`status = 'open'` gives `42883` there), nor for an array of a domain beside an array of the type below.
 - **Parameters that are declared as a domain are described as the type below it,** since that's what a driver has to send. They're checked all the same.
 - **Arrays of a domain that's over an array** are `0A000`, because an array here can't have arrays inside.
-- **A default that's an array of a domain** can show other casts in `pg_get_expr`, such as `(ARRAY[1])::pos[]` for `ARRAY[(1)::pos]`. It means the same.
+- **Arrays of a domain** can show other casts in definitions, as in `pg_get_expr`, such as `(ARRAY[1])::pos[]` for `ARRAY[(1)::pos]`, and so can a check or an index: `('{1}'::integer[])::pos[]` for `'{1}'::pos[]`. It means the same.
 - **Rows from a JSON document** are checked one by one as they're read, so `LIMIT 2` says nothing of a third that breaks a rule. Postgres reads all of them first.
 - **A domain and all that it's made of take at most 1 MB** (`54000`), because every session that uses it has all of that in memory. Rules that name each other's domains in a circle give `54001` when they're used, as in Postgres.
 - **A statement keeps the names that labels had when it began,** also if another session renames one meanwhile. Postgres shows the new name from then on.
