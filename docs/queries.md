@@ -204,7 +204,7 @@ That's enough for more than 100 of any one thing in each other, except queries t
 
 ### Functions that give rows
 
-`unnest`, `generate_series`, `generate_subscripts`, `string_to_table`, `json_array_elements`, `json_each`, `json_object_keys`, `regexp_matches`, `regexp_split_to_table` and their kin give one row after another (`pkg/calls/rows.blood`), and one step runs them all (`pkg/run/spread.blood`).
+`unnest`, `generate_series`, `generate_subscripts`, `string_to_table`, `json_array_elements`, `json_each`, `json_object_keys`, `regexp_matches`, `regexp_split_to_table`, `pg_get_keywords` and their kin give one row after another (`pkg/calls/rows.blood`), and one step runs them all (`pkg/run/spread.blood`).
 
 - **In `FROM`** they may read what's to their left, with or without `LATERAL`. `WITH ORDINALITY`, names for the columns, `ROWS FROM (..)` and ordinary functions work too.
 - **Among the outputs** the query without them becomes a step below, and theirs hands on a row for each that they give, with nulls after the shorter ones. `LIMIT` stops them.

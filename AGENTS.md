@@ -29,13 +29,20 @@ Report to the user in plain words: what works now, what you measured, what's nex
 - **Git:** `main` is the dev branch, not a release (the user's call, 2026-12-29). Merge and push to it several times a day: each piece that works by itself, not each finished task. **Bugs may go into `main`** and are fixed there. Nothing waits on another branch for Linux, the Mac, a comparison with stock or a full run. Helpers push to `main` themselves, never with force. A release gets a branch of its own, `release/0.2.0`, and is tested and fixed there, with the fixes merged back. The repo (`jtwebman/marrow`) is **public**, so never commit secrets, personal details or anything from another private project. Don't publish a release or force-push unless the user asks. Keep `README.md` honest about what works. License is MIT; only take code from sources that allow that, and keep their notices.
 
 ## Blood
-Pinned to **0.0.25 with our own fixes** (`scripts/blood.pin`). It's pre-alpha and changes almost daily, so your memory of it is probably wrong. Load the `blood` skill in `.claude/skills/blood/SKILL.md` before writing any Blood, and use `blood guide [topic]` (language, ownership, effects, testing, concurrency, traps, perf, packages) and `blood map --sig std/bytes.blood` for exact signatures.
+Pinned to **a commit of Blood's `dev` with our own fixes** (`scripts/blood.pin`), which calls itself 0.0.28 as the last release does. That release is only needed to build ours. It's pre-alpha and changes almost daily, so your memory of it is probably wrong. Load the `blood` skill in `.claude/skills/blood/SKILL.md` before writing any Blood, and use `blood guide [topic]` (language, ownership, effects, testing, concurrency, traps, perf, packages) and `blood map --sig std/bytes.blood` for exact signatures.
 
 - **Loop:** `blood check`, `blood test`, then `blood lint` at the end. Fuzz with `blood test --fuzz 30s TARGET`. Profile with `blood profile`.
 - **Testing rhythm** (the user's call, 2026-12-28): **merge to `main` and push often; test heavily for releases, not for merges.** Before a push: `blood check`, and the tests that reach what changed, a few minutes at most. Everything else runs after the push. Heavy testing comes before each release, on its branch: the full set on all machines, long fuzzing, long random crash runs, and other people's libraries (`scripts/drivers.sh`, `scripts/compat.sh`). In between, a full set may run in the background now and then; nobody waits for it, and what it finds is fixed next. A task is `done` when its own tests pass.
-- **Upgrading:** check daily with `gh release list -R anomalyco/blood -L 5`, because it often releases several times a day. If there's a newer release, move to the latest and fix whatever breaks, in its own commit. Read every skipped release's `UPGRADE.md`, change the pin everywhere (`git grep` the old number, including `docker/Dockerfile`), replace `.claude/skills/blood/` with the copy from the new install, and move the fork's `marrow` branch to the new release with those of our fixes that it lacks, put its commit in `scripts/blood.pin`, and rerun every test on Windows and Linux. Recheck "Things that already bit us" below. If a release has a bug that stops us, fix it as under **Bugs in Blood**, and stay put only until that's done.
-- **Bugs in Blood: fix them, no workarounds.** As soon as one shows up, before going on with what hit it: 1. keep the code that shows it as it is. 2. Make a small program that shows it on the newest release. 3. Find the cause and fix it, with a test in Blood's own suite, on a branch of the user's fork (`jtwebman/blood`) in a clone of its own, never in `../blood`. 4. Open an issue at `anomalyco/blood` with the small program and a link to the diff. 5. Put the fix on the fork's `marrow` branch, build Marrow with that, and go on with the code as it was first written. If it turns out that Blood is right and our code is wrong, say so and why. **No pull requests:** they don't take them from outside. First search their issues and the newest release, in case it's known or fixed. Marrow builds with the newest release plus our fixes until a release has them (S0-C). When one does, drop ours.
-- **Compiler source and docs:** `../blood`. That checkout is newer than our pin, so read files with `git show v0.0.25:path`.
+- **Upgrading** (the user's idea, 2026-12-28): we follow Blood's `dev`, not its releases. About once a day, but not while Marrow is being released:
+  1. **Take a commit whose tests passed:** `gh run list -R anomalyco/blood -b dev -w ci`. Read what `releases/` and `releases/migrations/` say about everything since the last one.
+  2. **Move our fixes onto it** in a clone of the fork: `git -c rerere.enabled=true rebase --onto NEW OLD` in a new branch, where `scripts/blood.pin` says what OLD was. Drop those that `dev` has by now: each of our tests that passes without its fix shows one. Where theirs and ours meet, understand both.
+  3. **Test it:** it builds itself, and Blood's tests that our fixes reach (`compiler/check`, `own`, `prove` and every test file we changed) pass on Linux with Clang 23, not as root. What fails must fail on plain `dev` too. A compiler can't read another version's store, so give each one its own `--db`.
+  4. **Join it to the fork's `marrow`** without force, so that older pins stay there: `git merge -s ours origin/marrow`, then push it as `marrow` and put that commit in `scripts/blood.pin`.
+  5. **Fix what breaks in Marrow,** run its tests on Windows and Linux, recheck "Things that already bit us" below, and commit all that by itself.
+  6. **When there's a new release,** change its number too (`git grep` the old one: `workspace.blood`, `docker/Dockerfile`, `docs/building.md`), run `blood pkg update`, install it here and on the Mac (`~/.local/blood`), and take the new `skills/blood` as `.claude/skills/blood/`, with `std.sig` and `pkg.sig` from `bdev gen-std-sig std` and `bdev gen-std-sig pkg`.
+  7. **If `dev` has a bug that stops us,** fix it as under **Bugs in Blood**, and stay put only until that's done.
+- **Bugs in Blood: fix them, no workarounds.** As soon as one shows up, before going on with what hit it: 1. keep the code that shows it as it is. 2. Make a small program that shows it on their newest `dev`. 3. Find the cause and fix it, with a test in Blood's own suite, on a branch of the user's fork (`jtwebman/blood`) in a clone of its own, never in `../blood`. 4. Open an issue at `anomalyco/blood` with the small program and a link to the diff. 5. Put the fix on the fork's `marrow` branch, change the pin, build Marrow with that, and go on with the code as it was first written. If it turns out that Blood is right and our code is wrong, say so and why. **No pull requests:** they don't take them from outside. First search their issues and `dev`, in case it's known or fixed. When their `dev` has one, drop ours.
+- **Compiler source and docs:** `../blood`. That checkout is newer than our pin, so read files with `git show COMMIT:path`; `scripts/blood.pin` says which.
 
 ### Write it the Blood way
 - **Few comments.** Let names, types and tests explain the code. Comment only what a reader can't see there: why something surprising is needed, or a rule another file relies on. No comments that restate the code, and one-line docs only on public items whose name isn't enough.
@@ -55,7 +62,6 @@ What's here is how Blood is meant to work, or a bug that S0-B still has to fix. 
 - `[a, b]` is a fixed array. Write `let xs: Vec<u64> = [..]` to push to it.
 - Tests that take a `std.Tape` run only in the slow VM. Use `faultdisk.random` for volume.
 - `Clone` is automatic, so deriving it is an error. Structs over 64 bytes shouldn't be `Copy`.
-- A `view T` returned by a function loses its methods, and `.clone()` on it gives another view. Go through a slice, or return an owned copy.
 - Another file, even a test beside it, can't call a `priv` method or a method of a `priv` type. The error only says there's no such method.
 - `str.push_byte` traps on bytes of 128 or more. Build a `Vec<u8>` and convert it.
 - `blood test` runs a `(seed, mut t: std.Tape)` test only 8 times, in the slow VM. Add a `verify.property` with many trials, which runs natively.
@@ -72,7 +78,7 @@ What's here is how Blood is meant to work, or a bug that S0-B still has to fix. 
 - `region`, `move` and `test` are keywords, also in patterns. A pattern can't bind `mut`.
 - `x is .A | .B` doesn't look inside an `Option`. Write `.Some(.A | .B)`.
 - Type and function names are unique in the whole namespace, test files included, even when `priv`.
-- `errdefer x.close()` conflicts with moving `x` later and then using `?`. Split the function.
+- After `errdefer x.close()`, `x` can't move while a `?` may still follow. Split the function.
 - `dbg(x)` returns its argument, so write `let _ = dbg(x)`.
 - Closures with typed parameters and a return type can't be stored. Use a named function.
 - Passing a list literal as a `[X]` moves elements that can't be copied. Bind it to a name first.
@@ -80,12 +86,12 @@ What's here is how Blood is meant to work, or a bug that S0-B still has to fix. 
 - `blood test --seeds START:COUNT` runs only seeded tests and skips the others. With it, the time limit must name the test: `--timeout "store.the test's name=300"`; a bare number is refused, so read the output, not just the exit code of a pipe.
 - A second `blood test` in the same checkout cancels the first (`superseded`), and the first can still exit 0. Run long ones in a clone of their own.
 - A `Waker` mustn't be used while holding a lock. Take a `share()` of it inside, and wake outside.
-- `scripts/check.sh` runs the tests twice, unoptimised and as a release is built (`blood test --release`), and takes minutes. A release leaves out those that need the interpreter.
+- `scripts/check.sh` runs the tests twice, unoptimised and as a release is built (`blood test --release`), and takes minutes.
 - Data races: `DOCKER_ARGS="--security-opt seccomp=unconfined" scripts/linux.sh bash -c 'blood pkg fetch; blood test pkg/store/isolation_tests.blood --tsan --seeds 1:8 --timeout "store.NAME=500"'`.
 - `blood test` remembers what passed. `BLOOD_NO_VERDICT_CACHE=1` runs it again anyway.
 - `refused` in the tests' results is never fine: read that count too.
 - `blood lint` exits 1 for a warning, which fails the full set. Advice doesn't.
-- `"$CONST"` in a string isn't bound: write `"${CONST}"`. `??` binds looser than `==`, so write `(a ?? b) == c`.
+- `??` binds looser than `==`, so write `(a ?? b) == c`.
 - `dbg` shows nothing for a test that passes, or that runs out of time.
 - A struct literal in the header of `if`, `while` or `match` doesn't parse. Bind it first.
 - Methods of a trait can't have `needs`. Pass in what they would ask for, such as the time.
@@ -94,7 +100,7 @@ What's here is how Blood is meant to work, or a bug that S0-B still has to fix. 
 - `std.BTreeMap` is another way out for keys that clients choose: it doesn't hash them.
 - To handle one failure type of several: `try { .. } catch { expr.Error { .. } => .., e => fail e }`.
 - `std.bytes.utf8_step` returns how far to step, not the new place.
-- `m.clone()` on a `view str` gives another view: use `.to_owned()`. On a `str` or a slice of one it's `.clone()`.
+- `.clone()` on a `view` gives another view: use `.to_owned()`. On a `str` or a slice of one it's `.clone()`.
 - A pattern binding is a copy, so changing it doesn't change what was matched. Take the value out with `std.mem.take` first.
 - An empty `std.BTreeMap` is about 170 bytes. Where there are many, keep a `Vec` of none or one.
 - Failing to get memory traps (`arena_out_of_memory`, exit 101) and can't be caught, so check the memory budget before allocating.
@@ -111,12 +117,11 @@ What's here is how Blood is meant to work, or a bug that S0-B still has to fix. 
 - What holds a `str` can't derive `Copy`. A borrowed `str` parameter needs `.clone()` to go into a struct, also inside `==` with a list.
 - `Vec.remove(i)` fails with `NotFound`, so it needs `try`.
 - Lossy text from bytes is `std.text.from_utf8_lossy(bytes)`, lower case for ASCII is `std.text.ascii_lower_str`.
-- `if c { .Some(x) } else { .None }` needs its type on the `let`. A `verify.property` closure must return `true`.
+- A `verify.property` closure must return `true`.
 - In the simulated network, `NetFaults { eagain_one_in: 1 }` is the way to a client that doesn't read. The clock stands still while a socket is ready.
-- A match arm on `try c.f(mut x)` that uses `x` or breaks is refused (`live_view`). Bind the result first.
-- A list of tuples needs a typed `let` before the `for`, and an enum that derives `Copy` can't hold a `Vec`.
+- An enum that derives `Copy` can't hold a `Vec`.
 - `for_n_bounded` closures can't capture `std.sys.Signals`, but they can its `poll_fd(..).raw_fd()`.
-- A `const` list of tuples whose arrays differ in length doesn't type-check: give it `Vec<(.., Vec<T>)>`.
+- A `const` list of tuples can't hold slices (`Vec<(str, [u64])>`): give it `Vec<(str, Vec<u64>)>`.
 - `faultdisk`'s `.DiskFull` lasts until the file is reopened, even after `disarm`.
 - A random test that also checks it tried enough should run until it has. A fixed number of rounds fails on rare seeds.
 - To compare small costs on a busy machine, build with `--release --symbols` and count instructions with Callgrind, minus a run of one statement.
@@ -134,7 +139,7 @@ What's here is how Blood is meant to work, or a bug that S0-B still has to fix. 
 - Two containers from one checkout cancel each other's tests, and stopping `linux.sh` leaves its container running.
 - Blood's docs say its ownership checker still accepts some unsafe programs, and its crypto and TLS are unaudited.
 
-### Useful facts, checked on 0.0.25
+### Useful facts, measured on 0.0.25
 - Checksums on one core of this PC, 16 KB pages: `xxh64` about 14 GB/s, `crc32c` 6.5, `blake3` 3.8.
 - `std.os.preallocate` reserves disk space but needs `std.os.Libc`. We found no built-in way to read free disk space or a container's memory limit.
 - `std.sys.Poll` is epoll on Linux and WSAPoll on Windows. `std.sys.Uring.open` returns `.None` where io_uring is blocked, as Docker often does.

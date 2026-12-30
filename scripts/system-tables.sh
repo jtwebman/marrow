@@ -1,5 +1,5 @@
 #!/bin/bash
-# Prints pkg/catalog/stock_tables.blood, or stock_views.blood with `views`: what Postgres 19's system tables are like, and the rows that are the same in
+# Prints pkg/catalog/stock_tables.blood, stock_views.blood with `views`, or pkg/settings/about.blood with `settings`: what Postgres 19's system tables are like, and the rows that are the same in
 # every database, from stock's own tables. Move it into place afterwards: a redirect straight there empties it first.
 set -euo pipefail
 cd "$(dirname "$0")/.."

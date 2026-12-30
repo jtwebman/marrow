@@ -49,6 +49,9 @@ def main():
                 exists (select from pg_cast where castfunc = p.oid and pronargs = 1)
             from pg_proc p where pronamespace = 'pg_catalog'::regnamespace order by proname collate "C", oid""")
         functions += [(name, kind, JSON if name.endswith("_json") else TEXT, args, variadic, 0, None, name, given, False) for name, kind, args, variadic, given in MARROWS]
+        # The one function of information_schema that clients call.
+        ints = next(oid for oid, row in types.items() if row[0] == "anyarray")
+        functions.append(("information_schema._pg_expandarray", "fisr", next(oid for oid, row in types.items() if row[0] == "record"), [ints], 0, 0, None, "information_schema._pg_expandarray", None, False))
         functions.sort(key=lambda f: f[0].encode())
         casts = ask("select castsource::int4, casttarget::int4 from pg_cast where castcontext = 'i' and castsource <> casttarget order by oid")
         type_names = [n for n, in ask("select typname::text from pg_type where typnamespace = 'pg_catalog'::regnamespace and typname !~ '^_' order by 1")]

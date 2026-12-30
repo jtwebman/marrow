@@ -56,9 +56,38 @@ The 27 steps that fail have six causes: `DO` and functions in PL/pgSQL (12 steps
 
 Tools that read tables or columns without `ORDER BY` can list them in another order than with Postgres, which promises none either.
 
+## What else can start
+
+A quick look at more libraries and tools: each connects the way it does by itself, makes a table, puts a row in, reads it and lists the tables, beside stock Postgres. That says that you can start with one, not that all of it works. Tested on 2026-12-30 with `main`; 0.2.0 is older.
+
+| | works | with 0.2.0 |
+|---|---|---|
+| Ruby on Rails (ActiveRecord 8.1) | yes, but loading a `schema.rb` made with Postgres fails: delete its line `enable_extension "pg_catalog.plpgsql"` | couldn't connect |
+| Hibernate 7.1, and so Spring Boot with JPA | yes | couldn't connect |
+| Django 6.1 | yes | yes |
+| SQLAlchemy 2.1 with psycopg or psycopg2 | yes | yes, but it couldn't list a table's columns |
+| SQLAlchemy 2.1 with asyncpg | yes | couldn't connect |
+| pandas 3.1 | yes | yes |
+| peewee 4.5 | yes | yes |
+| JDBC (pgjdbc 42.7), also with HikariCP | yes | yes, but no primary keys (`getPrimaryKeys`) |
+| Flyway 11 | yes | yes |
+| Liquibase 4.33 | yes | no |
+| TypeORM 1.1, Knex 3.3, Objection 4.4 | yes | yes |
+| Sequelize 6 | yes | yes, but `sync({ alter: true })` failed |
+| MikroORM 7.2 | yes | yes, but it couldn't compare tables |
+| Doctrine (DBAL 4, ORM 3, Migrations 3) | yes | yes |
+| Sequel 5 | yes | yes |
+| Ecto 3 and Postgrex | yes | not tried |
+| DBeaver's questions | yes | no list of settings, and a table's indexes failed |
+| pgAdmin's questions | **no:** it asks for `pg_stat_gssapi` as it connects, which we don't have | no |
+
+DBeaver and pgAdmin were not opened themselves: we asked what they ask, taken from their sources.
+
 ## How it's tested
 
 These tests run before each release, not with every commit. `scripts/compat.sh` runs all of the apps, one after the other, and ends with a short table. It fails if a step that was fine at the last release isn't any more. Those steps are in `compat/fine.txt`, and `scripts/compat.sh --remember` writes it anew.
+
+`scripts/first.sh` takes the quick look, also before each release, with the programs in `compat/first`. It fails if a step differs that isn't in `compat/first/known.txt`.
 
 `scripts/compat.sh NAME` builds the app in `compat/NAME`, runs it against both servers and compares what it prints, step by step. The SQL that was sent, with its answers, is in `build/compat/NAME/{stock,marrow}.sql`. A line with `ROWS` names a query that gave another number of rows, even if the step is the same. Everything runs in containers without a network.
 

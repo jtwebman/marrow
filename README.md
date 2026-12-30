@@ -5,6 +5,8 @@ A new database written in [Blood](https://github.com/anomalyco/blood). It aims t
 > [!WARNING]
 > **Start building apps with it, but don't run them in production yet.** With 0.2.0, Marrow does most of what an ordinary app asks of Postgres. It's good for prototypes, side projects, local development and tests, not for data that you can't lose. [Is it ready for my app?](docs/releases/0.2.0.md#is-it-ready-for-my-app)
 >
+> **0.2.0 has a bug that can lose data** if tables are changed while a `REPEATABLE READ` transaction runs. The default, `READ COMMITTED`, is safe. [When it happens and how to check](docs/releases/0.2.0.md#known-bug-repeatable-read-and-changes-to-tables-can-lose-data). 0.2.1 will fix it.
+>
 > **Anything may change until version 1.0, the file format too.** We don't promise that a newer Marrow opens a database made by an older one. If it can't, it says so and leaves the file alone. To move your data, run `marrow dump` with the old version and `marrow load` with the new one ([how](docs/library.md#moving-a-database-to-another-version)).
 >
 > **Marrow can only be as stable as Blood.** The language it's written in is pre-alpha and changes almost daily, and its own authors say that its safety checks have gaps and its cryptography hasn't been audited. Marrow won't reach 1.0 before Blood is stable and has a stable release.
@@ -78,7 +80,7 @@ Only programs on the same computer can connect until someone has a password. [Ho
 - **Prepared statements,** as drivers make them and with `PREPARE` and `EXECUTE` ([how they work](docs/prepared.md)), and **cursors** for results that are too big to hold: `DECLARE`, `FETCH`, `MOVE` and `CLOSE`, also `SCROLL` and `WITH HOLD` ([more](docs/cursors.md)).
 - **`COPY`** in and out, `SET`, time limits, cancelling. `marrow dump` writes a database as SQL, which stock Postgres can load too.
 - **Users, passwords and rights:** `CREATE USER .. PASSWORD ..` with SCRAM, `GRANT` and `REVOKE` for tables, columns, sequences, schemas and types, and roles in roles, as in Postgres ([Rights](docs/server.md#rights)). Rules about rows (`CREATE POLICY`) let each customer of an app see only their own ([how](docs/server.md#rules-about-rows)). TLS isn't there yet.
-- **Drivers and ORMs:** we ran the same small apps with 15 setups beside Postgres 19, and 581 of 608 steps came out the same. Drizzle, GORM, Kysely, lib/pq, PHP PDO and postgres.js do everything the same. With Diesel, pgx, Laravel, Npgsql with Dapper, Prisma, tokio-postgres and sqlx nearly everything works, and Entity Framework Core works without its migrations. psycopg and node-postgres are tested too. [What works with which](docs/compat.md)
+- **Drivers and ORMs:** we ran the same small apps with 15 setups beside Postgres 19, and 581 of 608 steps came out the same. Drizzle, GORM, Kysely, lib/pq, PHP PDO and postgres.js do everything the same. With Diesel, pgx, Laravel, Npgsql with Dapper, Prisma, tokio-postgres and sqlx nearly everything works, and Entity Framework Core works without its migrations. psycopg and node-postgres are tested too. Rails, Django, Hibernate, SQLAlchemy, TypeORM and a dozen more [can start too](docs/compat.md#what-else-can-start), some of them only with what's on `main`, not with 0.2.0. [What works with which](docs/compat.md)
 
 **Not yet:** TLS, triggers, functions of your own and `DO`, materialized views, extensions, serializable transactions, composite types and ranges, `IGNORE NULLS` in window functions, and some of what tools ask the system tables. You get a clear error for those, never a wrong answer. **It's also slower than Postgres** ([how much](#how-fast-is-it)). [The backlog](BACKLOG.md) has the order they're coming in.
 
@@ -105,9 +107,9 @@ For an app that reads and writes a few rows at a time that's plenty. For reports
 
 Blood is moving fast, and so are we. A database asks a lot of a young language, so we keep running into bugs that nobody has met yet. We don't work around them. We fix them in the compiler and [tell Blood's makers](https://github.com/anomalyco/blood/issues?q=author%3Ajtwebman), with a small program that shows the bug and a link to our fix, so that the next project doesn't hit it too.
 
-**So Marrow doesn't build with an official Blood release right now.** It needs [our fork](https://github.com/jtwebman/blood/tree/marrow), which is Blood 0.0.25 with about 45 fixes on top. The build script fetches and builds the exact version for you. When a fix lands in Blood, we drop ours.
+**So Marrow doesn't build with an official Blood release right now.** It needs [our fork](https://github.com/jtwebman/blood/tree/marrow), which is Blood's `dev` branch with about 40 fixes on top. The build script fetches and builds the exact version for you. When a fix lands in Blood, we drop ours.
 
-After Marrow 0.2.0 we'll follow Blood's `dev` branch instead of its releases, still with the patches it lacks, so that we find problems while they're new. If you only want to use Marrow, none of this matters: the installer brings one finished program.
+Since Marrow 0.2.0 we follow Blood's `dev` branch instead of its releases, so that we find problems while they're new. If you only want to use Marrow, none of this matters: the installer brings one finished program.
 
 To build it yourself, see [docs/building.md](docs/building.md).
 

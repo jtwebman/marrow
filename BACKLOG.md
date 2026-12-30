@@ -456,11 +456,21 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 - done when: every step of every app gives the same as with stock. Until then this stays `doing` and is run again after each task that it waits for.
 
 ### S4-2f Rails and Django
-- status: doing
+- status: todo
 - deps: S4-2d
-- why: **no Rails program can even connect.** Rails 8.1 sends `SET intervalstyle = iso_8601` on every connection, which is `0A000`, and then `SHOW max_identifier_length`, which we don't know. Found on 2026-12-30, while trying its test run.
-- do: `IntervalStyle` with all four styles, `max_identifier_length` and whatever comes next. Then both as setups of `compat/`, with the same steps as the others and their own migrations. A `schema.rb` that was made with Postgres has `enable_extension "pg_catalog.plpgsql"`, which is right to answer once S6-14d is done.
+- why: **no Rails program could even connect with 0.2.0.** Rails 8.1 sends `SET intervalstyle = iso_8601` on every connection, which is `0A000`, and then `SHOW max_identifier_length`, which we don't know. Found on 2026-12-30, while trying its test run.
+- landed 2026-12-30: `IntervalStyle` with all four styles and `max_identifier_length`. Rails 8.1 and Django 6.1 connect and do what `scripts/first.sh` tries.
+- do: both as setups of `compat/`, with the same steps as the others and their own migrations. A `schema.rb` that was made with Postgres has `enable_extension "pg_catalog.plpgsql"`, which is right to answer once S6-14d is done.
 - done when: `scripts/compat.sh rails django` gives the same as stock, apart from what's in `docs/compat.md` with the task that brings it.
+
+### S4-2g The quick look: which libraries can start at all
+- status: done
+- deps: S4-2d
+- why: a library that sends something on every connection which we refuse can do nothing at all. Rails was one, and nobody had noticed.
+- do: `scripts/first.sh` with a small program for each library in `compat/first`: connect the way it does by itself, make a table, put a row in, read it, list the tables. It runs before each release beside `compat.sh`. The table is in `docs/compat.md`.
+- note: found with 0.2.0 on 2026-12-30, by how many people it stops: Hibernate, and so Spring Boot with JPA, and Liquibase couldn't start (`pg_get_keywords()`); SQLAlchemy with asyncpg couldn't connect (`client_encoding = 'utf-8'`); pgAdmin couldn't (`pg_show_all_settings()` and `pg_stat_gssapi`); JDBC couldn't list primary keys; SQLAlchemy and MikroORM couldn't compare tables; DBeaver couldn't open a table's tree; Sequelize's `sync({ alter: true })` failed.
+- landed: `scripts/first.sh` with 24 libraries and tools. All start now but pgAdmin, which wants `pg_stat_gssapi` (S6-14e). `SHOW ALL`, `pg_settings`, `pg_cast`, `tableoid` and `pg_get_function_arguments` came with it. DO (S6-14d) must also bring `plpgsql` in `pg_language` and `pg_extension` and `CREATE EXTENSION IF NOT EXISTS "plpgsql"`: Rails' `schema.rb`, DBeaver and pgAdmin look for it.
+- done when: each program that only waits for S6-14d or S6-14e says so in `docs/compat.md`, and the others give the same as stock.
 
 ### S4-2b `PREPARE`, `DECLARE` and `DISCARD`
 - status: done
@@ -535,7 +545,16 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 - status: doing
 - deps: S0-I, S0-N
 - do: as `plan.md` says, "After 0.2.0 we follow Blood's `dev` branch". A commit whose tests passed, our fixes on it, those that upstream has by now dropped, and Blood's old tests that our fixes made wrong corrected. Then the pin, the docs and `AGENTS.md`'s "Upgrading".
+- landed (2026-12-30): Marrow is built with Blood's `dev` at a84a30506 and our fixes that it lacks, the fork's `marrow` branch at 79c247fe5. The released 0.0.28 builds it, so that one has to be installed. Blood's tests that our fixes reach pass on Linux (293 files), after three faults of ours were fixed that only showed there. Marrow's 1,460 tests pass on Windows, Linux (both builds) and the Mac, and none needs the interpreter by itself any more. ARM Linux wasn't tested.
+- must know: a package has to declare every package it uses itself, also one that comes in through another. The next pin brings keepalive for S4-1o, reading a `Mutex` through a pattern (anomalyco/blood#4407) and a fix in `pkg/tls`, both for TLS.
+- left: the instructions and the size, before and after.
 - done when: Blood's tests for what our fixes touch fail nowhere where plain `dev` passes, Marrow's own tests pass on Windows and Linux, and the instructions for a lookup, an update and `select 1` and the program's size are compared.
+
+### S0-P Say `pub` where we mean it
+- status: todo
+- deps: S0-O
+- do: Blood plans that a name without `pub` can only be seen in its own package, and a field without it only in its own namespace. They have been marking their own code for weeks (`skills/blood/references/language.md`). Mark ours before it comes: `pub` on what another package uses, `priv` on what only its file uses, as today.
+- done when: nothing that another package uses lacks `pub`, and a check that finds such a name is part of `scripts/check.sh`.
 
 ### S0-B Fix what we worked around in Blood
 - status: todo
@@ -829,6 +848,12 @@ Before step 5, because everything should work before we test connections and spe
 - deps: S6-3e
 - do: what S6-3e left over: queries in expressions whose aggregates belong to the query around them (`SELECT (SELECT sum(t.a)) FROM t`).
 - done when: random ones give the same as stock.
+
+### S6-3s `CREATE TABLE .. AS` and `SELECT INTO`
+- status: todo
+- deps: S6-3
+- do: `CREATE TABLE [IF NOT EXISTS] t [(names)] AS query [WITH NO DATA]`, also with `TEMP`, of `EXECUTE` and `VALUES`, and `SELECT .. INTO t`. pandas, dbt and people at a prompt use them, and today both are `0A000`.
+- done when: random queries made into tables give the same columns, types, collations and rows as stock, also with a crash in the middle.
 
 ### S6-4 Indexes that aren't unique
 - status: done
@@ -1217,6 +1242,7 @@ Before step 5, because everything should work before we test connections and spe
 - status: todo
 - deps: S6-14
 - do: who is connected, since when, from where, as what application, in which state and with which query, seen by others as rights allow. What a session is doing is only known to the thread that serves it (`Seat` in `pkg/front/host.blood`), so it needs a list that all threads can read, kept without slowing down small queries, with the memory for query texts counted. Until then it's `0A000`: no rows that are made up.
+- why: **pgAdmin can't connect without it.** The fourth thing it asks is `pg_stat_gssapi`, one row for each session.
 - note: Laravel's `php artisan db:show` counts its rows and fails without it, with and without `--counts`.
 - done when: `compat/laravel` gives the same as stock, and with many clients on many threads each row is what that client is doing or just did.
 

@@ -2,6 +2,8 @@
 -- gives the view's columns in order. Their names and types come from stock: scripts/system-tables.sh views puts them together
 -- and writes stock_views.blood. Those without a query have no rows, because Marrow has nothing that they could show.
 
+-- pg_catalog.pg_available_extension_versions
+
 -- pg_catalog.pg_available_extensions
 
 -- pg_catalog.pg_group
@@ -37,6 +39,11 @@ from pg_sequence s join pg_class c on c.oid = s.seqrelid join pg_namespace n on 
 select rolname, oid, rolcreatedb, rolsuper, rolreplication, rolbypassrls, rolpassword, rolvaliduntil, null
 from pg_authid where rolcanlogin
 
+-- pg_catalog.pg_seclabels
+
+-- pg_catalog.pg_settings
+select * from pg_show_all_settings()
+
 -- pg_catalog.pg_stat_all_indexes
 select c.oid, i.oid, n.nspname, c.relname, i.relname, 0, null, 0, 0, null
 from pg_index x join pg_class c on c.oid = x.indrelid join pg_class i on i.oid = x.indexrelid join pg_namespace n on n.oid = c.relnamespace
@@ -50,6 +57,21 @@ select * from pg_stat_all_indexes where schemaname not in ('pg_catalog', 'inform
 
 -- pg_catalog.pg_stat_user_tables
 select * from pg_stat_all_tables where schemaname not in ('pg_catalog', 'information_schema') and schemaname not like 'pg_toast%'
+
+-- pg_catalog.pg_statio_all_indexes
+select c.oid, i.oid, n.nspname, c.relname, i.relname, 0, 0, null
+from pg_index x join pg_class c on c.oid = x.indrelid join pg_class i on i.oid = x.indexrelid join pg_namespace n on n.oid = c.relnamespace
+
+-- pg_catalog.pg_statio_all_tables
+select c.oid, n.nspname, c.relname, 0, 0, case when c.relhasindex then 0 end, case when c.relhasindex then 0 end
+    , case when c.reltoastrelid <> 0 then 0 end, case when c.reltoastrelid <> 0 then 0 end, case when c.reltoastrelid <> 0 then 0 end, case when c.reltoastrelid <> 0 then 0 end, null
+from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 't', 'm')
+
+-- pg_catalog.pg_statio_user_indexes
+select * from pg_statio_all_indexes where schemaname not in ('pg_catalog', 'information_schema') and schemaname not like 'pg_toast%'
+
+-- pg_catalog.pg_statio_user_tables
+select * from pg_statio_all_tables where schemaname not in ('pg_catalog', 'information_schema') and schemaname not like 'pg_toast%'
 
 -- pg_catalog.pg_tables
 select n.nspname, c.relname, r.rolname, null, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity
