@@ -57,6 +57,8 @@ SHAPES = {
     "in a join": wrap("select max(x) from (select t.a x from t left join t u on t.a = u.a and u.a in (", "1", ") where t.a = 1) q"),
     "count": wrap("select count(*) from (", "select 1", ") q group by 1 > 0 having count(*) = 1"),
     "window": wrap("select max(x) over () from (select a x from t where a in (", "1", ")) q"),
+    "9 windows": wrap("select " + " + ".join("max(x) over (order by y + %d)" % i for i in range(9)) + " x, 1 y from (", "select a x, a y from t", ") q"),
+    "windows": lambda n: "select greatest(%s) from t" % ", ".join("sum(a) over (order by a + %d)" % i for i in range(n)),
     "limit": wrap("select a from t limit (", "select 1", ")"),
     "values": wrap("select * from (values ((", "select 1", "))) q"),
     "with": wrap("with q as (", "select 1", ") select * from q"),
@@ -94,6 +96,8 @@ SHAPES = {
     "100 tables, scalar": tables(100, "select 1 x from TABLES where ONES and (", "select 1 x", " limit 1) = 1"),
     "250 tables, from": tables(250, "select 1 x from TABLES, (", "select 1 x", " limit 1) q where ONES and q.x = 1"),
     "50 left joins": wrap("select 1 x from (", "select 1 x", " limit 1) q" + "".join(" left join t j%d on j%d.a = q.x" % (i, i) for i in range(50))),
+    "update from": lambda n: "update t set a = t.a from t t0" + "".join(" join t t%d on t%d.a = t0.a" % (i + 1, i + 1) for i in range(n)) + " where t.a = t0.a",
+    "merge": lambda n: "merge into t using (select t0.a from t t0" + "".join(" left join t t%d on t%d.a = t0.a" % (i + 1, i + 1) for i in range(n)) + ") s on s.a = t.a when matched then do nothing",
     # Expressions.
     "parentheses": lambda n: "select " + wrap("1 + (", "1", ")")(n),
     "and, or": lambda n: "select a from t where " + wrap("a = 1 and (a = 2 or (", "true", "))")(n),
