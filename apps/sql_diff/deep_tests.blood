@@ -1,0 +1,114 @@
+namespace sql_diff
+
+/// The whole of what a thread has. `scripts/stack.py` measures what the optimised build leaves of it.
+priv const STACK: u64 = 8 * 1024 * 1024
+
+priv fn wrapped(before: str, inside: str, after: str, depth: u64) -> str { "${std.text.repeat(before, depth)}$inside${std.text.repeat(after, depth)}" }
+
+/// Queries of a WITH that read each other, each `depth` deep by itself. A query that's read once is planned where it's read.
+priv fn deep_withs(depth: u64) -> str {
+    let out: str = "with q0 (x) as (select 1)"
+    for i in 1u64..60 { out.push(", q$i (x) as (select (${wrapped("select 2 except (select 1 except (", "select x from q${i - 1}", "))", depth)}))") }
+    out.push(" select x - 1 from q59")
+    out
+}
+
+/// One row of `count` columns. One of them isn't an integer.
+priv fn odd_row(count: u64, odd: u64) -> str {
+    let out: str = "select "
+    for i in 0..count { out.push(if i == odd { "1.5, " } else { "1, " }) }
+    out.push("1")
+    out
+}
+
+/// Another column changes its type on each level, so no two of these UNIONs are one step.
+priv fn union_of_types(depth: u64) -> str {
+    let out = odd_row(depth, depth)
+    for i in 0..depth {
+        out.push(" union all ")
+        out.push(odd_row(depth, i))
+    }
+    // A column that nobody wants is left out, and then those levels are one step.
+    let names: str = "c0"
+    for i in 1..=depth { names.push(", c$i") }
+    "select count(greatest($names)) - $depth from ($out) q ($names)"
+}
+
+/// Each has a hundred tables, and the next one in its WHERE.
+priv fn many_tables(depth: u64) -> str {
+    let (tables, ones): (str, str) = ("t j0", "j0.a = 1")
+    for i in 1u64..100 {
+        tables.push(", t j$i")
+        ones.push(" and j$i.a = 1")
+    }
+    wrapped("select 1 x from $tables where $ones and (", "select 1 x", " limit 1) = 1", depth)
+}
+
+priv fn deep_query(kind: u64, depth: u64) -> str {
+    match kind {
+        0 => wrapped("select 1 except all (", "select 2", " limit 5)", depth)
+        1 => wrapped("select 1 except (", "select 2", ")", depth)
+        2 => wrapped("select 1 intersect (", "select 1", ")", depth)
+        3 => wrapped("(", "select 1", " union select 1 limit 5)", depth)
+        4 => "select sum(x) - $depth from (${wrapped("", "select 1 x", " union all (select 1 limit 1)", depth)}) q"
+        5 => "select ${wrapped("generate_series(1, ", "1", ")", depth)}"
+        6 => "select ${wrapped("(select * from generate_series(1, ", "1", "))", depth)}"
+        7 => deep_withs(depth)
+        8 => union_of_types(depth)
+        _ => many_tables(depth)
+    }
+}
+
+/// How deep each works, and how deep it no longer does.
+priv const LEVELS: [(u64, u64); 10] = [(103, 200), (103, 200), (103, 200), (103, 200), (480, 501), (480, 501), (60, 82), (50, 100), (100, 200), (5, 12)]
+
+priv fn go_deep(kind: u64) -> Vec<str> {
+    let (works, too_deep) = LEVELS[kind]
+    let depths: Vec<u64> = [1, works / 2, works, too_deep, std.num.max(too_deep, 494), 2_000]
+    let script: Vec<str> = ["create table t (a int primary key)", "insert into t values (1), (2)"]
+    for depth in depths { script.push(deep_query(kind, depth)) }
+    script.push("select 1")
+    let said = answer_script(script, Setup {}) catch { e => return ["kind $kind: ${e.what}"] }
+    let wrong: Vec<str> = []
+    for i in 0..depths.len() {
+        let got = said[i + 2].clone()
+        let is_right = if i < 3 { got.starts_with("ok\tSELECT 1\t") && got.ends_with("\t|\t1") } else { got.starts_with("err\t54001\t") }
+        if !is_right { wrong.push("kind $kind, ${depths[i]} deep: ${got[..std.num.min(got.len(), 200)]}") }
+    }
+    if !said[said.len() - 1].starts_with("ok\tSELECT 1\t") { wrong.push("kind $kind: nothing works afterwards") }
+    wrong
+}
+
+test "what one statement piles up on the stack is counted, and too much of it is refused" {
+    provide { std.sys.Threads.Live } {
+        for kind in 0..LEVELS.len() {
+            match std.sys.Thread.spawn(kind, std.sys.Thread.Options { stack_bytes: .Some(STACK) }, { move k => go_deep(k) }) {
+                .Ok(t) => {
+                    let wrong = t.join()
+                    std.test.assert_eq(std.text.join(wrong, "\n"), wrong.len(), 0)
+                }
+                .Err(_) => assert false
+            }
+        }
+    }
+}
+
+test "a UNION of many is one step, however many there are" {
+    let script: Vec<str> = ["select count(*) from (${wrapped("", "select 1", " union all select 1", 480)}) q", "select 1${wrapped("", "", " union select 1", 480)}"]
+    let said = answer_script(script, Setup {})?
+    for i in 0..2 { std.test.assert_eq(said[i][..std.num.min(said[i].len(), 200)], said[i].ends_with(if i == 0 { "\t|\t481" } else { "\t|\t1" }), true) }
+}
+
+test "UNIONs are one step with only some of their columns, and in another order" {
+    let three = "select 1 a, 'x' b, 2 c union all select 3, 'y', 4 union all select 5, 'z', 6"
+    let (texts, wants): (Vec<str>, Vec<str>) = ([], [])
+    for (text, want) in [
+        ("select sum(c), min(b) from ($three) q", "12\tx"), ("select count(*) from ($three) q", "3"), ("select sum(a - c) from (select c, a from ($three) q union all select 1, 2 from ($three) r) s", "0"), ("select max(c) from ($three) q where a < 4", "4")
+        ("select count(*) from (select a, c from ($three) q union select c, a from (select 1 a, 2 c union all select 2, 1) r) s", "4"), ("select count(*), sum(a) from (select a from ($three) q union select c from ($three) r union all select 1) s", "7\t22")
+    ] {
+        texts.push(text.clone())
+        wants.push("\t|\t$want")
+    }
+    let said = answer_script(texts, Setup {})?
+    for i in 0..said.len() { std.test.assert_eq("${texts[i]}: ${said[i]}", said[i].ends_with(wants[i]), true) }
+}

@@ -142,21 +142,44 @@ priv fn stages_of(t: expr.Tree, calls: [expr.WindowCall], sort: [expr.SortItem])
 
 /// A query with window functions. What it is without them is a query of its own, with everything that they and the outputs
 /// need.
-fn compile_windows(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Query fails { expr.Error } {
+fn compile_windows(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Box<Query> fails { expr.Error } {
+    let (under, numbers) = without_windows(c, t)
+    // Nobody may want them.
+    if numbers.is_empty() { return compile_reading(under.view(), mut t, set)? }
+    let (q, x) = begin_windows(c, move under, numbers, mut t, set)?
+    let lowest = compile_on_shelves(x.view().under, mut t, set)?
+    let steps = first_stage(mut q, mut x, move lowest, mut t)?
+    for i in 1..x.view().plans.len() {
+        let below = Steps.of(move steps, mut t, set)?
+        steps = next_stage(mut q, mut x, i, move below, mut t)?
+    }
+    let whole = Steps.of(move steps, mut t, set)?
+    end_windows(mut q, x, move whole)
+    q
+}
+
+/// A query with window functions, before the query without them, `under`, is made. `now` are the columns that the steps so far
+/// give, and `given` what each step's functions are, by their columns in `WINDOW_TABLE`.
+priv struct Windowed { under: expr.Checked, plans: Vec<Windowing>, given: Vec<Vec<expr.Place>>, now: Vec<expr.Place>, relief: Relief }
+
+@inline(never)
+priv fn without_windows(c: expr.Checked, t: expr.Tree) -> (Box<expr.Checked>, Vec<u32>) {
     let roots = c.targets.values.clone()
     for k in c.sort { roots.push(k.value) }
-    let numbers = t.windows_in(roots)
     let under = c.clone()
     under.has_windows = false
-    // Nobody may want them.
-    if numbers.is_empty() { return compile_reading(under, mut t, set)? }
+    (Box.new(under), t.windows_in(roots))
+}
+
+@inline(never)
+priv fn begin_windows(c: expr.Checked, move below: Box<expr.Checked>, numbers: [u32], mut t: expr.Tree, set: Setting) -> (Box<Query>, Box<Windowed>) fails { expr.Error } {
+    let own = below
+    let under = own.take()
     let calls: Vec<expr.WindowCall> = []
     for n in numbers { calls.push(t.window_call(n)) }
     t.spend(calls.len() * (std.mem.size_of<expr.WindowCall>() + std.mem.size_of<WindowJob>()))?
 
-    let q = Query.empty()
-    q.outputs = outputs_of(c.targets, set.env, t.shapes)
-    q.params = t.params.clone()
+    let q = begun(c, t, set)
     q.shared = c.shared
     for v in c.targets.values { q.values.push(t.compile(v, .Value)?) }
     for k in c.sort { q.sort.push(SortKey { by: if k.at is .Some(at) { .Output { at } } else { .Value { program: t.compile(k.value, .Value)? } }, order: k.order, text: t.text_order(k.value)? }) }
@@ -168,7 +191,6 @@ fn compile_windows(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Query fai
     let stages = stages_of(t, calls, wanted)
     if !wanted.is_empty() && stages[stages.len() - 1].gives(t, wanted) { q.sort = [] }
     let plans: Vec<Windowing> = []
-    // What each step's functions are, by their columns in `WINDOW_TABLE`.
     let given: Vec<Vec<expr.Place>> = []
     for x in stages {
         let (p, own) = plan_of(mut t, x, numbers, calls)?
@@ -205,51 +227,87 @@ fn compile_windows(c: expr.Checked, mut t: expr.Tree, set: Setting) -> Query fai
     t.spend(std.mem.size_of<Query>())?
     let now: Vec<expr.Place> = []
     for i in 0..under.targets.values.len() { now.push(expr.Place { table: 0, column: i.to_u32() }) }
-    let lowest = compile_on_shelves(under, mut t, set)?
-    if last == 0 { lowest.relieve(relief) }
-    let steps = derived_from(lowest, now.len(), t)
-    for i in 0..plans.len() {
-        let needed = q.columns()
-        for later in plans[i + 1..] { later.add_needed(mut needed) }
-        if i > 0 {
-            let sorted = Query.empty()
-            sorted.params = t.params.clone()
-            for x in 0..now.len() { sorted.values.push(expr.Program.carried(expr.Place { table: 0, column: x.to_u32() })) }
-            for keys in [plans[i].partition.view_of(), plans[i].order.view_of()] {
-                for k in keys {
-                    let at = found_at(now, expr.Place { table: 0, column: k.column }).column.to_u64()
-                    sorted.sort.push(SortKey { by: .Output { at }, order: k.order, text: k.text.clone() })
-                }
-            }
-            if i == last { sorted.relieve(relief) }
-            sorted.source = .Steps { steps: Steps.of(move steps, mut t, set)? }
-            t.spend(std.mem.size_of<Query>())?
-            steps = derived_from(sorted, now.len(), t)
-        }
-        plans[i].move_columns(now)
-        let next: Vec<expr.Place> = []
-        for at in 0..now.len() {
-            if !needed.contains(now[at]) { continue }
-            plans[i].kept.push(at.to_u32())
-            next.push(now[at])
-        }
-        next.append_move(std.mem.take(mut given[i]))
-        now = next
-        plans[i].from = steps.len() - 1
-        let step = Step.Window { window: plans[i].clone() }
-        t.spend(step.weight())?
-        steps.push(step)
+    (Box.new(q), Box.new(Windowed { under, plans, given, now, relief }))
+}
+
+@inline(never)
+priv fn first_stage(mut into: Box<Query>, mut x: Box<Windowed>, move from: Box<Query>, mut t: expr.Tree) -> Vec<Step> fails { expr.Error } {
+    let (w, lowest) = (x.view_of_mut(), from)
+    if w[0].plans.len() == 1 {
+        let own = lowest.view_of_mut()
+        own[0].relieve(w[0].relief)
     }
-    q.move_columns { x => found_at(now, x) }
-    q.source = .Steps { steps: Steps.of(move steps, mut t, set)? }
+    let steps = derived_from(move lowest, w[0].now.len(), t)
+    let needed = needed_after(into.view(), w[0], 0)
+    w[0].add_stage(0, needed, mut steps, mut t)?
+    steps
+}
+
+/// Sorts what the stages so far give for the next one.
+@inline(never)
+priv fn next_stage(mut into: Box<Query>, mut x: Box<Windowed>, i: u64, move below: Steps, mut t: expr.Tree) -> Vec<Step> fails { expr.Error } {
+    let needed = needed_after(into.view(), x.view(), i)
+    let sorted = x.view().sorted_for(i, t)
+    sorted.source = .Steps { steps: below }
+    t.spend(std.mem.size_of<Query>())?
+    let steps = derived_from(Box.new(sorted), x.view().now.len(), t)
+    let w = x.view_of_mut()
+    w[0].add_stage(i, needed, mut steps, mut t)?
+    steps
+}
+
+/// A query that sorts rows as a stage wants them. It has no source yet.
+priv fn Windowed.sorted_for(w: Windowed, i: u64, t: expr.Tree) -> Query {
+    let q = Query.empty()
+    q.params = t.params.clone()
+    for column in 0..w.now.len() { q.values.push(expr.Program.carried(expr.Place { table: 0, column: column.to_u32() })) }
+    for keys in [w.plans[i].partition.view_of(), w.plans[i].order.view_of()] {
+        for k in keys {
+            let at = found_at(w.now, expr.Place { table: 0, column: k.column }).column.to_u64()
+            q.sort.push(SortKey { by: .Output { at }, order: k.order, text: k.text.clone() })
+        }
+    }
+    if i == w.plans.len() - 1 { q.relieve(w.relief) }
     q
 }
 
+/// The columns that the outputs and the stages after this one read.
+priv fn needed_after(q: Query, w: Windowed, i: u64) -> Vec<expr.Place> {
+    let needed = q.columns()
+    for later in w.plans[i + 1..] { later.add_needed(mut needed) }
+    needed
+}
+
+priv fn Windowed.add_stage(mut w: Windowed, i: u64, needed: [expr.Place], mut steps: Vec<Step>, mut t: expr.Tree) fails { expr.Error } {
+    let now = std.mem.take(mut w.now)
+    w.plans[i].move_columns(now)
+    let next: Vec<expr.Place> = []
+    for at in 0..now.len() {
+        if !needed.contains(now[at]) { continue }
+        w.plans[i].kept.push(at.to_u32())
+        next.push(now[at])
+    }
+    next.append_move(std.mem.take(mut w.given[i]))
+    w.now = next
+    w.plans[i].from = steps.len() - 1
+    let step = Step.Window { window: w.plans[i].clone() }
+    t.spend(step.weight())?
+    steps.push(step)
+}
+
+@inline(never)
+priv fn end_windows(mut into: Box<Query>, x: Box<Windowed>, move steps: Steps) {
+    let q = into.view_of_mut()
+    let now = x.view().now.clone()
+    q[0].move_columns { x => found_at(now, x) }
+    q[0].source = .Steps { steps }
+}
+
 /// The step that gives a query's rows as they are.
-priv fn derived_from(move q: Query, width: u64, t: expr.Tree) -> Vec<Step> {
+priv fn derived_from(move query: Box<Query>, width: u64, t: expr.Tree) -> Vec<Step> {
     let columns: Vec<u32> = []
     for i in 0..width { columns.push(i.to_u32()) }
-    [.Derived { derived: Derived.new(.Query { at: 0, query: Box.new(q) }, columns, Handed { count: t.params.len(), more: [] }) }]
+    [.Derived { derived: Derived.new(.Query { at: 0, query }, columns, Handed { count: t.params.len(), more: [] }) }]
 }
 
 /// The place of a value among the outputs. Adds it if it isn't there.

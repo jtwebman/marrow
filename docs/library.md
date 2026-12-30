@@ -96,6 +96,10 @@ while c.fetch()? { for i in 0..c.rows() { use_it(c.row(i)) } }
 - **A new database takes about 1 MB,** and some of that is room set aside so that deletes and rollbacks still work on a full disk. It grows with the database. `reserve_mb` sets about how much it is. With 0 nothing is set aside, and a full disk stops all changes until there's room, but nothing committed is lost.
 - **A full disk** fails what needs more room with `53100`. A commit can fail with `08007`: it will last as soon as there's room, unless the program ends before that.
 
+### The stack
+
+Queries run on the thread that calls, and one that nests very deep needs up to 4 MB of its stack. **Give each thread that uses the library 8 MB,** as Blood does for its own threads and for a program's main thread on Windows. On Linux the main thread has what `ulimit -s` says, usually 8 MB. With less, a deep query can end your program instead of getting an error (`54001`). An unoptimised build needs up to 7 MB.
+
 ### No threads of its own
 
 A server has threads that read pages, flush the log and write checkpoints. A library shouldn't start any in someone else's program. So when a statement has to wait for the disk, the thread that called does that work, through the same `pkg/desk` that the server uses, and for whoever asked. Several threads that commit at once share a flush.

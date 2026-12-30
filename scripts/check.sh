@@ -96,8 +96,11 @@ if [ -r /proc/self/status ] && [ "${OS:-}" != Windows_NT ]; then
   rm -f build/membench
   blood build membench.main -o build/membench
   ./build/membench "$folder" 16
+  rm -f build/deep
+  blood build --release sql_diff.main -o build/deep
+  python3 scripts/stack.py build/deep
 else
-  leave_out "the memory measurement, which runs on Linux"
+  leave_out "the memory and stack measurements, which run on Linux"
 fi
 echo "check.sh: all that ran has passed"
 for what in ${left_out[@]+"${left_out[@]}"}; do echo "  left out: $what"; done

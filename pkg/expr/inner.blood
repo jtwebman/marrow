@@ -49,6 +49,7 @@ priv struct Outer {
 }
 
 /// Starts on a query inside this one.
+@inline(never)
 fn Binder.enter(mut b: Binder) {
     let child = Level.new(Scope { collations: b.now.scope.collations.clone() }, b.env)
     b.outside.push(std.mem.replace(mut b.now, child))
@@ -66,7 +67,7 @@ fn Binder.inner_query(mut b: Binder, id: sql.Id<sql.Select>, sees: bool, settled
     let was_closed = b.now.is_closed
     b.now.is_closed = !sees
     b.enter()
-    let q = b.query(id, settled)?
+    let q = b.checked(id, settled)?
     let at = b.leave_with(move q)?
     b.now.is_closed = was_closed
     at
@@ -119,10 +120,13 @@ priv fn looks_alike(l: Level, one: u64, other: u64) -> bool {
 }
 
 /// Goes back to the query around it, which gets this one as part of it.
-fn Binder.leave_with(mut b: Binder, move q: Checked) -> u64 fails { Error } {
+@inline(never)
+fn Binder.leave_with(mut b: Binder, move q: Box<Checked>) -> u64 fails { Error } {
     let tree = b.leave()?
-    let columns = tree.columns_of(q)?
-    b.now.inner.push(Inner { query: q, tree, columns })
+    let whole = q
+    let query = whole.take()
+    let columns = tree.columns_of(query)?
+    b.now.inner.push(Inner { query, tree, columns })
     b.now.inner.len() - 1
 }
 
@@ -134,12 +138,18 @@ priv fn column_of_lists(lists: [Vec<Bound>], at: u64) -> Vec<Bound> {
 
 /// Checks the query that the binder was made or entered for. Outputs that nothing gave a type become text if they're `settled`.
 pub fn Binder.query(mut b: Binder, id: sql.Id<sql.Select>, settled: bool) -> Checked fails { Error } {
-    let s = b.ast.select(id)
-    b.refuse_parts(s)?
+    let q = b.checked(id, settled)?
+    q.take()
+}
+
+/// The same for one in another. All from here to the next one inside it is on the stack at once, so what's big is in a box or
+/// in functions that are over by then, and those aren't inlined.
+priv fn Binder.checked(mut b: Binder, id: sql.Id<sql.Select>, settled: bool) -> Box<Checked> fails { Error } {
+    b.refuse_parts(b.ast.select(id))?
     let changed = if b.builds(id) is .Some(_) { b.forbid(.Subquery, .None) } else { [] }
-    b.check_withs(s.with)?
+    b.check_withs(b.ast.select(id).with)?
     b.allow(changed)
-    b.query_after_withs(id, settled)?
+    b.checked_after_withs(id, settled)?
 }
 
 /// The query of an INSERT, whose outputs become values of the table's columns. A UNION can't change its own, so it's a query
@@ -149,38 +159,51 @@ pub fn Binder.source_query(mut b: Binder, id: sql.Id<sql.Select>) -> Checked fai
     if !(s.body is .SetOp { .. }) { return b.query(id, false)? }
     b.refuse_parts(s)?
     b.check_withs(s.with)?
-    b.check_sorted(id)?
+    let q = b.check_sorted(id)?
+    q.take()
 }
 
 /// The same for a query that is the whole statement, once its WITH is checked.
 pub fn Binder.main_query(mut b: Binder, id: sql.Id<sql.Select>, settled: bool) -> Checked fails { Error } {
     b.refuse_parts(b.ast.select(id))?
-    b.query_after_withs(id, settled)?
+    let q = b.checked_after_withs(id, settled)?
+    q.take()
 }
 
-priv fn Binder.query_after_withs(mut b: Binder, id: sql.Id<sql.Select>, settled: bool) -> Checked fails { Error } {
-    let s = b.ast.select(id)
-    if s.body is .Query { sources, .. } {
-        let f = Froms.new()
-        let first = b.now.scope.tables.len()
-        b.read_from(mut f, sources)?
-        let c = b.check_rest(id, settled)?
-        b.check_locks(s, c, first, mut f)?
-        f.may_merge = s.locks.len == 0 && s.with.len == 0
-        c.froms = .Some(f)
-        return c
-    }
-    let is_plain = s.with.len == 0 && s.order_by.len == 0 && s.limit.is_none() && s.offset.is_none()
-    if is_plain { b.check_body(id)? } else { b.check_sorted(id)? }
+priv fn Binder.checked_after_withs(mut b: Binder, id: sql.Id<sql.Select>, settled: bool) -> Box<Checked> fails { Error } {
+    if b.ast.select(id).body is .Query { sources, .. } { return b.check_select(id, sources, settled)? }
+    if has_ends(b.ast.select(id)) { b.check_sorted(id)? } else { b.check_body(id)? }
 }
 
-priv fn Binder.check_body(mut b: Binder, id: sql.Id<sql.Select>) -> Checked fails { Error } {
+priv fn has_ends(s: sql.Select) -> bool { s.with.len > 0 || s.order_by.len > 0 || s.limit.is_some() || s.offset.is_some() }
+
+priv fn Binder.check_select(mut b: Binder, id: sql.Id<sql.Select>, sources: sql.List<sql.From>, settled: bool) -> Box<Checked> fails { Error } {
+    let f = Froms.new()
+    let first = b.now.scope.tables.len()
+    b.read_from(mut f, sources)?
+    let c = b.check_rest(id, settled)?
+    b.end_select(id, mut c, move f, first)?
+    c
+}
+
+@inline(never)
+priv fn Binder.end_select(mut b: Binder, id: sql.Id<sql.Select>, mut into: Box<Checked>, move from: Froms, first: u64) fails { Error } {
+    let (s, f, c) = (b.ast.select(id), from, into.view_of_mut())
+    b.check_locks(s, c[0], first, mut f)?
+    f.may_merge = s.locks.len == 0 && s.with.len == 0
+    c[0].froms = .Some(f)
+}
+
+priv fn Binder.check_body(mut b: Binder, id: sql.Id<sql.Select>) -> Box<Checked> fails { Error } {
     match b.ast.select(id).body {
-        .Values { rows } => b.check_lists(rows)?
+        .Values { rows } => b.check_boxed_lists(rows)?
         .SetOp { op, all, left, right } => b.check_set(id, op, all, left, right)?
         .Query { .. } => fail b.cannot("this query", sql.NOWHERE)
     }
 }
+
+@inline(never)
+priv fn Binder.check_boxed_lists(mut b: Binder, rows: sql.List<sql.Row>) -> Box<Checked> fails { Error } { Box.new(b.check_lists(rows)?) }
 
 /// The rows of VALUES, brought to one type for each column.
 pub fn Binder.check_lists(mut b: Binder, rows: sql.List<sql.Row>) -> Checked fails { Error } {
@@ -209,13 +232,18 @@ pub fn Binder.check_lists(mut b: Binder, rows: sql.List<sql.Row>) -> Checked fai
 }
 
 /// VALUES or UNION with a WITH, an ORDER BY or a LIMIT is a query on its rows.
-priv fn Binder.check_sorted(mut b: Binder, id: sql.Id<sql.Select>) -> Checked fails { Error } {
-    let s = b.ast.select(id)
-    let is_set = s.body is .SetOp { .. }
-    if is_set { for i in 0..s.order_by.len { b.check_set_sort(b.ast.sort(b.ast.item(s.order_by, i)).expr)? } }
+priv fn Binder.check_sorted(mut b: Binder, id: sql.Id<sql.Select>) -> Box<Checked> fails { Error } {
+    b.check_set_sorts(b.ast.select(id))?
     b.enter()
     let q = b.check_body(id)?
     let at = b.leave_with(move q)?
+    b.sort_rows(id, at)?
+}
+
+@inline(never)
+priv fn Binder.sort_rows(mut b: Binder, id: sql.Id<sql.Select>, at: u64) -> Box<Checked> fails { Error } {
+    let s = b.ast.select(id)
+    let is_set = s.body is .SetOp { .. }
     let columns = b.now.inner[at].columns.clone()
     let c = Checked.new(Targets.new())
     for x in columns { c.targets.names.push(x.name.clone()) }
@@ -233,8 +261,10 @@ priv fn Binder.check_sorted(mut b: Binder, id: sql.Id<sql.Select>) -> Checked fa
     b.check_limits(s, mut c)?
     if !b.find_rows([], c.sort).is_empty() { fail b.cannot("functions that give rows in the ORDER BY of VALUES", sql.NOWHERE) }
     c.froms = .Some(f)
-    c
+    Box.new(c)
 }
+
+priv fn Binder.check_set_sorts(b: Binder, s: sql.Select) fails { Error } { if s.body is .SetOp { .. } { for i in 0..s.order_by.len { b.check_set_sort(b.ast.sort(b.ast.item(s.order_by, i)).expr)? } } }
 
 /// What sorts a UNION must be one of its columns.
 priv fn Binder.check_set_sort(b: Binder, id: sql.Id<sql.Expr>) fails { Error } {

@@ -193,6 +193,15 @@ A query on one table goes straight from the table to its answer. Everything else
 - **`WITH RECURSIVE`** goes in rounds (`pkg/run/recur.blood`). Each round reads the rows of the one before from a shelf of their own. With `UNION`, a row counts if it wasn't there before, which is told by 128 bits of a keyed hash, 16 bytes for each row.
 - **Slow so far:** a query that's asked for each row and finds nothing by key reads its whole table each time.
 
+### How deep a query may nest
+
+Each query, join step and expression in another one takes more of the thread's stack, and a stack that runs out ends the whole process. So a statement that would need too much is refused with `54001`, as in Postgres, before it does anything. A thread has 8 MB, and the optimised build leaves at least half of it free.
+
+- **The text** (`pkg/sql/parser.blood`): 500 levels. An expression counts as one and a query in a query as five.
+- **The plan** (`pkg/run/stack.blood`): what's inside each other when the query runs, in measured KB. The text doesn't show that. A `UNION` of 490 queries is one step, but 490 times `EXCEPT` are 490 steps, each in the next. A query of a `WITH` that's read once is as deep as the place that reads it, and each table of a join is a step of its own.
+
+That's enough for more than 100 of any one thing in each other, except queries that count five or more in the text: about 80 queries in expressions, or 40 of the kind `SELECT max(x) FROM (SELECT .. WHERE a IN (..))`. With many tables on each level it's less: 28 queries in each other that join 20 tables each. `scripts/stack.py` measures how much each shape needs at its limit, and `scripts/check.sh` runs it.
+
 ### Functions that give rows
 
 `unnest`, `generate_series`, `generate_subscripts`, `string_to_table`, `json_array_elements`, `json_each`, `json_object_keys`, `regexp_matches`, `regexp_split_to_table` and their kin give one row after another (`pkg/calls/rows.blood`), and one step runs them all (`pkg/run/spread.blood`).
