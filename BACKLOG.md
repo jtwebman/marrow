@@ -714,6 +714,12 @@ Before step 5, because everything should work before we test connections and spe
 - open: a statement near the limit that names a big view several times can now be refused where it used to take memory that nobody had counted.
 - done when: `pkg/expr/often_tests.blood` shows that it grows with the number of times, and is refused at the same point however often it's named.
 
+### S6-3p Memory for queries that nest deep
+- status: todo
+- deps: S6-3
+- do: each query and step gives those inside it a share of its own share of the memory (`Reader.set_up`, `Merger.new`), so little is left after many levels, though nobody uses what was set aside. With the default memory and tables of two rows, `EXCEPT` with a `LIMIT` gets `53200` between 60 and 70 levels, `EXCEPT` alone between 80 and 90, and a `UNION ALL` in which every level casts another column before 60. The stack would let the first two go to 104 and 176 (`pkg/run/stack.blood`). Share it out by who needs it at once.
+- done when: each shape in `scripts/stack.py` gets its answer on a server with the default memory, at the limit that the script finds, and no statement takes more than its limit.
+
 ### S6-3i Long values that a join hands on
 - status: doing
 - deps: S6-1
