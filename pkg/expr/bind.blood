@@ -94,7 +94,11 @@ pub struct Params {
     priv allowed: bool
     /// Which of the types nobody said: they were worked out before.
     priv worked_out: Vec<u32> = []
+    /// Those that got their type here, if the binder knows of domains.
+    priv learned: Vec<u32> = []
 }
+
+fn Params.is_guessed(p: Params, number: u32) -> bool { p.worked_out.contains(number) || p.learned.contains(number) }
 
 /// For queries that can't have parameters.
 pub fn Params.none() -> Params { Params { types: [], allowed: false } }
@@ -407,12 +411,11 @@ pub fn Binder.common(mut b: Binder, xs: [Bound], what: str) -> Vec<Bound> fails 
     let nodes: Vec<u32> = []
     for x in xs { nodes.push(x.node) }
     let t = b.common_type(nodes, what)? ?? .Text
-    let domain = b.shared_domain(nodes)
+    let made: Vec<u32> = []
+    for id in nodes { made.push(b.to_common(id, t, what)?) }
+    let domain = b.common_domain(nodes, mut made)?
     let out: Vec<Bound> = []
-    for x in xs {
-        let node = b.to_common(x.node, t, what)?
-        out.push(Bound { node, of: .Some(t), typmod: b.node(node).typmod, domain, ..x })
-    }
+    for i in 0..xs.len() { out.push(Bound { node: made[i], of: .Some(t), typmod: b.node(made[i]).typmod, domain, ..xs[i] }) }
     out
 }
 
@@ -796,7 +799,7 @@ priv fn Binder.null_if(mut b: Binder, left: sql.Id<sql.Expr>, right: sql.Id<sql.
     let same = b.operator("=", "=", .Some(x), y, at)?
     let .Compare { left: l, right: r, .. } = b.node(same).kind else { fail b.cannot("NULLIF", at) }
     let n = b.node(l)
-    let domain = if b.now.all.notes.get_view(l) is .Some(.Hidden) { b.node(x).domain } else { 0 }
+    let domain = if b.now.all.notes.get_view(l) is .Some(.Hidden) { b.node(x).domain } else if b.now.all.is_noted { 0 } else { b.array_kept(b.node(x).domain) }
     put(mut b.now.all, Node { kind: .NullIf { left: l, right: r }, of: n.of, typmod: n.typmod, domain, start: b.at(same) })
 }
 
@@ -810,7 +813,7 @@ priv fn Binder.several(mut b: Binder, raw: sql.List<sql.Expr>, greatest: Option<
     let of = b.common_type(args, what)? ?? .Text
     let given = args.clone()
     for i in 0..args.len() { args[i] = b.to_common(args[i], of, what)? }
-    let domain = b.common_domain(given, mut args)
+    let domain = b.common_domain(given, mut args)?
     if greatest.is_some() && row_in(of).is_some() && !b.compares(of, true, at)? { fail b.no_comparison(of, at) }
     let list = put_ids(mut b.now.all, args)
     let kind: Kind = if greatest is .Some(g) { .Best { args: list, greatest: g } } else { .Coalesce(list) }
@@ -840,7 +843,7 @@ priv fn Binder.case_of(mut b: Binder, raw: Option<sql.Id<sql.Expr>>, whens: sql.
     let of = b.common_type(results, "CASE")? ?? .Text
     let given = results.clone()
     for i in 0..results.len() { results[i] = b.to_common(results[i], of, if i == 0 { "CASE/ELSE" } else { "CASE/WHEN" })? }
-    let domain = b.common_domain(given, mut results)
+    let domain = b.common_domain(given, mut results)?
     let arms: Vec<u32> = []
     for i in 1..results.len() {
         arms.push(conditions[i - 1])
@@ -895,7 +898,7 @@ priv fn Binder.in_list(mut b: Binder, arg: sql.Id<sql.Expr>, raw: sql.List<sql.E
     // `ARRAY['{1}'::int[], ..]` has two dimensions, and numbers for elements. So a list of arrays has to be shown as
     // comparisons, of their common type if they have several. To run it, one list is faster.
     let mixed: Option<types.Type> = .None
-    if b.now.all.is_noted && of is .Some(t) && t.array().is_none() {
+    if of is .Some(t) && t.array().is_none() && (b.now.all.is_noted || b.has_fitted(fixed)) {
         if fixed.any({ x => b.node(x).of is .Some(own) && own != t }) { mixed = of }
         of = .None
     }
@@ -1153,6 +1156,7 @@ priv fn Binder.type_param(mut b: Binder, id: u32, number: u32, to: types.Type, a
         let e = b.error("42P08", "inconsistent types deduced for parameter $$${number + 1}", b.at(id))
         fail detailed(move e, "${b.env.name_of(t)} versus ${b.env.name_of(to)}")
     }
+    if b.params.types[number] is .None && !b.env.domains.is_empty() { b.params.learned.push(number) }
     b.params.types[number] = .Some(to)
     b.now.all.nodes[id].of = .Some(b.env.base_of(to))
     b.now.all.nodes[id].start = leftmost(at, b.at(id))
@@ -1308,9 +1312,9 @@ fn Binder.operator(mut b: Binder, name: str, shown: str, left: Option<u32>, righ
     }
     let x = b.argument(raw, s.args[0])?
     let y = b.argument(right, s.args[1])?
-    if b.now.all.is_noted {
+    if b.has_domains() {
         let made: Vec<u32> = [x, y]
-        b.note_domains(declared_operands(name, s), [raw, right], mut made)
+        b.note_domains(declared_operands(name, s), [raw, right], mut made)?
         x = made[0]
         y = made[1]
     }
@@ -1336,14 +1340,14 @@ priv fn Binder.other_operator(mut b: Binder, name: str, s: Signature, left: Opti
     let .Some(function) = calls.named(SOURCES[s.source]) else { fail b.cannot("operator ${signature_shown(name, s)}", at) }
     let .Some(of) = type_of(s.result) else { fail b.cannot("operator ${signature_shown(name, s)}", at) }
     let args: Vec<u32> = []
-    let domain = if left is .Some(x) { b.domain_joined(SOURCES[s.source], x, right) } else { 0 }
     if left is .Some(x) { args.push(b.argument(x, s.args[0])?) }
     args.push(b.argument(right, s.args[1])?)
     if name is "@>" | "<@" | "&&" && left is .Some(x) {
         b.note_vector(args[0], x)
         b.note_vector(args[1], right)
     }
-    if b.now.all.is_noted && left is .Some(x) { b.note_domains(declared_operands(name, s), [x, right], mut args) }
+    if left is .Some(x) && b.has_domains() { b.note_domains(declared_operands(name, s), [x, right], mut args)? }
+    let domain = if left is .Some(x) && b.has_domains() { b.domain_joined(SOURCES[s.source], x, right, args) } else { 0 }
     let start = leftmost(at, b.at(args[0]))
     let list = put_ids(mut b.now.all, args)
     // Next to a null, `||` leaves an array as it is.
@@ -1772,12 +1776,8 @@ fn Binder.plain_call(mut b: Binder, s: Shape, args: [u32], names: [str], shown: 
         if i < s.declared.len() && s.declared[i] == ANYARRAY { b.note_vector(arg, args[i]) }
         ready.push(arg)
     }
-    if b.now.all.is_noted {
-        let takes: Vec<u32> = []
-        for i in 0..args.len() { takes.push(s.declared[std.num.min(if i < s.places.len() { s.places[i] } else { i }, s.declared.len() - 1)]) }
-        b.note_domains(takes, args, mut ready)
-    }
-    let domain = b.domain_given(s, args)
+    b.note_arguments(s, args, mut ready)?
+    let domain = b.domain_given(s, args, ready)
     if calls.named(s.source) is .Some(function) && calls.text_need(function) is .Order | .Sameness {
         for id in ready { if b.node(id).of is .Some(of) && row_in(of).is_some() && !b.compares(of, calls.text_need(function) is .Order, at)? { fail b.no_comparison(of, at) } }
     }
@@ -1792,6 +1792,13 @@ fn Binder.plain_call(mut b: Binder, s: Shape, args: [u32], names: [str], shown: 
     if domain != 0 { b.now.all.nodes[id].domain = domain }
     b.note_call(id, s.name, first_variadic(s), written, names)
     id
+}
+
+priv fn Binder.note_arguments(mut b: Binder, s: Shape, args: [u32], mut ready: Vec<u32>) fails { Error } {
+    if args.is_empty() || !b.has_domains() { return }
+    let takes: Vec<u32> = []
+    for i in 0..args.len() { takes.push(s.declared[std.num.min(if i < s.places.len() { s.places[i] } else { i }, s.declared.len() - 1)]) }
+    b.note_domains(takes, args, mut ready)?
 }
 
 /// SUBSTRING(a SIMILAR b ESCAPE c), which Postgres has a function in SQL for.
@@ -1897,7 +1904,9 @@ priv fn Binder.aggregate(mut b: Binder, name: str, shown: str, c: sql.Call, args
     if name == "count" && args.len() == 1 && !c.distinct && b.count_made(args[0]) is .Some(all) { return b.aggregate_of(name, c, args, keys, all, .Int8, filter, at)? }
     let (given, gives) = b.given_to(s, shown, args, at)?
     let id = b.aggregate_of(name, c, args, keys, given, gives, filter, at)?
-    if !(name is "min" | "max") { b.now.all.nodes[id].domain = b.domain_given(s, args) }
+    let domain = b.domain_given(s, args, given)
+    // MIN gives a plain value of what the domain is over, but an array of a domain stays one.
+    b.now.all.nodes[id].domain = if name is "min" | "max" { b.array_kept(domain) } else { domain }
     id
 }
 
@@ -1916,6 +1925,7 @@ fn Binder.given_to(mut b: Binder, s: Shape, shown: str, args: [u32], at: u32) ->
         if type_of(s.args[i]) is .None && s.args[i] != ANY { fail b.cannot("$shown of ${shown_code(s.args[i])}", at) }
         given.push(b.argument(args[i], s.args[i])?)
     }
+    if !b.now.all.is_noted { b.note_arguments(s, args, mut given)? }
     let .Some(gives) = type_of(s.result) else { fail b.cannot("$shown of ${shown_code(s.args[0])}", at) }
     (given, gives)
 }
