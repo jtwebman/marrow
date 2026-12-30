@@ -13,7 +13,7 @@ COMMIT;
 `DECLARE` with `SCROLL`, `NO SCROLL`, `BINARY`, `WITH HOLD` and `INSENSITIVE`, `FETCH` and `MOVE` in all directions, `CLOSE` and the view `pg_cursors` work as in Postgres. psycopg's named cursors and Django's `.iterator()` use them. The portals of the protocol, which other drivers use to fetch in parts, are the same thing and share their names.
 
 - **It shows what was there when it was opened.** Neither later changes of the same transaction show, nor those of others.
-- **It ends with its transaction,** unless it's `WITH HOLD`. Then the rest of its rows is worked out and kept when the transaction commits, so that's when a mistake in them would fail the commit.
+- **It ends with its transaction,** unless it's `WITH HOLD`. Then the rest of its rows is worked out and kept when the transaction commits, so that's when a mistake in them would fail the commit. So would too little memory: then `COMMIT` gets `53200`, nothing of the transaction is saved, and the connection works on. What other commits still have to check is paid for before, when the rows change.
 - **Going back:** say `SCROLL` if you need it. The rows that were read are then kept. Whatever doesn't fit in memory goes to the temporary file (`--temp`).
 - **If nobody said `SCROLL` or `NO SCROLL`,** the first step back runs the query again from its start, on the same old rows, and keeps them from then on. That's refused (`55000`) if it could give something else, as with `random()` or `nextval()`.
 - **A half-read query takes hardly any memory,** whatever its table goes through meanwhile, but the old rows that it could still ask for can't be cleaned away before it's closed.
