@@ -339,6 +339,42 @@ None right now.
 - do: the server counts what each client has (`Store.begin_turn`), but connections of the library (`pkg/marrow`) don't, so there one connection can still take nearly everything in small pieces. Give each a tab as well. They can be used from any thread, so they need a place of their own instead of a loop's.
 - done when: a small query works beside greedy connections in one process, tested as in `pkg/store/tab_tests.blood`.
 
+### S4-1p Statements pay before they start
+- status: todo (the first memory task after 0.2.0)
+- deps: S0-I
+- note: `memory_mb` and `--memory` count rows, values, sorts, locks and messages, but not what running a statement takes itself: its steps, its machines for expressions and its rows on the way. `docs/server.md` and `docs/library.md` say how far that goes, with the numbers from `apps/crowdbench`.
+- there is: a branch `statement-room` in this repo, one unfinished commit on top of 30613935 (older than what 0.2.0 has, so merge first). `Plan.room` (`pkg/run/working.blood`) says how many bytes running a plan takes, by its steps and the types of its columns. A statement asks for that before it starts (`Store.take_to_start`) and gives it back on every way out. If it isn't there, it lets go of its own snapshot, plan and tables, rests 2 to 16 ms (`Client.rest`), looks everything up again, and gets `53200` after about 65 tries, or a second.
+- why it isn't in 0.2.0: `pkg/front` and `pkg/marrow` pass 242 of 245. The three are "clients hear which table and column a value comes from, and of too many columns in time" (1,664 columns pay about 600 KB), "queries with values that are far too big are refused, and nobody else notices" and "they're refused by a big database too". `sql_diff` passes 128 of 129: "there's memory for the queries of system views before they're read" gets a `Bug`, probably because the test doesn't know the new stop. And tests in which many wait were far too slow, one of them minutes for each seed. That looked like a hang and wasn't one: it ended by itself, and nobody knows yet why it takes so long.
+- learnt: ten tests failed before statements could wait: the 1,664 columns, "a statement sees one moment", two on views that read `information_schema.columns` (302 KB in 23 steps), threads that add UUIDs, `ON CONFLICT` that adds and that selects, `WITH` that deletes and inserts, taking jobs, and whoever changes every row. They all pass without it in the same memory, so refusing at once would take away what works. Cutting the snapshots of others only helps if that frees enough (`Txns.kept_by`). Those who wait must let go of plans and tables, or they block each other. Rooms: `select 1` 4,856 bytes, a lookup by key 5,136, taking jobs 43,288, `WITH` with a delete and an insert 208,344. Instructions with an early version, before and after: `select 1` 27,642 and 28,883, a lookup 40,265 and 41,608, a change of one row 103,149 and 105,088, a join of two by key 69,073 and 71,306.
+- to show, each with a test:
+  - **Isolation:** a statement that waits gives back its own snapshot only in read committed. In repeatable read the transaction's snapshot stays, also when the first statement is the one that waits, and rows it has seen stay the same.
+  - **Plans and tables:** after the wait it looks everything up again. Another session changes the table (`ALTER`, `DROP`, a new policy, `REVOKE`) while it waits.
+  - **Locks:** it waits while its transaction holds row, table and advisory locks that others at work need. No circle may last longer than that one second, and `lock_timeout`, `statement_timeout`, cancel, a client that leaves, and closing the database all end the wait at once.
+  - **Threads:** a waiting statement holds neither a host thread nor a turn. In the library, which has only the caller's thread, other connections go on.
+  - **Ways that can't be refused halfway:** `COMMIT`, `ROLLBACK`, a cursor's `FETCH` and `CLOSE`, deferred constraints at commit, triggers' and foreign keys' inner statements, `COPY`. Say for each whether it pays, waits, or uses what's paid already.
+  - **Fairness:** a big statement isn't passed over for ever by small ones; it gets its answer after about a second.
+  - **What it costs:** an idle connection of the server costs exactly what it did (100,000 of them is a goal), `select 1` and a lookup give everything back on every way out, a join or deep view pays by its scans, and the instructions of each are measured before and after.
+  - **After a refusal** the connection works, and `ROLLBACK` and `COMMIT` never need new memory.
+- done when: those hold, a wait is never slower than the second it may take, `crowdbench 13`, `16`, `64` and `256` pass and run in `scripts/check.sh` (the process stays within the limit, and no connection takes more than it pays for, also with a query over 300 columns), and the docs say again that the limit is for everything. An early version took 70 KB for each connection with 256 MB and paid 46. Averaging another way is only right if you can say what those 24 KB are.
+
+### S4-1q Memory of an event loop that isn't counted
+- status: todo
+- deps: S4-1p
+- do: each loop of the server has a worker, a batch and lists that nobody pays for, about 590 KB by estimate, so 2.3 MB with four. Take it from the budget at the start and refuse to start without it. Also: `news` of a library connection (up to 64 KB) is uncounted for a moment, `ask` makes a new batch each time, and the weight of a plan is a little under what it takes.
+- done when: `membench` with `--loops 16` stays within the limit.
+
+### S4-1r Library connections that share what's idle
+- status: todo
+- deps: S4-1p
+- do: each connection has a worker, a batch and a place for plans of its own, about 90 KB while it does nothing. Let a few be made and lent to whoever runs a statement, as the server's loops do. Plans of the same text could then be shared too.
+- done when: an idle connection takes a few KB, a pool of 64 in 13 MB works, and a lookup takes no more instructions than now.
+
+### S4-1s Freeing memory never needs memory
+- status: todo
+- deps: none
+- do: after many rollbacks in a short time, `Db.connect` can be refused though a flush would free enough, because it can't write (it has no `std.sys.Fs`). Statements do flush first. Let connecting do so too, which changes its signature. And with nothing at all left for queries, one of nine `DELETE`s at the same moment got `53200` (2026-12-30, 13 MB), though what it deletes may free some: `Store.lock` asks for the table's lock with `.Ordinary`, and finding the rows takes a little too. Rollbacks and commits all work then.
+- done when: a test that rolls back until memory is short can always connect, and one that deletes with nothing left for queries always can.
+
 ### S4-1l Memory limits without settings
 - status: todo
 - deps: S4-1f

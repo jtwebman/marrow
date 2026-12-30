@@ -35,7 +35,7 @@ fn with_plans(db: Db) -> u64 {
     let n: u64 = 0
     for slot in 0..db.options.most_connections {
         let kit = db.take_kit(slot)
-        if kit.len() > 0 && kit[0].plans.sets() == 2 && kit[0].plans.count() == 1 { n += 1 }
+        if kit.len() > 0 && kit[0].plans.count() == 2 { n += 1 }
         db.put_kit(slot, move kit)
     }
     n
@@ -50,6 +50,16 @@ fn open_all(db: Db) -> (Vec<Connection>, str) from { db } {
             .Err(e) => return (move all, e.code.clone())
         }
     }
+}
+
+/// Opens so many, or as many as there's memory for.
+fn open_some(db: Db, n: u64) -> Vec<Connection> from { db } {
+    let all = Vec.new_linear<Connection>()
+    for _ in 0..n {
+        let .Ok(c) = try db.connect() else { break }
+        all.push_linear(move c)
+    }
+    move all
 }
 
 test "opening and closing 10,000 connections leaves nothing taken" {
@@ -153,7 +163,7 @@ test "a worker never takes more than its connection paid for it" {
             defer c.close()
             work_hard(mut c, 4000)
             let kit = db.take_kit(c.slot)
-            let (took, paid) = (kit[0].worker.weight(), store.Worker.cost(8192, kit[0].branches))
+            let (took, paid) = (kit[0].worker.weight(), store.Worker.cost(8192, FEW_BRANCHES) + kit[0].kept)
             db.put_kit(c.slot, move kit)
             std.test.assert_eq("with $mb MB it takes $took of $paid", took <= paid, true)
         }
@@ -241,6 +251,252 @@ test "a usual pool keeps its plans, and gives them up when every connection has 
         std.test.assert_eq("with $idle bytes they kept their plans", kept, options.most_connections)
         std.test.assert_eq("$refused refused, the last: $told", refused, 0)
         std.test.assert_eq("they fit", used <= options.memory_mb << 20, true)
+    }
+}
+
+/// A pool where each ran so many different statements that keeping more of them changes nothing, or up to `most`.
+fn fill_up(db: Db, mut all: Vec<Connection>, most: u64) needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    let (round, same, used) = (0u64, 0u64, 0u64)
+    while same < 3 && round < most {
+        round += 1
+        for c in mut all { let _ = c.query("select v, $round from t where id = $$1", [.Int4(1)])? }
+        let now = db.memory_used()
+        same = if now > used { 0 } else { same + 1 }
+        used = std.num.max(now, used)
+    }
+}
+
+/// How much whoever asks like this can have now.
+fn left_for(db: Db, need: store.Need) -> u64 {
+    let got: u64 = 0
+    while db.house.store.take_memory(4096, need) { got += 4096 }
+    db.house.store.give_memory(got)
+    got
+}
+
+struct LeftOver { needs: Vec<u64>, told: Vec<str>, used: u64, more: u64 }
+
+/// What's left for others beside a pool that's idle or half at work, and what big statements in it are told.
+fn left_beside(name: str, is_full: bool, at_work: u64) -> LeftOver needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { expr.Error } {
+    let db = open(name, Options { most_connections: 100 })?
+    defer db.close()
+    let last = db.connect()?
+    defer last.close()
+    must_do(mut last, "create table t (id int primary key, v text); insert into t select i, repeat('x', 100) from generate_series(1, 1000) i")
+    let all = open_some(db, 63)
+    let filled: Result<(), expr.Error> = try fill_up(db, mut all, if is_full { 100 } else { 1 })
+    let i: u64 = 0
+    for c in mut all {
+        i += 1
+        if i > at_work { break }
+        must_do(mut c, "begin; insert into t values (${10_000 + i}, 'y')")
+        std.test.assert_eq("a row", (try begin_query(mut c, "select id, v from t where id > 0")) is .Ok(true), true)
+    }
+    let all_needs: Vec<store.Need> = [.Elastic, .Modest, .Ordinary, .Urgent]
+    let (needs, told): (Vec<u64>, Vec<str>) = ([], [])
+    for n in all_needs { needs.push(left_for(db, n)) }
+    let used = db.memory_used()
+    for q in [
+        "select length(repeat('x', 1200000) || id) from t where id = 1"
+        "select length(string_agg(repeat('x', 1000), ',')) from generate_series(1, 1100)"
+        "select count(*) from (select md5(i::text) from generate_series(1, 20000) i order by 1 limit 19999) x"
+        "select count(*) from (select md5(i::text), count(*) from generate_series(1, 20000) i group by 1) x"
+        "prepare p as select '${std.text.repeat("x", 400_000)}'"
+        "begin; declare d cursor for select '${std.text.repeat("x", 400_000)}' from t; fetch d; rollback"
+    ] {
+        told.push(if (try last.run(q)) is .Err(e) { "${e.code} ${e.message}: ${q[0..30]}" } else { "" })
+    }
+    let copied: Result<str, expr.Error> = try {
+        last.copy_in("copy t from stdin")?
+        last.send("5000\t${std.text.repeat("x", 600_000)}\n")?
+        last.end_copy()?
+    }
+    told.push(if copied is .Err(e) { "${e.code} ${e.message}: copy in" } else { "" })
+    let read: Result<u64, expr.Error> = try {
+        last.copy_out("copy (select repeat('x', 500000) || i from generate_series(1, 5) i) to stdout")?
+        let (sum, out) = (0u64, std.bytes.Bytes.new())
+        while last.take_data(mut out)? {
+            sum += out.len()
+            out = std.bytes.Bytes.new()
+        }
+        sum
+    }
+    told.push(match read {
+        .Ok(n) => if n > 2_500_000 { "" } else { "copy out gave $n bytes" }
+        .Err(e) => "${e.code} ${e.message}: copy out"
+    })
+    let (more, code) = open_all(db)
+    let n = more.len_linear()
+    close_all(move more)
+    close_all(move all)
+    filled?
+    LeftOver { needs, told, used, more: n }
+}
+
+test "what connections keep only to be faster is never why anyone is refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        for at_work in [0u64, 32] {
+            let without = left_beside("without$at_work.db", false, at_work)?
+            let with = left_beside("with$at_work.db", true, at_work)?
+            // Another log and other transactions may cost a little.
+            let is_as_much = true
+            for i in 0..without.needs.len() { if with.needs[i] + (64 << 10) < without.needs[i] { is_as_much = false } }
+            std.test.assert_eq("$at_work at work: ${without.needs} left, and ${with.needs} with plans", is_as_much, true)
+            std.test.assert_eq("$at_work at work, with ${with.used}: ${with.told}", with.told == without.told && (at_work > 0 || with.told.all { x => x == "" }), true)
+            std.test.assert_eq("$at_work at work: ${without.more} more, and ${with.more} with plans", with.more + 1 >= without.more, true)
+            std.test.assert_eq("they fit in ${with.used}, and ${without.used} without", with.used <= 64 << 20, true)
+        }
+    }
+}
+
+/// Statements such as most programs run.
+priv const USUAL_ONES: [str; 6] = [
+    "select v from t where id = $$1", "update t set v = 'y' where id = $$1", "insert into t values ($$1 + 100000, 'x') on conflict do nothing"
+    "select id, v from t where id > $$1 order by id limit 10", "delete from t where id = $$1 + 200000", "select count(*) from t where id < $$1"
+]
+
+/// The fewest plans that any connection has.
+fn fewest_plans(db: Db, slots: u64) -> u64 {
+    let least = std.u64.MAX
+    for slot in 0..slots {
+        let kit = db.take_kit(slot)
+        if kit.len() > 0 { least = std.num.min(least, kit[0].plans.count()) }
+        db.put_kit(slot, move kit)
+    }
+    least
+}
+
+test "every connection of a pool keeps plans, also those that come after a few had it all" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        for (mb, n) in [(13u64, 10u64), (64, 64), (256, 200)] {
+            let db = open("app$mb.db", Options { memory_mb: mb, most_connections: n })?
+            defer db.close()
+            let all = open_some(db, 3)
+            for c in mut all { must_do(mut c, "create table if not exists t (id int primary key, v text)") }
+            let first = try fill_up(db, mut all, 100)
+            let had = db.memory_used()
+            let (rest, _) = open_all(db)
+            let more = rest.len_linear()
+            for _ in 0u64..3 {
+                for c in mut rest { for q in USUAL_ONES { if (try c.query(q, [.Int4(1)])) is .Err(e) { std.test.fail_msg("${e.message}: $q") } } }
+                for c in mut all { for q in USUAL_ONES { if (try c.query(q, [.Int4(1)])) is .Err(e) { std.test.fail_msg("${e.message}: $q") } } }
+            }
+            let (least, used) = (fewest_plans(db, n), db.memory_used())
+            close_all(move rest)
+            close_all(move all)
+            std.test.assert_eq("three fill it", first.is_ok(), true)
+            std.test.assert_eq("with $mb MB there are ${more + 3} of $n", more + 3, n)
+            std.test.assert_eq("with $mb MB, $n connections and first $had, then $used bytes, one has only $least plans", least >= 3, true)
+            std.test.assert_eq("they fit", used <= mb << 20, true)
+        }
+    }
+}
+
+priv const LITTLE_LEFT: u64 = 128 << 10
+
+/// Takes all that whoever asks like this can have.
+fn take_all(db: Db, need: store.Need) -> u64 {
+    let got: u64 = 0
+    for size in [65536u64, 4096, 256, 16] { while db.house.store.take_memory(size, need) { got += size } }
+    got
+}
+
+test "nine connections that each changed 1,000 rows roll back or commit at once with no memory left, and delete with hardly any" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        for (end, want) in [("rollback", "9000|0"), ("commit", "9000|9000"), ("delete from t where id % 100 = 0 and id > ", "8910|0")] {
+            let is_delete = end.starts_with("delete")
+            let db = open("app${want.len()}$is_delete.db", Options { memory_mb: 13, most_connections: 9 })?
+            defer db.close()
+            let first = db.connect()?
+            must_do(mut first, "create table t (id int primary key, v text)")
+            for i in 0u64..18 { must_do(mut first, "insert into t select i, repeat('x', 400) from generate_series(${i * 500 + 1}, ${i * 500 + 500}) i") }
+            first.close()
+            let (ready, full) = (crew.Crew.new(9), crew.Crew.new(9))
+            let taken = std.sync.Atomic.new<u64>(0)
+            let ends = std.tasks.for_n_bounded(9, 9, { who =>
+                let c = match try db.connect() { .Ok(x) => move x, .Err(e) => return "connecting: ${e.message}" }
+                let from = who * 1000
+                let begun = try c.run(if is_delete { "select 1" } else { "begin; update t set v = repeat('y', 500) where id > $from and id <= ${from + 1000}" })
+                ready.gather()
+                if who == 0 {
+                    let got = take_all(db, .Ordinary)
+                    if is_delete {
+                        // A delete asks for a little to find its rows.
+                        db.house.store.give_memory(LITTLE_LEFT)
+                        got -= LITTLE_LEFT
+                    } else { got += take_all(db, .Urgent) }
+                    taken.store(got, .Release)
+                }
+                full.gather()
+                let got = try c.run(if is_delete { "$end$from and id <= ${from + 1000}" } else { end.clone() })
+                c.close()
+                "${if begun is .Err(e) { "beginning: ${e.message} " } else { "" }}${if got is .Err(e) { "${e.code} ${e.message}" } else { "" }}"
+            })
+            db.house.store.give_memory(taken.load(.Acquire))
+            for i in 0..ends.len() { std.test.assert_eq("$end by $i: ${ends[i]}", ends[i], "") }
+            std.test.assert_eq("it was full", taken.load(.Acquire) > 0, true)
+            let last = db.connect()?
+            let rows = asked(mut last, "select count(*), count(*) filter (where v like 'y%') from t")
+            last.close()
+            std.test.assert_eq("rows after $end", rows, want)
+        }
+    }
+}
+
+/// Comes and goes, with statements that others don't have, and leaves in the middle of some. Gives what went wrong.
+fn come_and_go(db: Db, who: u64, seed: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let r = std.rand.seeded(std.hash.mix64(seed ^ (who << 40)))
+    for round in 0u64..40 {
+        let c = match try db.connect() {
+            .Ok(x) => move x
+            .Err(e) => return "connecting: ${e.message}"
+        }
+        let went: Result<(), expr.Error> = try {
+            for i in 0u64..1 + r.below(12) {
+                let _ = c.query("select v, ${r.below(100)} from t where id = $$1", [.Int4(1)])?
+                if i % 4 == 3 { let _ = c.query("update t set v = v || '${r.below(10)}' where id = $$1", [.Int4(who.to_i32() + 2)])? }
+            }
+            if r.below(3) == 0 { c.run("begin; insert into t values (${1000 * (who + 1) + round}, 'never')")? }
+            if r.below(2) == 0 { let _ = begin_query(mut c, "select a.id, b.v from t a, t b")? }
+        }
+        let kept = db.memory_used()
+        c.close()
+        if went is .Err(e) { return "round $round: ${e.code} ${e.message}" }
+        if kept > db.options.memory_mb << 20 { return "round $round: $kept bytes" }
+    }
+    ""
+}
+
+test "threads that come and go share what makes them faster, and all of it comes back" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        // With 16 MB there's less than all of them want, so they take it from each other.
+        for mb in [16u64, 64] {
+            let db = open("app$mb.db", Options { memory_mb: mb, most_connections: 6 })?
+            defer db.close()
+            let c = db.connect()?
+            must_do(mut c, "create table t (id int primary key, v text); insert into t select i, 'x' from generate_series(1, 200) i")
+            c.close()
+            let before = used_when_nobody_is_there(db)?
+            let all_of_them = crew.Crew.new(6)
+            let ends = std.tasks.for_n_bounded(6, 6, { who =>
+                all_of_them.gather()
+                come_and_go(db, who, seed)
+            })
+            for i in 0..ends.len() { std.test.assert_eq("thread $i with $mb MB: ${ends[i]}", ends[i], "") }
+            std.test.assert_eq("nobody is there", db.open.load(.Acquire), 0)
+            let last = db.connect()?
+            for q in ["delete from t where id < 0", "vacuum"] { must_do(mut last, q) }
+            let never = asked(mut last, "select count(*) from t where v = 'never'")
+            std.test.assert_eq("rows of those who left", never, "0")
+            last.close()
+            let after = db.memory_used()
+            std.test.assert_eq("with $mb MB $before bytes, then $after", after <= before + (32 << 10), true)
+            for what in [store.Extra.Kit, .Rows] {
+                let all = db.house.store.most_extra(what)
+                std.test.assert_eq("all of it came back", db.house.store.take_extra(all, what), true)
+                db.house.store.give_extra(all, what)
+            }
+        }
     }
 }
 

@@ -61,7 +61,7 @@ priv fn take_slot(mut taken: Vec<bool>) -> Option<u64> {
 
 /// What a connection takes before anything runs. It's asked for before there is one.
 fn cost_of_connection(page_size: u64) -> u64 {
-    session.Talk.cost() + std.mem.size_of<Connection>() - std.mem.size_of<session.Talk>() + store.Worker.cost(page_size, FEW_BRANCHES) + run.Batch.cost(LEAST_ROWS)
+    session.Talk.cost() + std.mem.size_of<Connection>() - std.mem.size_of<session.Talk>() + store.Worker.cost(page_size, FEW_BRANCHES) + Kit.cost() + run.Batch.cost(LEAST_ROWS)
 }
 
 /// How many bytes of rows it gets at a time if there's no memory for more.
@@ -71,7 +71,7 @@ priv const LEAST_ROWS: u64 = 2 << 10
 fn Connection.make_room_for_rows(mut c: Connection) {
     if c.rows_room > 0 { return }
     let more = run.Batch.full_cost() - run.Batch.cost(LEAST_ROWS)
-    if !c.db.house.store.take_memory(more, .Spare) { return }
+    if !c.db.house.store.take_extra(more, .Rows) { return }
     c.rows_room = more
     c.batch = run.Batch.new()
 }
@@ -81,7 +81,7 @@ fn Connection.drop_rows(mut c: Connection) {
     c.batch.clear(c.db.house.store)
     if c.rows_room == 0 { return }
     c.batch = few_rows()
-    c.db.house.store.give_memory(std.mem.replace(mut c.rows_room, 0))
+    c.db.house.store.give_extra(std.mem.replace(mut c.rows_room, 0), .Rows)
 }
 
 priv fn few_rows() -> run.Batch { run.Batch.of(run.ENOUGH_ROWS, LEAST_ROWS) }
@@ -91,12 +91,7 @@ pub fn Db.connect(db: Db) -> Connection from { db } fails { expr.Error } {
     let .Some(slot) = db.taken.with({ mut t => take_slot(mut t) }) else { fail session.refused("53300", "too many connections: the limit is ${db.options.most_connections}") }
     let (s, page_size): (view store.Store, u64) = (db.house.store, db.house.store.page_size())
     let room = cost_of_connection(page_size)
-    let is_paid = s.take_shared(room)
-    if !is_paid {
-        db.strip_all()
-        is_paid = s.take_shared(room)
-    }
-    if !is_paid {
+    if !s.take_shared(room) {
         db.leave_slot(slot)
         fail expr.Error { hint: "Close connections that aren't needed, or open the database with more memory.", ..expr.out_of_memory() }
     }
@@ -109,6 +104,7 @@ pub fn Db.connect(db: Db) -> Connection from { db } fails { expr.Error } {
         }
     }
     db.put_kit(slot, [Kit.new(db.house)])
+    let _ = db.open.fetch_add(1, .AcqRel)
     Connection {
         db, slot, talk, hands: Hands.new(), owes: false, batch: few_rows(), tag: "", moving: .Nothing, writer: [], paid: 0, room, given: 0, rows_room: 0, seen: [], seen_paid: 0, news: std.VecDeque.new<store.Notice>()
     }
@@ -135,7 +131,10 @@ fn Connection.leave(mut c: Connection) needs { std.sys.Fs, std.sys.Clock } {
     c.talk.let_go(c.db.house, c.db.bells)
     c.talk.free(c.db.house)
     let kit = c.db.take_kit(c.slot)
-    if kit.len() > 0 { kit[0].strip(c.db.house.store) }
+    if kit.len() > 0 {
+        kit[0].close(c.db.house.store)
+        let _ = c.db.open.fetch_sub(1, .AcqRel)
+    }
     c.db.house.store.give_memory(std.mem.replace(mut c.seen_paid, 0))
 }
 
@@ -235,7 +234,7 @@ fn Connection.ask(mut c: Connection, query: str, known: [Option<types.Type>]) ->
     c.make_room_for_rows()
     c.tag = ""
     let kit = c.db.take_kit(c.slot)
-    kit[0].fill(c.db.house.store)
+    c.db.fit(mut kit[0])
     let all = c.talk.ask(c.db.house, mut kit[0].plans, query, known)
     c.db.put_kit(c.slot, move kit)
     if c.talk.is_busy() { c.fail_now()? }
@@ -259,6 +258,7 @@ fn Connection.finish(mut c: Connection) needs { std.sys.Fs, std.sys.Clock } {
         let _ = try c.step()
         c.batch.clear(c.db.house.store)
     }
+    c.drop_rows()
     c.settle()
 }
 
@@ -268,7 +268,6 @@ fn Connection.step(mut c: Connection) -> Turn needs { std.sys.Fs, std.sys.Clock 
     let nap_until: Option<u64> = .None
     loop {
         c.talk.client.tell_time(session.now_micros())
-        c.db.make_way()
         let kit = c.db.take_kit(c.slot)
         let got = c.talk.step(c.db.house, c.db.bells, mut kit[0].plans, mut kit[0].worker, mut c.batch)
         c.db.put_kit(c.slot, move kit)
@@ -344,6 +343,7 @@ fn Connection.settle(mut c: Connection) needs { std.sys.Fs, std.sys.Clock } {
 pub fn Connection.run(mut c: Connection, script: str) -> Vec<Rows> needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
     let out: Vec<Rows> = []
     for i in 0..c.ask(script, [])? {
+        c.make_room_for_rows()
         c.talk.begin(i, session.now_micros(), std.u64.MAX)
         out.push(c.collect()?)
     }
@@ -381,7 +381,10 @@ pub fn Connection.fetch(mut c: Connection) -> bool needs { std.sys.Fs, std.sys.C
 /// A step, and what's to be done after the last one.
 fn Connection.go(mut c: Connection) -> Turn needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
     let got = try c.step()
-    if !c.talk.is_busy() { c.settle() }
+    if !c.talk.is_busy() {
+        c.settle()
+        if got is .Err(_) || c.batch.rows == 0 { c.drop_rows() }
+    }
     got?
 }
 

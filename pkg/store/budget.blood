@@ -67,10 +67,17 @@ pub fn least_memory(page_size: u64) -> u64 {
     }
 }
 
+/// What a connection of the library has only to be faster.
+@derive(Copy, Eq)
+pub enum Extra {
+    /// Plans, and copies of branches.
+    Kit
+    /// Room for more rows at a time.
+    Rows
+}
+
 @derive(Copy, Eq)
 pub enum Need {
-    /// What only saves work and is kept for long. It leaves others three quarters of what isn't set aside.
-    Spare
     /// Rows that could go to disk instead. It leaves others a quarter of what isn't set aside.
     Elastic
     /// More than most statements need. It leaves others a tenth of that.
@@ -86,8 +93,11 @@ pub struct Taken {
     priv bytes: std.sync.Atomic<u64>
     /// Given back since the allocator was last told to let go of what's free. It may still have all of that.
     priv loose: std.sync.Atomic<u64>
-    /// What's taken only to be faster, and is given back soon after others need it.
-    priv spare: std.sync.Atomic<u64>
+    /// What there is of `Extra`, and the most that there may be. That's a part of the last sixteenth that nobody else may
+    /// use, so it never matters to whoever asks for `bytes`.
+    priv kits: std.sync.Atomic<u64>
+    priv rows: std.sync.Atomic<u64>
+    priv most_extra: std.sync.Atomic<u64>
     /// What the lists of pages and slots take. They grow with the database.
     priv lists: std.sync.Atomic<u64>
     /// How many of `bytes` hold messages on their way.
@@ -100,15 +110,15 @@ pub struct Taken {
 pub fn Taken.new(shares: Shares) -> Taken {
     let tabs: Vec<Tab> = []
     for _ in 0..MOST_TURNS { tabs.push(Tab.new()) }
-    Taken { shares, bytes: std.sync.Atomic.new<u64>(0), loose: std.sync.Atomic.new<u64>(0), spare: std.sync.Atomic.new<u64>(0), lists: std.sync.Atomic.new<u64>(0), buffers: std.sync.Atomic.new<u64>(0), tabs, places: std.sync.Atomic.new<u64>(0) }
+    Taken { shares, bytes: std.sync.Atomic.new<u64>(0), loose: std.sync.Atomic.new<u64>(0), kits: std.sync.Atomic.new<u64>(0), rows: std.sync.Atomic.new<u64>(0), most_extra: std.sync.Atomic.new<u64>(0), lists: std.sync.Atomic.new<u64>(0), buffers: std.sync.Atomic.new<u64>(0), tabs, places: std.sync.Atomic.new<u64>(0) }
 }
 
 pub fn Store.shares(s: Store) -> Shares { s.taken.shares }
 
 /// How many bytes are spoken for.
-pub fn Store.memory_used(s: Store) -> u64 { s.memory_beside(s.taken.bytes.load(.Acquire)) }
+pub fn Store.memory_used(s: Store) -> u64 { s.memory_beside(s.taken.bytes.load(.Acquire)) + s.taken.kits.load(.Acquire) + s.taken.rows.load(.Acquire) }
 
-/// All that's used, if so many bytes of it were asked for.
+/// All that's used but for `Extra`, if so many bytes of it were asked for.
 priv fn Store.memory_beside(s: Store, asked: u64) -> u64 {
     s.taken.shares.fixed + s.taken.lists.load(.Relaxed) + s.txns.count() * TXN_COST + (s.locks.places() + s.advisory.places()) * LOCK_COST + s.keeps.places() * KEEP_COST + asked
 }
@@ -116,7 +126,6 @@ priv fn Store.memory_beside(s: Store, asked: u64) -> u64 {
 /// How much of `free` whoever needs this must leave to others.
 priv fn Need.spares(n: Need, free: u64) -> u64 {
     match n {
-        .Spare => free / 4 * 3
         .Elastic => free / 4
         .Modest => free / 10
         .Ordinary | .Urgent => 0
@@ -129,22 +138,18 @@ priv fn Store.fits(s: Store, bytes: u64, need: Need) -> bool { s.fits_beside(s.t
 priv fn Store.fits_beside(s: Store, asked: u64, bytes: u64, need: Need, all: u64) -> bool {
     let limit = s.taken.shares.limit
     let used = s.memory_beside(asked)
-    if need is .Urgent { return used <= limit && bytes <= limit - used }
+    let set_aside = s.taken.most_extra.load(.Acquire)
+    if need is .Urgent { return used <= limit - set_aside && bytes <= limit - set_aside - used }
     let last = limit / 16
     let ordinary = limit - last
     let free = ordinary - std.num.min(s.taken.shares.fixed, ordinary)
     // Many small wishes add up, so it also counts what the client has altogether. Up to a tenth, it must leave four times
     // that much. So the greediest takes no more than a fifth of what those before it have left of that tenth.
     let spare = std.num.max(need.spares(free), std.num.min(all.saturating_mul(4), free / 10))
-    // Messages have the last sixteenth to themselves, so up to there they take nothing from queries.
-    let counts = used - std.num.min(s.taken.buffers.load(.Acquire), std.num.min(last, used))
-    let most = ordinary - spare + (if need.can_wait() { 0 } else { std.num.min(s.taken.spare.load(.Acquire), last) })
-    counts <= most && bytes <= most - counts
+    // Messages have what's left of the last sixteenth to themselves, so up to there they take nothing from queries.
+    let counts = used - std.num.min(s.taken.buffers.load(.Acquire), std.num.min(last - set_aside, used))
+    counts <= ordinary - spare && bytes <= ordinary - spare - counts
 }
-
-/// Whether it only makes something faster. Whatever can't be done without may have the last sixteenth too, for as long as
-/// it takes to get back what others have to spare.
-priv fn Need.can_wait(n: Need) -> bool { n is .Spare | .Elastic }
 
 /// Whether another transaction may begin.
 pub fn Store.has_room(s: Store) -> bool { s.fits(TXN_COST, .Ordinary) }
@@ -152,27 +157,6 @@ pub fn Store.has_room(s: Store) -> bool { s.fits(TXN_COST, .Ordinary) }
 pub fn Store.has_room_for_lock(s: Store, need: Need) -> bool { s.fits(LOCK_COST, need) }
 
 fn Store.has_room_to_keep(s: Store, need: Need) -> bool { s.fits(KEEP_COST, need) }
-
-/// Takes memory for what only makes something faster. Whoever has some must give it back once memory `is_tight`.
-pub fn Store.take_spare(s: Store, bytes: u64, need: Need) -> bool requires need is .Spare | .Elastic {
-    if !s.take(bytes, need, 0) { return false }
-    let _ = s.taken.spare.fetch_add(bytes, .AcqRel)
-    true
-}
-
-pub fn Store.give_spare(s: Store, bytes: u64) {
-    let _ = s.taken.spare.fetch_sub(bytes, .AcqRel)
-    s.give_shared(bytes)
-}
-
-/// Whether little is left, and someone has memory to spare.
-pub fn Store.is_tight(s: Store) -> bool {
-    if s.taken.spare.load(.Acquire) == 0 { return false }
-    let asked = s.taken.bytes.load(.Acquire)
-    let shares = s.taken.shares
-    let ordinary = shares.limit - shares.limit / 16
-    s.memory_beside(asked) > ordinary - (ordinary - std.num.min(shares.fixed, ordinary)) / 8
-}
 
 /// Asks for memory before it's allocated. If the answer is yes, `give_memory` the same number back later. If it's no,
 /// spill something or fail with `53200`.
@@ -209,9 +193,48 @@ fn Store.take(s: Store, bytes: u64, need: Need, all: u64) -> bool {
         if is_mine { break }
         asked = now
     }
+    s.trim()
+    true
+}
+
+/// Tells the allocator to let go of what's free if that may be why the process takes more than the limit.
+priv fn Store.trim(s: Store) {
     let loose = s.taken.loose.load(.Acquire)
     if loose > 0 && s.memory_used().saturating_add(loose) > s.taken.shares.limit && s.taken.loose.swap(0, .AcqRel) > 0 { let _ = std.mem.trim_heap() }
-    true
+}
+
+/// Sets memory aside for what connections of the library keep only to be faster. The server has messages instead.
+pub fn Store.set_aside_extra(s: Store) { s.taken.most_extra.store(s.taken.shares.limit / 64 * 3, .Release) }
+
+/// How much of that may be for `what`. Plans save the most, so they have three quarters.
+pub fn Store.most_extra(s: Store, what: Extra) -> u64 {
+    let quarter = s.taken.most_extra.load(.Acquire) / 4
+    if what is .Kit { 3 * quarter } else { quarter }
+}
+
+/// Takes some of that, if there's as much. `give_extra` it back.
+pub fn Store.take_extra(s: Store, bytes: u64, what: Extra) -> bool {
+    let most = s.most_extra(what)
+    let got = if what is .Kit { add_up_to(s.taken.kits, bytes, most) } else { add_up_to(s.taken.rows, bytes, most) }
+    if got { s.trim() }
+    got
+}
+
+priv fn add_up_to(all: std.sync.Atomic<u64>, bytes: u64, most: u64) -> bool {
+    let had = all.load(.Acquire)
+    loop {
+        if bytes > most || had > most - bytes { return false }
+        let (now, is_mine) = all.compare_exchange(had, had + bytes, .AcqRel, .Acquire)
+        if is_mine { return true }
+        had = now
+    }
+}
+
+/// Free what it was for first.
+pub fn Store.give_extra(s: Store, bytes: u64, what: Extra) {
+    if bytes == 0 { return }
+    let _ = s.taken.loose.fetch_add(bytes, .AcqRel)
+    let _ = if what is .Kit { s.taken.kits.fetch_sub(bytes, .AcqRel) } else { s.taken.rows.fetch_sub(bytes, .AcqRel) }
 }
 
 /// For whoever has `bytes` with what they ask for: those who have much leave something for everyone else.

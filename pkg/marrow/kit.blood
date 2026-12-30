@@ -1,69 +1,61 @@
-/// What a connection has only to be faster: plans that it may need again, and copies of branches. While it's idle, others
-/// may take them away.
+/// What a connection has only to be faster: plans that it may need again, and copies of branches. It takes them from memory
+/// that nobody else may use, and each may have as much of that as every other.
 namespace marrow
 
-/// How many branches of indexes and tables a worker may keep copies of, and with how many it gets by if memory is short.
+/// How many branches of indexes and tables a worker may keep copies of, and with how many it gets by if there's no room.
 priv const BRANCHES: u64 = 16
 priv const SOME_BRANCHES: u64 = 4
 const FEW_BRANCHES: u64 = 1
 
 /// Eight plans each.
-priv const PLAN_SETS: u64 = 2
-priv const FEW_SETS: u64 = 1
+const PLAN_SETS: u64 = 2
 
 struct Kit {
     worker: store.Worker
     plans: run.Plans
-    /// How many branches the worker may keep.
-    branches: u64
-    /// What it was granted for `plans`, and for more branches than `FEW_BRANCHES`.
+    /// What it took for `plans`, and for more branches than `FEW_BRANCHES`.
     kept: u64
 }
 
 fn Kit.new(house: session.House) -> Kit {
-    let most = std.num.clamp(house.store.shares().limit / 256, 32 << 10, 1 << 20)
-    Kit { worker: store.Worker.new(house.store.page_size(), FEW_BRANCHES), plans: run.Plans.new(0, house.seed, most), branches: FEW_BRANCHES, kept: 0 }
+    let most = std.num.clamp(house.store.shares().limit / 256, 256 << 10, 1 << 20)
+    let k = Kit { worker: store.Worker.new(house.store.page_size(), FEW_BRANCHES), plans: run.Plans.new(PLAN_SETS, house.seed, most), kept: 0 }
+    k.plans.allow(0)
+    k
 }
 
-/// Asks for all that makes it faster, and takes what there is. Plans come first: they save the most. More branches are only
-/// for when there's plenty.
-fn Kit.fill(mut k: Kit, s: store.Store) {
-    for sets in [PLAN_SETS, FEW_SETS] {
-        if sets <= k.plans.sets() { break }
-        if k.is_granted(s, .Elastic, run.Plans.room(sets) - run.Plans.room(k.plans.sets())) {
-            k.plans.grow(sets)
-            break
-        }
-    }
-    let (wants, has) = (k.plans.wants(), k.plans.allowed())
-    if wants > has && k.is_granted(s, .Elastic, wants - has) { k.plans.allow(wants) }
-    let page_size = s.page_size()
+/// What it takes itself, whatever is in it. `cost_of_connection` has the worker's part.
+fn Kit.cost() -> u64 { std.mem.size_of<Kit>() + run.Plans.room(PLAN_SETS) }
+
+/// Takes what it wants of `share`, or gives back what it has beyond that. Plans come first, because they save the most.
+/// False if it's not there, and then nothing changes.
+fn Kit.fit(mut k: Kit, s: store.Store, share: u64) -> bool {
+    let plans = if share < LEAST_PLANS { 0 } else { std.num.min(k.plans.wants(), share) }
+    let (branches, more) = (FEW_BRANCHES, 0u64)
     for n in [BRANCHES, SOME_BRANCHES] {
-        if n <= k.branches { break }
-        if k.is_granted(s, .Spare, store.Worker.cost(page_size, n) - store.Worker.cost(page_size, k.branches)) {
-            k.worker.allow(n)
-            k.branches = n
+        let cost = store.Worker.cost(s.page_size(), n) - store.Worker.cost(s.page_size(), FEW_BRANCHES)
+        if plans + cost <= share {
+            branches = n
+            more = cost
             break
         }
     }
-}
-
-priv fn Kit.is_granted(mut k: Kit, s: store.Store, need: store.Need, bytes: u64) -> bool {
-    if !s.take_spare(bytes, need) { return false }
-    k.kept += bytes
+    let want = plans + more
+    if want > k.kept && !s.take_extra(want - k.kept, .Kit) { return false }
+    k.plans.allow(plans)
+    k.worker.allow(branches)
+    if want < k.kept { s.give_extra(k.kept - want, .Kit) }
+    k.kept = want
     true
 }
 
-/// Gives back all that it can work without.
-fn Kit.strip(mut k: Kit, s: store.Store) {
-    if k.kept == 0 { return }
-    k.plans.close()
+fn Kit.close(mut k: Kit, s: store.Store) {
+    k.plans.allow(0)
     k.worker.allow(FEW_BRANCHES)
-    k.branches = FEW_BRANCHES
-    s.give_spare(std.mem.replace(mut k.kept, 0))
+    s.give_extra(std.mem.replace(mut k.kept, 0), .Kit)
 }
 
-/// Takes out a connection's kit to work with. `put_kit` it back, so that others can have what's in it.
+/// Takes out a connection's kit to work with. `put_kit` it back, so that others can have what's too much of it.
 fn Db.take_kit(db: Db, slot: u64) -> Vec<Kit> {
     let kits: [std.sync.Mutex<Vec<Kit>>] = db.kits.view_linear()
     kits[slot].with { mut k => std.mem.take(mut k) }
@@ -74,22 +66,25 @@ fn Db.put_kit(db: Db, slot: u64, move kit: Vec<Kit>) {
     kits[slot].with { mut k => k = kit }
 }
 
-/// How many connections one of them looks at for memory each time.
-priv const A_FEW: u64 = 64
+/// What each of the open connections may keep.
+fn Db.share(db: Db) -> u64 { db.house.store.most_extra(.Kit) / std.num.max(db.open.load(.Acquire), 1) }
 
-/// Takes away what idle connections don't need, if memory is short.
-fn Db.make_way(db: Db) { if db.house.store.is_tight() { db.strip(A_FEW, { => db.house.store.is_tight() }) } }
-
-/// The same for all of them, whatever there is.
-fn Db.strip_all(db: Db) { db.strip(db.kits.len_linear(), { => true }) }
-
-priv fn Db.strip(db: Db, most: u64, goes_on: () -> bool) {
+/// Sees to it that a connection's kit has what it wants, as far as that's fair.
+fn Db.fit(db: Db, mut k: Kit) {
+    let (s, share): (view store.Store, u64) = (db.house.store, db.share())
+    if k.fit(s, share) { return }
+    // Others still have more than their share, from when there were fewer. Those at work give it back with their next
+    // statement.
     let kits: [std.sync.Mutex<Vec<Kit>>] = db.kits.view_linear()
-    let first = db.hand.fetch_add(most, .Relaxed)
-    for i in 0..std.num.min(most, kits.len) {
-        if !goes_on() { return }
-        kits[first.wrapping_add(i) % kits.len].with { mut k => strip_one(mut k, db.house.store) }
-    }
+    let first = db.hand.fetch_add(A_FEW, .Relaxed)
+    for i in 0..std.num.min(A_FEW, kits.len) { kits[first.wrapping_add(i) % kits.len].with { mut x => shrink(mut x, s, share) } }
+    let _ = k.fit(s, share)
 }
 
-priv fn strip_one(mut k: Vec<Kit>, s: store.Store) { if k.len() > 0 { k[0].strip(s) } }
+/// With less, hardly any plan fits.
+priv const LEAST_PLANS: u64 = 4 << 10
+
+/// How many connections one of them looks at each time.
+priv const A_FEW: u64 = 64
+
+priv fn shrink(mut k: Vec<Kit>, s: store.Store, share: u64) { if k.len() > 0 && k[0].kept > share { let _ = k[0].fit(s, share) } }
