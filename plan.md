@@ -113,56 +113,27 @@ The user wants to hear of each of these when it's made, and can change any of th
   - The rows of a JSON document are checked as they're read, so a query that stops early (`LIMIT`) isn't told of a value that breaks a rule further on. Postgres reads all of them first.
   - `ALTER TABLE .. DROP COLUMN` of a `serial` column whose sequence a domain's default uses is refused (`0A000`) until the default is changed. The domain could be in any other table.
 - **`marrow schema` is a function in the database,** `marrow_schema()`, and the command only asks for it. So a file, a server and any driver tell the same, and an AI that's only connected through a driver can ask too.
+- **Marrow gets a real PL/pgSQL, which grows part by part** (2026-12-30, S6-14d). The agents decided this under the user's standing word to go on; the user has been told and hasn't said anything about it yet. The first part, `DO`, changes no file format, so it can still be taken back. Before a part that does, we stop.
+  - **Who meets it, as seen in our own runs.** Entity Framework Core sends a `DO` block before the first migration of every `dotnet ef database update` and `Migrate()`, with `IF`, `PERFORM` and a block with `EXCEPTION`. `migrations script --idempotent` puts every single change in a block of its own. Diesel's `diesel setup` makes two functions in every new project, one of them for a trigger that sets `updated_at`.
+  - **Who else, as far as we know:** people who write such triggers, audit tables and search columns in the raw SQL of their migrations. They're the first thing that stops an existing schema from moving to Marrow.
+  - **Not by knowing EF's blocks by their text.** In an idempotent script any SQL there is stands inside, so we'd have to run that anyway. It would break with EF's next version, and does nothing for Diesel or triggers.
+  - **One parser and one interpreter from the start, in four parts:** `DO`; `CREATE FUNCTION` in PL/pgSQL and SQL, called by itself; triggers; functions anywhere in a query. What a part doesn't have is `0A000` when the block or function is read, and not only when that line is reached.
+  - **`DO` runs its statements as a client would,** one after the other in one transaction, through the same `Client.step`. So locks, stops, rights, rules about rows and errors are those we have. A block with `EXCEPTION` is a savepoint, and an expression is a small query whose parameters are the variables, as in Postgres.
+  - **It's code from outside.** Variables, calls and the parsed text are counted before they're allocated (`53200`). Calls are kept in a list and not on the thread's stack, and past a fixed depth it's `54001`. Each step of the interpreter counts as work, so an endless loop gives others their turn, and ends with a cancel, `statement_timeout`, or at the latest `transaction_timeout`. A block can do what its user can do in SQL and no more: no files, network or programs.
+  - **What comes later is harder:** for triggers and functions in queries a statement must stop halfway, let another run, and go on. Foreign keys that cascade do that already after a row has changed (`pkg/run/bonds.blood`). Functions and triggers have to be stored, so the catalog's format goes up with the second part, which means a dump and load.
 - **Views** (S6-9, `docs/views.md`). A view keeps the words it was written with, and beside them the number of every table and type it reads. Postgres keeps only a tree of numbers and prints it back in its own layout, so authors lose their comments and formatting.
   - An object's name as a constant in a view, such as `'people'::regclass`, is refused until S6-9c. The name would silently mean another object after a rename.
   - Changing rows through a view is a task of its own (S6-9b) and gets an error until then.
 
 ## To decide
-Written on 2026-12-30 for S6-14d and S6-14f. Nothing of it is built. Where it says "seen", it's from our own runs; the rest is what we know of these tools and haven't run.
-
-### PL/pgSQL
-**Who meets it**
-- **Entity Framework Core, always (seen).** Every `dotnet ef database update` and `Migrate()` first sends this, and no migration runs without it:
-  ```sql
-  DO $EFHistory$ BEGIN
-      IF pg_catalog.to_regclass('"__EFMigrationsHistory"') IS NULL THEN
-          BEGIN
-              CREATE TABLE IF NOT EXISTS "__EFMigrationsHistory" (..);
-          EXCEPTION WHEN duplicate_schema OR duplicate_table OR duplicate_object OR unique_violation THEN NULL;
-          END;
-          PERFORM 1 FROM pg_catalog.pg_class LIMIT 1;
-      END IF;
-  END $EFHistory$
-  ```
-  Scripts for production (`dotnet ef migrations script --idempotent`) put every single change in a block: `DO $EF$ BEGIN IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE ..) THEN CREATE TABLE ..; END IF; END $EF$`.
-- **Diesel, in every new project (seen).** `diesel setup` makes two functions, one that sets `updated_at` as a trigger and one that runs `EXECUTE format('CREATE TRIGGER ..')`.
-- **Migrations that people write themselves.** Laravel, Prisma and Rails need none of their own, but triggers for `updated_at`, audit tables and search columns are common in raw SQL migrations, and they're the first thing that stops an existing schema from moving to Marrow.
-
-**The choices**
-1. **Know EF's blocks by their text.** Turned down. In an idempotent script the block holds any SQL there is, so we'd have to run what's inside anyway. It would break with their next version, and it does nothing for Diesel or triggers.
-2. **A real PL/pgSQL that grows (recommended).** One parser and one interpreter from the start, in four parts that are each useful. What a part doesn't have is `0A000`, when the block or function is made and not only when that line is reached.
-   - **`DO`:** variables, `IF`, `CASE`, all loops, `PERFORM`, `INTO`, `EXECUTE .. USING`, `RAISE`, `FOUND`, `GET DIAGNOSTICS`, and blocks with `EXCEPTION`. This is all that EF needs.
-   - **`CREATE FUNCTION`** in PL/pgSQL and SQL, called by itself (`SELECT f(1)`, `CALL`). With it `diesel setup` works.
-   - **Triggers:** before and after, for each row or statement, with `NEW`, `OLD` and `WHEN`.
-   - **Functions anywhere in a query,** and those that give rows.
-3. **Leave it out,** as "Not in the first version" says now. EF then has no migrations with Marrow, and its users don't come.
-
-**How it would work**
-- **`DO` runs its statements as a client would,** one after the other in one transaction, through the same `Client.step`. So locks, stops, rights, rules about rows and errors are those we have. A block with `EXCEPTION` is a savepoint. An expression is a small query whose parameters are the variables, as in Postgres.
-- **The hard part comes with triggers and functions in queries:** a statement must stop halfway, let another run, and go on. Foreign keys that cascade and checks that wait already do that after a row has changed (`pkg/run/bonds.blood`), so triggers after a row are close to it. Those before a row need a new place to stop in `INSERT` and `UPDATE`.
-
-**It's code from outside, so:**
-- **Memory:** variables, calls and the parsed text are counted before they're allocated, and too much is `53200`. Calls are kept in a list and not on the thread's stack, and past a fixed depth it's `54001`. A `FOR` over a query reads on as it goes and holds no rows.
-- **Time:** each step of the interpreter counts as work, so an endless `LOOP` gives others on its thread their turn. It ends with a cancel, `statement_timeout`, or at the latest `transaction_timeout`, which is 10 minutes unless changed.
-- **Rights:** it can do what its user can do in SQL and no more. It has no files, network or programs. `SECURITY DEFINER` stays `0A000` until it's been thought through for itself.
-
-**Costs:** it's big. The language alone is about 8,000 lines in the user's Ferrogres, and there it doesn't have to stop and go on. Functions and triggers have to be stored, so the catalog's format goes up with the second part, which means a dump and load; `DO` alone needs neither. `NEW` and `OLD` need values that are whole rows, which composite types (S6-10h) need too.
+Written on 2026-12-30 for S6-14f, which waits for the user (`## Questions` in `BACKLOG.md`). Nothing of it is built. Where it says "seen", it's from our own runs; the rest is what we know of these tools and haven't run.
 
 ### Several databases
 **Who meets it**
 - **Prisma's `migrate dev`** makes a shadow database and drops it again (seen). A second Marrow server does the job today (seen, `docs/compat.md`), but one has to know that.
 - **EF Core's `EnsureDeleted()`** is `DROP DATABASE` (seen).
-- **Test runs:** Django makes `test_app` and drops it, Rails has `db:create` and `app_test`, Laravel and others make one for each process that tests. A developer meets this on the first day, so it stops more people than Prisma alone.
+- **Test runs of Django and Rails (seen, a small app of each).** `manage.py test` connects to `postgres` and makes `test_app`; if it may not, it stops there. `bin/rails db:create` makes two, and after each new migration `bin/rails test` drops the test database and makes it again. On Postgres, a user who may not make databases is stopped at the same places. Django's tests pass today with a second Marrow whose file is `test_app.db`, and `--keepdb`. A developer meets this on the first day, so it stops more people than Prisma alone.
+- **Others,** such as Laravel, make one for each process that tests.
 
 **The choices**
 1. **All in one file (recommended).** Each database has a catalog tree of its own in the same file. Log, cache, history, memory limit and helper threads stay shared.
@@ -272,7 +243,7 @@ Each step starts before the next is needed, and ends by itself once there's room
 ## Not in the first version
 Automatic restart, crash reports, blocking queries that crash it, and keeping one crash to one query (waiting on [Blood issue 3113](https://github.com/anomalyco/blood/issues/3113)).
 
-Replication, extensions, PL/pgSQL, several programs opening one file at once, and matching Postgres's query plans.
+Replication, extensions, several programs opening one file at once, and matching Postgres's query plans.
 
 ## Main risks
 - History can still grow large within the time limit on a very busy database, or if someone turns the limit off. We'll show which session is holding it.

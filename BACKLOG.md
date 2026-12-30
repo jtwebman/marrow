@@ -105,7 +105,7 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 - done when: https://marrowdb.com shows it, and both install commands on it work on a clean system.
 
 ## Questions for the user
-None right now.
+- **Several databases in one server (S6-14f)?** Today one file is one database, and `CREATE DATABASE` is an error. Prisma's `migrate dev`, Entity Framework's `EnsureDeleted()` and the usual test runs of Django and Rails want to make and drop databases. We tried those two with a small app each, also on Postgres as a user who may not make databases: `manage.py test` stops at `CREATE DATABASE "test_app"`, and `bin/rails test` starts with `DROP DATABASE IF EXISTS "app_test"` after every new migration. Neither goes on with the database that's there. Django's tests do pass with a second Marrow that has a file `test_app.db` and `--keepdb`. We recommend keeping them all in the one file: with one database nothing changes, and a copy of the file always has everything. The price is that one of several can't be copied as a file, only dumped, and that the file doesn't get smaller when one is dropped. The other choices are a file for each, or none, with a second server where one is needed. Details are in `plan.md`, "To decide".
 
 ## Step 0: set up
 
@@ -459,6 +459,13 @@ None right now.
 - do: the same small app (users, posts, tags, comments) in Drizzle, Prisma, Kysely, Laravel's Eloquent, GORM, Diesel and Entity Framework Core, with Dapper beside it, made the way each one's own guide says: its migrations, inserts that return ids, related rows, paging, search, totals by group, upserts, transactions. A step that fails doesn't stop the others. `docs/compat.md` says which steps work in each, and for the others the SQL that was sent and the task that brings it.
 - then: put the tasks under "What comes first" in the order in which they let the most steps work.
 - done when: every step of every app gives the same as with stock. Until then this stays `doing` and is run again after each task that it waits for.
+
+### S4-2f Rails and Django
+- status: doing
+- deps: S4-2d
+- why: **no Rails program can even connect.** Rails 8.1 sends `SET intervalstyle = iso_8601` on every connection, which is `0A000`, and then `SHOW max_identifier_length`, which we don't know. Found on 2026-12-30, while trying its test run.
+- do: `IntervalStyle` with all four styles, `max_identifier_length` and whatever comes next. Then both as setups of `compat/`, with the same steps as the others and their own migrations. A `schema.rb` that was made with Postgres has `enable_extension "pg_catalog.plpgsql"`, which is right to answer once S6-14d is done.
+- done when: `scripts/compat.sh rails django` gives the same as stock, apart from what's in `docs/compat.md` with the task that brings it.
 
 ### S4-2b `PREPARE`, `DECLARE` and `DISCARD`
 - status: done
@@ -1181,9 +1188,28 @@ Before step 5, because everything should work before we test connections and spe
 - status: todo
 - deps: S6-14
 - do: anonymous blocks in PL/pgSQL, properly: variables, IF, loops, PERFORM, INTO, EXECUTE, RAISE, blocks with EXCEPTION, each a savepoint. Nothing that only knows one tool's text. Until then `DO` is `0A000`.
-- waits for: the user's answer to "PL/pgSQL" under "To decide" in `plan.md`. That also covers functions and triggers, which `diesel setup` makes in every new project (step "setup as in the guide").
+- decided: a real one that grows, of which this is the first part (`plan.md`, "Decided without asking"). It comes right after S6-14c and before S6-14e. It changes no file format.
 - note: `dotnet ef database update` and `Migrate()` of Entity Framework Core (Npgsql) send one before the first migration, in a transaction that has begun with READ COMMITTED, so no migration of theirs runs without it: `DO $EFHistory$ BEGIN IF pg_catalog.to_regclass('"__EFMigrationsHistory"') IS NULL THEN BEGIN CREATE TABLE IF NOT EXISTS "__EFMigrationsHistory" (migration_id character varying(150) NOT NULL, product_version character varying(32) NOT NULL, CONSTRAINT pk___ef_migrations_history PRIMARY KEY (migration_id)); EXCEPTION WHEN duplicate_schema OR duplicate_table OR duplicate_object OR unique_violation THEN NULL; END; PERFORM 1 FROM pg_catalog.pg_class LIMIT 1; END IF; END $EFHistory$`.
-- done when: `compat/efcore` gives the same as stock, and random blocks do too.
+- also: what it doesn't know is `0A000` when the block is read. Behaviour is read in Postgres and Ferrogres, but the design is our own, for steps that stop and go on.
+- done when: the 11 steps of `compat/efcore` that wait for it give the same as stock, and so does the script of `migrations script --idempotent`; a set of blocks and random ones give the same as stock; its parser has a fuzz test; and a block that never ends, one that calls itself through `EXECUTE`, one that builds a huge text and a cancel in the middle each end as they should while other clients go on.
+
+### S6-14g Functions of your own
+- status: todo
+- deps: S6-14d
+- do: the second part of PL/pgSQL (`plan.md`): `CREATE FUNCTION`, `CREATE PROCEDURE` and `CREATE OR REPLACE` in PL/pgSQL and SQL, `DROP FUNCTION`, called by itself with `SELECT f(1)` and `CALL`. Rights to run them, what they need when a table goes, `pg_proc`, `pg_get_functiondef` and `marrow dump`. **The catalog's format goes up: ask before starting.**
+- done when: `diesel setup` works in a new project (step "setup as in the guide" of `compat/diesel`), random functions give the same as stock, and a dump brings them back.
+
+### S6-14h Triggers
+- status: todo
+- deps: S6-14g
+- do: the third part: `CREATE TRIGGER` before and after, for each row or statement, with `NEW`, `OLD`, `WHEN`, `UPDATE OF` and `TG_OP` and its like, `ALTER TABLE .. DISABLE TRIGGER`, and `INSTEAD OF` for views. A statement stops halfway, lets the function run and goes on from its place. `NEW` and `OLD` are whole rows, as in S6-10h.
+- done when: a trigger made by `diesel_manage_updated_at` sets the column, random triggers on random changes, also with foreign keys, `ON CONFLICT` and `MERGE`, give the same as stock, and one that sets itself off without end is an error and not a crash.
+
+### S6-14i Functions anywhere in a query
+- status: todo
+- deps: S6-14g
+- do: the fourth part: functions of your own in any expression, in defaults, checks, indexes and rules about rows as far as Postgres allows it, and those that give rows (`RETURNS SETOF`, `RETURNS TABLE`, `RETURN NEXT`, `RETURN QUERY`).
+- done when: random queries that call random functions give the same as stock, one that waits or never ends holds up nobody else, and a query without them is as fast as before.
 
 ### S6-14f `CREATE DATABASE` and `DROP DATABASE`
 - status: todo
@@ -1283,7 +1309,6 @@ Before step 5, because everything should work before we test connections and spe
 - do: `COMMENT ON`, kept in the catalog and shown to `\d+`. `marrow docs FILE` writes tables, columns, types, keys, references and comments as Markdown or JSON. `marrow guide [TOPIC]` has the statements, types and functions we support, what's refused and what differs from Postgres, made from the same tables the binder uses so that it can't fall behind.
 - done when: every example in the guide is run as a test, and every function and type the binder knows is in it.
 
-Functions and triggers in PL/pgSQL wait for the user (`plan.md`, "To decide").
 
 ## Step 5: connections, speed and go/no-go
 
