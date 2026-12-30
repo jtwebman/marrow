@@ -98,7 +98,7 @@ while c.fetch()? { for i in 0..c.rows() { use_it(c.row(i)) } }
 
 ### The stack
 
-Queries run on the thread that calls, and one that nests very deep needs up to 4 MB of its stack. **Give each thread that uses the library 8 MB,** as Blood does for its own threads and for a program's main thread on Windows. On Linux the main thread has what `ulimit -s` says, usually 8 MB. With less, a deep query can end your program instead of getting an error (`54001`). An unoptimised build needs up to 7 MB.
+Queries run on the thread that calls, and one that nests very deep needs up to 4 MB of its stack. **Give each thread that uses the library 8 MB,** as Blood does for its own threads and for a program's main thread on Windows. On Linux and macOS the main thread has what `ulimit -s` says, usually 8 MB. Other threads on macOS get only 512 KB unless you ask for more, and there one join of 250 tables can end your program. With too little stack that happens instead of an error (`54001`). An unoptimised build needs up to 7.5 MB.
 
 ### No threads of its own
 

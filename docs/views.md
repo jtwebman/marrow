@@ -24,7 +24,7 @@ A view is a `catalog.Table` with a `ViewBody` (`pkg/catalog/view.blood`) and no 
 - When a statement names a view, the tables in the view's query are found by number, and the binder gets them under the names that the query knows (`Sources`, `Use`). A column that came later has no name there, so nothing can mean it by mistake.
 - Names of types and sequences keep their numbers too, as in defaults.
 - `pkg/catalog/layout.blood` tells how it's stored. An object that a view needs has a row `need(object, view, column)`, so finding a table's views doesn't look at all views.
-- At most 32 views deep and 256 in one statement (`54001`).
+- At most 32 views deep and 256 in one statement (`54001`). A view also counts as if its query stood where the view is named, so all the queries on the way to its tables can nest [500 levels](queries.md#how-deep-a-query-may-nest) together. `CREATE VIEW` refuses one that nobody could read. If `CREATE OR REPLACE` makes one too deep for a view on top of it, that one can't be read any more, but it can still be dropped, listed and dumped. A database made from that dump refuses it.
 
 ## Writing it down again
 

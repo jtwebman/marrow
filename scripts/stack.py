@@ -27,6 +27,14 @@ def with_queries(before, after):
     return make
 
 
+def views(count, before, after):
+    """`count` views that read each other. Each nests by itself too."""
+    def make(n):
+        more = ["create view v%d as select (%sselect x from v%d%s) as x" % (i, before * n, i - 1, after * n) for i in range(1, count)]
+        return ["create view v0 as select 1 as x"] + more + ["select x from v%d" % (count - 1)]
+    return make
+
+
 def tables(count, before, inside, after):
     """`count` tables on each level."""
     names, ones = ", ".join("t j%d" % i for i in range(count)), " and ".join("j%d.a = 1" % i for i in range(count))
@@ -57,7 +65,7 @@ SHAPES = {
     "in a join": wrap("select max(x) from (select t.a x from t left join t u on t.a = u.a and u.a in (", "1", ") where t.a = 1) q"),
     "count": wrap("select count(*) from (", "select 1", ") q group by 1 > 0 having count(*) = 1"),
     "window": wrap("select max(x) over () from (select a x from t where a in (", "1", ")) q"),
-    "9 windows": wrap("select " + " + ".join("max(x) over (order by y + %d)" % i for i in range(9)) + " x, 1 y from (", "select a x, a y from t", ") q"),
+    "9 windows": wrap("select greatest(" + ", ".join("max(x) over (order by y + %d)" % i for i in range(9)) + ") x, 1 y from (", "select a x, a y from t", ") q"),
     "windows": lambda n: "select greatest(%s) from t" % ", ".join("sum(a) over (order by a + %d)" % i for i in range(n)),
     "limit": wrap("select a from t limit (", "select 1", ")"),
     "values": wrap("select * from (values ((", "select 1", "))) q"),
@@ -72,6 +80,12 @@ SHAPES = {
     "withs except": with_queries("select 2 except (select 1 except (", "))"),
     "withs from in": with_queries("select max(x) from (select a x from t where a in (", ")) q"),
     "withs count": with_queries("select count(*) from (", ") q group by 1 > 0 having count(*) = 1"),
+    "views scalar": views(8, "select (", ")"),
+    "views from in": views(5, "select max(x) from (select a x from t where a in (", ")) q"),
+    "views count": views(20, "select count(*) from (", ") q group by 1 > 0 having count(*) = 1"),
+    "views function": views(10, "select g from generate_series(1, (", ")) g"),
+    "views json": views(20, "select json_array_length(json_build_array((", ")))"),
+    "views except": views(10, "select 1 except (select 2 except (", "))"),
     # UNION, INTERSECT and EXCEPT.
     "union": wrap("(", "select 1", " union select 1)"),
     "union all": repeat("select 1", " union all select 1"),
