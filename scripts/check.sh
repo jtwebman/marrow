@@ -56,4 +56,6 @@ blood build notes.main -o "$notes"
 if [ -r /proc/self/status ] && [ "${OS:-}" != Windows_NT ]; then
   blood build membench.main -o build/membench
   ./build/membench "$folder" 16
+  blood build --release sql_diff.main -o build/deep
+  python3 scripts/stack.py build/deep
 fi
