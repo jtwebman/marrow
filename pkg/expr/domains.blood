@@ -65,6 +65,7 @@ fn Binder.domain_given(b: Binder, s: Shape, args: [u32]) -> u32 {
     if !is_generic(s.gives) || args.is_empty() || args.all({ id => b.node(id).domain == 0 }) { return 0 }
     let all: Vec<u32> = []
     for i in 0..args.len() {
+        if b.now.all.is_noted && b.node(args[i]).of.is_none() { continue }
         let takes = s.declared[std.num.min(i, s.declared.len() - 1)]
         if is_generic(takes) { all.push(if takes == ANYARRAY || takes == ANYCOMPATIBLEARRAY { item_domain(b.node(args[i]).domain) } else { b.node(args[i]).domain }) }
     }
@@ -72,9 +73,101 @@ fn Binder.domain_given(b: Binder, s: Shape, args: [u32]) -> u32 {
     if gives_array { array_domain(all[0]) } else { all[0] }
 }
 
+/// Postgres leaves an array of a domain as it is for what takes any array, and one of its elements for what takes any
+/// element, if all of them agree on the domain. Then the casts to what it's over are ours alone, and a literal beside them
+/// is of the domain. `made` is what became of the arguments `given`.
+///
+/// Arrays that don't agree can't be compared in Postgres, but they can here. They're shown as they were written too: with a
+/// cast that nobody wrote, a check would go on looking at the old type once its column has another one.
+fn Binder.note_domains(mut b: Binder, takes: [u32], given: [u32], mut made: Vec<u32>) {
+    if !b.now.all.is_noted { return }
+    for exact in [true, false] {
+        let shared: Option<u32> = .None
+        let agree = true
+        for i in 0..given.len {
+            if !is_generic(takes[i]) || is_exact(takes[i]) != exact || b.node(given[i]).of.is_none() { continue }
+            let own = b.node(given[i]).domain
+            let domain = if takes_any_array(takes[i]) { item_domain(b.items_of(own)) } else { own }
+            // No domain is an enum for `anyenum`.
+            if takes[i] == ANYENUM || (shared ?? domain) != domain { agree = false }
+            shared = .Some(domain)
+        }
+        let domain = shared ?? 0
+        for i in 0..given.len {
+            if !is_generic(takes[i]) || is_exact(takes[i]) != exact { continue }
+            let own = b.node(given[i]).domain
+            if !agree || domain == 0 {
+                if takes[i] == ANYARRAY && item_domain(own) != 0 && made[i] != given[i] { b.note(cast_in(b, made[i]), .Hidden) }
+                continue
+            }
+            if b.node(given[i]).of.is_none() {
+                if !b.takes_literal(made[i], if takes_any_array(takes[i]) { array_domain(domain) } else { domain }) { continue }
+                let is_array = takes_any_array(takes[i])
+                let n = b.node(made[i])
+                made[i] = put(mut b.now.all, Node { kind: .Cast { arg: made[i], explicit: !is_array }, domain: if is_array { array_domain(domain) } else { domain }, ..n })
+                if is_array { b.note(made[i], .Reading) }
+            } else if made[i] != given[i] {
+                let shown = cast_in(b, made[i])
+                // A domain over such an array gives way to the array.
+                if takes_any_array(takes[i]) && item_domain(own) == 0 { b.now.all.nodes[shown].domain = array_domain(domain) } else { b.note(shown, .Hidden) }
+            }
+        }
+    }
+}
+
+/// Whether a literal stays what it is when it's read as one of the domain, or as an array of it. Postgres reads it so, and
+/// refuses what the rules forbid. Here it's one of the type under the domain, and must be shown as that if it isn't the same.
+priv fn Binder.takes_literal(b: Binder, id: u32, domain: u32) -> bool {
+    let n = b.node(id)
+    let .Const { value } = n.kind else { return false }
+    let .Some(of) = n.of else { return false }
+    let own = b.now.all.consts[value].clone()
+    let got: Result<Option<types.Value>, Error> = try { b.read_as(own.clone(), of, domain)? }
+    if got is .Ok(.Some(v)) { v == own } else { false }
+}
+
+/// What a value becomes when it's stored as one of a domain, if that takes nothing but the value.
+priv fn Binder.read_as(b: Binder, v: types.Value, of: types.Type, domain: u32) -> Option<types.Value> fails { Error } {
+    let number = (if types.Type.from_oid(domain) is .Some(t) { t.domain() } else { Option<u32>.None }) ?? return .None
+    let .Some(d) = b.env.domain_with(number) else { return .None }
+    let typmod = d.typmod
+    let child = Binder.new(b.ast, Scope { tables: [], collations: b.now.scope.collations.clone() }, Params.none(), b.env)
+    let given = put_const(mut child.now.all, v.clone(), .Some(of), sql.NOWHERE)
+    let fit = child.coerce(given, of, typmod, .Assignment, sql.NOWHERE)? ?? return .None
+    let node = child.as_domain(fit, domain, false, sql.NOWHERE)?
+    let tree = child.finish()?
+    let p = tree.compile(Bound { node, of: .Some(of), typmod, has_aggregates: false }, .Value)?
+    let m = Machine.new(p, [])
+    let memory = Meter.new(b.env.most)
+    let missing = m.run(p, [], b.env, mut memory) { _, _ => false }?
+    if missing is .Some(_) { return .None }
+    .Some(m.value(p))
+}
+
+/// The cast that an argument became, under its collation.
+priv fn cast_in(b: Binder, id: u32) -> u32 { if b.node(id).kind is .Collate { arg, .. } { arg } else { id } }
+
+/// The domain that values keep which get a common type, as in COALESCE: only one that's of an array lasts beside a literal.
+fn Binder.common_domain(mut b: Binder, given: [u32], mut made: Vec<u32>) -> u32 {
+    let domain = b.shared_domain(given)
+    if !b.now.all.is_noted { return domain }
+    if domain == 0 {
+        let typed: Vec<u32> = []
+        for id in given { if b.node(id).of.is_some() { typed.push(id) } }
+        domain = b.shared_domain(typed)
+        if item_domain(domain) == 0 { return 0 }
+    }
+    b.note_domains(Vec.filled(given.len, if item_domain(domain) == 0 { ANYCOMPATIBLE } else { ANYCOMPATIBLEARRAY }), given, mut made)
+    domain
+}
+
+fn takes_any_array(code: u32) -> bool { code == ANYARRAY || code == ANYCOMPATIBLEARRAY }
+
 /// The same for `||` between arrays, or an array and an element.
 fn Binder.domain_joined(b: Binder, source: str, left: u32, right: u32) -> u32 {
     let (l, r) = (b.node(left).domain, b.node(right).domain)
+    if b.now.all.is_noted && item_domain(l) != 0 && b.node(right).of.is_none() { return l }
+    if b.now.all.is_noted && item_domain(r) != 0 && b.node(left).of.is_none() { return r }
     let (one, other) = match source {
         "array_append" => (item_domain(l), r)
         "array_prepend" => (l, item_domain(r))

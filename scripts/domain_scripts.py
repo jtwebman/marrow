@@ -818,10 +818,54 @@ def renamed(r):
     return out + ["select * from t order by id", "select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 't'::regclass order by 1", "select indexdef from pg_indexes where tablename = 't' order by indexname", DEFAULTS.replace(" where ", " where attname <> 'l' and ")]
 
 
+def retyped(r):
+    """Arrays of domains with checks and indexes, whose columns then get other types."""
+    many = r.random() < 0.6
+    out = ["create domain num as int%s" % r.choice(["", " check (value > 0)"]), "create domain num2 as num%s" % r.choice(["", " check (value < 1000)"]),
+           "create type mood as enum ('x', 'it', 'us')", "create domain felt as mood", "create domain felt2 as felt", "create domain word as varchar(5)", "create domain nums as num[]"]
+    columns = {"n": r.choice(["num", "num2"]), "o": r.choice(["num", "num2"]), "f": r.choice(["felt", "felt2"]), "w": "word"}
+    out.append("create table t (id int primary key, %s, l nums, one num)" % ", ".join("%s %s[]" % x for x in columns.items()))
+    items = {"n": ["1", "2", "5", "9", "20"], "o": ["1", "2", "5", "9", "20"], "f": ["x", "it", "us"], "w": ["a", "bc", "it"]}
+    rows = lambda c, k=2: "'{%s}'" % ",".join(r.choice(items[c]) for _ in range(r.randint(1, k)))
+
+    def one():
+        c = r.choice(list(columns))
+        d, x = columns[c], "'%s'%s::%s" % (r.choice(items[c]), "::varchar" if c == "w" else "", columns[c])
+        return r.choice([
+            "cardinality(%s) < 3" % c, "cardinality(%s) <> 1" % c, "%s <> %s" % (c, rows(c)), "array_to_string(%s, ',') <> '%s'" % (c, r.choice(items[c])), "%s <> %s" % (c, c),
+            "array_position(%s, %s) is null" % (c, x), "array_append(%s, %s) <> %s" % (c, x, rows(c)), "coalesce(%s, %s) <> %s" % (c, rows(c), rows(c)), "%s || %s <> %s" % (c, c, rows(c)), "%s[1]%s <> '%s'" % (c, "::mood" if c == "f" else "", r.choice(items[c])),
+            "%s::text <> %s" % (c, rows(c)), "array_length(%s, 1) < 3" % c, "%s @> %s" % (c, rows(c, 1)), "%s is distinct from %s" % (c, rows(c)), "case when id = 2 then %s else %s end <> %s" % (c, rows(c), rows(c)),
+            "cardinality(l) < 3", "one <> 5", "n::int[] <> %s" % rows("n"), "%s <> all (n)" % r.choice(items["n"])])
+
+    for i in range(r.randint(1, 4)):
+        out.append("alter table t add constraint c%d check (%s)%s" % (i, one(), r.choice(["", "", " not valid"])))
+    for i in range(r.randint(0, 2)):
+        c = r.choice(list(columns))
+        out.append(r.choice(["create index i%d on t ((array_length(%s, 1)))" % (i, c), "create unique index i%d on t (id) where %s" % (i, one().replace("::text <>", "::text[] <>")), "create index i%d on t (%s)" % (i, c), "create unique index i%d on t ((array_cat(%s, %s)))" % (i, c, c)]))
+    ids = iter(range(1, 99))
+    row = lambda x: "insert into t values (%d, %s, %s, %s, %s, %s, %s)" % (next(ids), *[r.choice([rows(c), rows(c), x.get(c, "null")]) for c in "nofw"], r.choice(["null", "'{1,2}'"]), r.choice(["null", "5", "6"]))
+    out += [row({}) for _ in range(r.randint(0, 3))]
+    if r.random() < 0.4:
+        out.append(r.choice(["alter domain num rename to number", "alter type mood rename to moods", "alter domain felt rename to feeling", "create schema s; alter domain word set schema s"]))
+        out = [x for y in out for x in y.split("; ")]
+    shown = ["select conname, convalidated, pg_get_constraintdef(oid) from pg_constraint where conrelid = 't'::regclass order by 1", "select indexdef from pg_indexes where tablename = 't' order by indexname"]
+    out += shown
+    to = {"n": ["numeric[]", "bigint[]", "text[]"], "o": ["numeric[]", "bigint[]"], "f": ["text[]"], "w": ["text[]"], "l": ["numeric[]"], "one": ["numeric"], "id": ["bigint"]}
+    for _ in range(r.randint(1, 4) if many else 1):
+        c = r.choice(list(to))
+        out.append("alter table t alter %s type %s" % (c, r.choice(to[c])) + (" using %s" % r.choice(["array[5]", "'{1,2,3}'"]) if c in "no" and r.random() < 0.1 else ""))
+    out += shown
+    wide = {"n": "'{5.4}'", "o": "'{5.4,1e10}'", "f": "'{other}'", "w": "'{longer than}'"}
+    out += [row(wide) for _ in range(r.randint(2, 6))]
+    return out + ["select * from t order by id", "select id from t where %s order by id" % one()]
+
+
 def script(r):
     """A few domains, one over another, a table with columns of them, and all sorts of statements about it."""
     if r.random() < 0.15:
         return renamed(r)
+    if r.random() < 0.15:
+        return retyped(r)
     over = {}
     out = []
 
