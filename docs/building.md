@@ -2,8 +2,8 @@
 
 You need:
 
-- **[Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25)**, exactly that version.
-- **Git**, to fetch our fixes to it. When we find a bug in Blood we fix it and tell its makers, and build with the fix until a release has it. `scripts/blood.sh` builds that Blood beside the release, which takes 2 to 15 minutes the first time.
+- **[Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28)**, exactly that version. It only builds the Blood that builds Marrow: a state of Blood's `dev` branch with our fixes on top, which `scripts/blood.pin` names.
+- **Git**, to fetch our fixes to it. When we find a bug in Blood we fix it and tell its makers, and build with the fix until their `dev` has it. `scripts/blood.sh` builds that Blood beside the release, which takes 2 to 15 minutes the first time.
 - **Clang 16 or newer.** On Windows also the Visual Studio C++ build tools and the Windows SDK.
 
 ```sh

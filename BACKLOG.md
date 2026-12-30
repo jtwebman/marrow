@@ -550,7 +550,16 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 - status: doing
 - deps: S0-I, S0-N
 - do: as `plan.md` says, "After 0.2.0 we follow Blood's `dev` branch". A commit whose tests passed, our fixes on it, those that upstream has by now dropped, and Blood's old tests that our fixes made wrong corrected. Then the pin, the docs and `AGENTS.md`'s "Upgrading".
+- landed (2026-12-30): Marrow is built with Blood's `dev` at a84a30506 and our fixes that it lacks, the fork's `marrow` branch at 79c247fe5. The released 0.0.28 builds it, so that one has to be installed. Blood's tests that our fixes reach pass on Linux (293 files), after three faults of ours were fixed that only showed there. Marrow's 1,460 tests pass on Windows, Linux (both builds) and the Mac, and none needs the interpreter by itself any more. ARM Linux wasn't tested.
+- must know: a package has to declare every package it uses itself, also one that comes in through another. The next pin brings keepalive for S4-1o, reading a `Mutex` through a pattern (anomalyco/blood#4407) and a fix in `pkg/tls`, both for TLS.
+- left: the instructions and the size, before and after.
 - done when: Blood's tests for what our fixes touch fail nowhere where plain `dev` passes, Marrow's own tests pass on Windows and Linux, and the instructions for a lookup, an update and `select 1` and the program's size are compared.
+
+### S0-P Say `pub` where we mean it
+- status: todo
+- deps: S0-O
+- do: Blood plans that a name without `pub` can only be seen in its own package, and a field without it only in its own namespace. They have been marking their own code for weeks (`skills/blood/references/language.md`). Mark ours before it comes: `pub` on what another package uses, `priv` on what only its file uses, as today.
+- done when: nothing that another package uses lacks `pub`, and a check that finds such a name is part of `scripts/check.sh`.
 
 ### S0-B Fix what we worked around in Blood
 - status: todo

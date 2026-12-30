@@ -107,9 +107,9 @@ For an app that reads and writes a few rows at a time that's plenty. For reports
 
 Blood is moving fast, and so are we. A database asks a lot of a young language, so we keep running into bugs that nobody has met yet. We don't work around them. We fix them in the compiler and [tell Blood's makers](https://github.com/anomalyco/blood/issues?q=author%3Ajtwebman), with a small program that shows the bug and a link to our fix, so that the next project doesn't hit it too.
 
-**So Marrow doesn't build with an official Blood release right now.** It needs [our fork](https://github.com/jtwebman/blood/tree/marrow), which is Blood 0.0.25 with about 45 fixes on top. The build script fetches and builds the exact version for you. When a fix lands in Blood, we drop ours.
+**So Marrow doesn't build with an official Blood release right now.** It needs [our fork](https://github.com/jtwebman/blood/tree/marrow), which is Blood's `dev` branch with about 40 fixes on top. The build script fetches and builds the exact version for you. When a fix lands in Blood, we drop ours.
 
-After Marrow 0.2.0 we'll follow Blood's `dev` branch instead of its releases, still with the patches it lacks, so that we find problems while they're new. If you only want to use Marrow, none of this matters: the installer brings one finished program.
+Since Marrow 0.2.0 we follow Blood's `dev` branch instead of its releases, so that we find problems while they're new. If you only want to use Marrow, none of this matters: the installer brings one finished program.
 
 To build it yourself, see [docs/building.md](docs/building.md).
 

@@ -12,15 +12,14 @@ leave_out() { echo "LEFT OUT: $1"; left_out+=("$1"); }
 give_up() { echo "check.sh: $1" >&2; exit 1; }
 
 # Runs tests and goes by the counts: a run that another one cancelled, or that found no tests, can end with 0.
-# The counts are in $picked, $passed and $refused. Refused tests are for the caller to judge.
 run_tests() {
   local log=$1 status=0 failed skipped; shift
-  blood test "$@" 2>&1 | tee "$log" | { grep -v '^refused .*: tape, search and trace require VM execution' || true; } || status=$?
+  blood test "$@" 2>&1 | tee "$log" || status=$?
   read -r picked passed failed skipped refused < <(sed -nE 's/.*listed=[0-9]+ picked=([0-9]+) executed=[0-9]+ passed=([0-9]+) failed=([0-9]+) skipped=([0-9]+) refused=([0-9]+).*/\1 \2 \3 \4 \5/p' "$log" | tail -1) ||
     give_up "blood test $* ended with $status and without counts"
-  [ "$failed" = 0 ] && [ "$skipped" = 0 ] && [ "$picked" -gt 0 ] && [ $((passed + refused)) = "$picked" ] ||
+  [ "$failed" = 0 ] && [ "$skipped" = 0 ] && [ "$refused" = 0 ] && [ "$picked" -gt 0 ] && [ "$passed" = "$picked" ] ||
     give_up "blood test $*: of $picked tests $passed passed, $failed failed, $skipped were skipped and $refused refused"
-  [ "$status" = 0 ] || [ "$refused" -gt 0 ] || give_up "blood test $* ended with $status"
+  [ "$status" = 0 ] || give_up "blood test $* ended with $status"
 }
 in_source=$(cat $(find pkg apps examples -name '*.blood') | grep -c '^test "')
 all_there() { [ "$picked" = "$in_source" ] || give_up "blood test ran $picked tests, but the source has $in_source"; }
@@ -32,21 +31,12 @@ blood check
 if [ "$(uname)" = Linux ]; then
   run_tests build/unoptimised.log --timeout 400
   all_there
-  [ "$refused" = 0 ] || give_up "$refused tests were refused"
 else
   leave_out "the unoptimised tests, which run on Linux"
 fi
-# Built as a release is. Blood leaves out the tests that need its interpreter, so those run after it.
-log=build/tests.log
-run_tests "$log" --release --timeout 400
+# Built as a release is.
+run_tests build/tests.log --release --timeout 400
 all_there
-rest=(); while IFS= read -r name; do rest+=("$name"); done < <(sed -nE 's/^refused (.*): tape, search and trace require VM execution\r?$/\1/p' "$log")
-[ "$refused" = "${#rest[@]}" ] || give_up "$refused tests were refused, but only ${#rest[@]} because they need the interpreter"
-if [ "${#rest[@]}" -gt 0 ] && [ "$(uname)" != Linux ]; then
-  want=${#rest[@]}
-  run_tests "$log.rest" "${rest[@]}" --engine vm --timeout 400
-  [ "$passed" = "$want" ] || give_up "$passed of $want tests ran in the interpreter"
-fi
 blood lint
 rm -f "$exe"
 blood build marrow_app.main -o "$exe"
