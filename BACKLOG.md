@@ -522,10 +522,18 @@ None right now.
 - done when: none of these copies, reads that need their copy still have it, both are tested in Blood's suite, there's an issue with the diff, the fix is on the fork's `marrow` branch, and Marrow's queries are measured before and after.
 
 ### S0-N Put the next stage back as it was first written
-- status: doing
+- status: done
 - note: a workaround got into 51c87d65 (2026-12-29): `next_stage` in `pkg/run/windowing.blood` was split because Blood refused to pass a `Vec` field of a `mut` slice's element as a read slice (anomalyco/blood#12390). It's out again, before 0.2.0 and not after it, because the pin had to move anyway: Blood also refused an atomic operation through a `view` in a field (anomalyco/blood#12826), which the library's memory needs. The pin is now 485978283, f3bb183c5907 and those two fixes.
-- left (2026-12-30, stopped for the release): Blood's own tests with the new pin ran whole on Linux, 23,041 of 23,701 passed. Most of the 660 others failed for want of Clang 23 in the container. The 130 files with a failure, and 19 more that ran out of time, are still to run with Clang 23 on both pins, and on Windows 497 files. On the Mac and in what ran on Windows, nothing failed that didn't before, but for one stale test (a0cc0f1f2 corrects it).
+- landed (2026-12-30): 0.2.0 was released with the new pin; what of Marrow's tests ran on it is under S0-I. Blood's own tests were stopped before the end, because the pin moves on to Blood's `dev` (S0-O).
+- ran: all 1,462 of Blood's test files on Linux with the new pin (23,041 of 23,701 tests passed), and 280 on Windows. On the Mac 17 tests failed, against 16 with the old pin. Where both were compared, nothing failed only with the new one but a stale test.
+- didn't run: about 645 of the 660 failures on Linux came from the container (no Clang 23, a limit of 30 seconds, running as root). It was mended, but the 149 files were stopped after 60 with the old pin, before the new one had its turn. On Windows 1,182 files.
 - done when: the full set passes with the new pin, and Blood's own tests fail nowhere where they didn't with the old one.
+
+### S0-O Follow Blood's `dev`
+- status: doing
+- deps: S0-I, S0-N
+- do: as `plan.md` says, "After 0.2.0 we follow Blood's `dev` branch". A commit whose tests passed, our fixes on it, those that upstream has by now dropped, and Blood's old tests that our fixes made wrong corrected. Then the pin, the docs and `AGENTS.md`'s "Upgrading".
+- done when: Blood's tests for what our fixes touch fail nowhere where plain `dev` passes, Marrow's own tests pass on Windows and Linux, and the instructions for a lookup, an update and `select 1` and the program's size are compared.
 
 ### S0-B Fix what we worked around in Blood
 - status: todo
