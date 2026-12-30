@@ -63,7 +63,7 @@ VALUES = {
     "timestamptz": lambda r: r.choice(["'%s'" % moment(r), "'%s+03'" % moment(r), "'infinity'"]), "timestamp": lambda r: "'%s'" % moment(r), "timestamp(1)": lambda r: "'%s'" % moment(r),
     "date": lambda r: r.choice(["'%s'" % moment(r)[:10], "'0044-03-15 BC'"]), "time": lambda r: "'%s'" % moment(r)[11:], "interval": lambda r: "'%d mons %d days %d.5 s'" % (r.randint(-30, 30), r.randint(-40, 40), r.randint(-99999, 99999)),
     "interval day to second(2)": lambda r: "'%d days 1.236 s'" % r.randint(-9, 9), "uuid": lambda r: "'%032x'" % r.getrandbits(128), "bytea": lambda r: "'\\x%s'" % bytes(r.getrandbits(8) for _ in range(r.randint(0, 6))).hex(),
-    "int[]": lambda r: r.choice(["'{}'", "'{1,null,-3}'", "'{{1,2},{3,4}}'", "'[0:1]={5,6}'"]), "text[]": lambda r: "array[%s]" % ", ".join(literal(r.choice(TEXTS)) for _ in range(r.randint(1, 3))),
+    "int[]": lambda r: r.choice(["'{}'", "'{1,null,-3}'", "'{{1,2},{3,4}}'", "'[0:1]={5,6}'"]), "int8[]": lambda r: "'{9000000000,null}'", "text[]": lambda r: "array[%s]" % ", ".join(literal(r.choice(TEXTS)) for _ in range(r.randint(1, 3))),
     "varchar(3)[]": lambda r: "'{ab,\"c d\"}'", "timestamptz[]": lambda r: "array['%s'::timestamptz]" % moment(r), '"char"': lambda r: "'x'", "name": lambda r: "'some name'",
     "json": document, "jsonb": document, "jsonb[]": lambda r: "array[%s::jsonb, null]" % document(r),
 }
@@ -505,7 +505,7 @@ def run(*args):
 DEFINED = [
     """select 'alter table ' || c.conrelid::regclass || ' drop constraint ' || quote_ident(c.conname), 'alter table ' || c.conrelid::regclass || ' add constraint ' || quote_ident(c.conname) || ' ' || pg_get_constraintdef(c.oid)
        from pg_constraint c where c.contype = 'c' and c.conrelid <> 0""",
-    """select 'alter domain ' || c.contypid::regtype || ' drop constraint ' || quote_ident(c.conname), 'alter domain ' || c.contypid::regtype || ' add constraint ' || quote_ident(c.conname) || ' ' || pg_get_constraintdef(c.oid)
+    """select 'alter domain ' || c.contypid::regtype || ' drop constraint ' || quote_ident(c.conname), 'alter domain ' || c.contypid::regtype || ' add constraint ' || quote_ident(c.conname) || ' ' || pg_get_constraintdef(c.oid) || case when c.convalidated then ' not valid' else '' end
        from pg_constraint c where c.contype = 'c' and c.contypid <> 0""",
     """select 'drop index ' || i.indexrelid::regclass, pg_get_indexdef(i.indexrelid) from pg_index i join pg_class t on t.oid = i.indrelid join pg_namespace n on n.oid = t.relnamespace
        where n.nspname !~ '^pg_' and n.nspname <> 'information_schema' and not exists (select from pg_constraint c where c.conindid = i.indexrelid)""",
