@@ -867,12 +867,75 @@ def retyped(r):
     return out + ["select * from t order by id", "select id from t where %s order by id" % one()]
 
 
+# What a domain is over, with literals that it takes. Some have more digits, letters or spaces than it keeps.
+FITTED = {
+    "numeric(4,1)": ["1.3", "1.25", "1.3499", "2", "9.04", "-0.04", "100.55"], "varchar(3)": ["ab", "ab ", "ab     ", "abc", "abc  ", ""],
+    "char(4)": ["ab", "ab  ", "abcd", "abcd  ", ""], "time(0)": ["10:00:01", "10:00:01.4", "10:00:01.6", "23:59:59.2"],
+    "timestamp(0)": ["2024-02-29 10:00:01", "2024-02-29 10:00:01.4", "2024-02-29 10:00:00.9"], "int": ["1", "2", " 3 "], "numeric": ["1.3", "1.25", "1.250"],
+}
+
+
+def beside(r):
+    """Literals and parameters without a type, beside arrays of domains that have a length or a precision."""
+    of = r.choice(list(FITTED))
+    out = ["create domain d1 as %s" % of, "create domain d2 as d1" + r.choice(["", " check (value is not null)"]), "create domain ds as d%d[]" % r.randint(1, 2)]
+    columns = {"a": "d1[]", "b": "d2[]", "l": "ds", "p": "%s[]" % of.split("(")[0], "one": "d1"}
+    one = lambda: r.choice(FITTED[of])
+    quoted = lambda x: '"%s"' % x
+    items = lambda: "{%s}" % ",".join(quoted(one()) for _ in range(r.choice([0, 1, 1, 1, 2, 3])))
+    many = lambda: "'%s'" % items()
+    out.append("create table t (id int primary key, %s)" % ", ".join("%s %s" % x for x in columns.items()))
+    for i in range(1, 5):
+        x = r.choice([many(), many(), "null"])
+        out.append("insert into t values (%d, %s, %s, %s, %s, '%s')" % (i, x, r.choice([x, many()]), r.choice([x, many()]), x, one()))
+    col = lambda: r.choice(["a", "b", "l"])
+
+    def value(text, deep=0):
+        """An array of a domain, made of a column and `text`."""
+        c = col() if deep or r.random() < 0.5 else value(many(), 1)
+        return r.choice([c, "coalesce(%s, %s)" % (c, text), "coalesce(null, %s, %s)" % (text, c), "(%s || %s)" % (c, text), "(%s || %s)" % (text, c), "nullif(%s, %s)" % (c, text), "greatest(%s, %s)" % (c, text), "least(%s, %s)" % (text, c),
+                         "case when id %% 2 = 0 then %s else %s end" % (c, text), "array_cat(%s, %s)" % (c, text), "array_append(%s, '%s')" % (c, one()), "array_remove(%s, '%s')" % (c, one()), "array_replace(%s, '%s', '%s')" % (c, one(), one()), "array_prepend('%s', %s)" % (one(), c)])
+
+    def cond(text):
+        c = value(text) if r.random() < 0.4 else col()
+        return r.choice(["%s %s %s" % (c, r.choice(["=", "<>", "<", "<=", ">", ">=", "@>", "<@", "&&", "is distinct from", "is not distinct from"]), text), "%s %s %s" % (text, r.choice(["=", "<>", "<", "@>", "&&"]), c),
+                         "%s in (%s, %s)" % (c, text, many()), "%s not in (%s, %s)" % (c, text, many()), "%s between %s and %s" % (c, text, many()), "(%s, id) = (%s, 1)" % (c, text), "case %s when %s then true else false end" % (c, text),
+                         "array_position(%s, '%s') = 1" % (col(), one()), "one = '%s'" % one(), "p = %s" % text, "'%s' = any (%s)" % (one(), col())])
+
+    names = iter(range(1, 99))
+    for _ in range(r.randint(8, 16)):
+        k, text = r.random(), many()
+        if k < 0.3:
+            out.append("select id, %s from t order by id" % cond(text))
+        elif k < 0.55:
+            x = value(text)
+            out.append("select id, %s, pg_typeof(%s) from t order by id" % (x, x))
+        elif k < 0.65:
+            out.append("select id from t where %s order by id" % cond(text))
+        elif k < 0.72:
+            out.append("select %s::text from t union %s select %s order by 1" % (col(), r.choice(["", "all"]), text) if r.random() < 0.3 else "select y, pg_typeof(y) from (select %s as y from t union %s select %s) q order by 1" % (col(), r.choice(["", "all"]), text))
+        elif k < 0.85:
+            n, c = next(names), col()
+            out += ["prepare q%d as select id, %s from t order by id" % (n, r.choice(["%s = $1", "%s <> $1", "%s || $1", "coalesce(%s, $1)", "%s in ($1, '{}')", "%s @> $1", "array_append(%s, $1)"]) % c)]
+            text = "'%s'" % one() if "append" in out[-1] else text
+            out += ["execute q%d (%s)" % (n, text)] * r.randint(1, 2)
+        elif k < 0.93:
+            n, of_view = next(names), r.random() < 0.5
+            x = "create view v%d as select id, %s as x from t" % (n, cond(text)) if of_view else "alter table t add constraint k%d check (%s or id < 5)" % (n, cond(text))
+            out += [x] + (["select * from v%d order by id" % n] if of_view else ["select pg_get_constraintdef(oid) from pg_constraint where conname = 'k%d'" % n, "insert into t values (%d, %s, %s, %s, null, null)" % (10 + n, text, text, text)])
+        else:
+            out.append(r.choice(["insert into t (id, a, b) select id + 100, %s, %s from t where id < 4 returning *", "update t set a = %s, b = %s where id = 2 returning id, a, b"]) % (value(text), value(many())))
+    return out
+
+
 def script(r):
     """A few domains, one over another, a table with columns of them, and all sorts of statements about it."""
     if r.random() < 0.15:
         return renamed(r)
     if r.random() < 0.15:
         return retyped(r)
+    if r.random() < 0.15:
+        return beside(r)
     over = {}
     out = []
 
