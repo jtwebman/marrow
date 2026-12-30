@@ -679,7 +679,7 @@ CHOSEN += [
     # a type that only the defaults of a view's columns name
     [
         "create type e as enum ('a', 'b')", "create domain d as e", "create table t (id int, a text, b e)", "create view w1 as select id, a from t", "create view w2 as select * from w1", "create view w3 as select id, b from t", "create view w4 as select id, a, ('a'::e)::text as c from t", "create view w5 as select id, a from w4",
-        "alter view w1 alter a set default ('b'::e)::text", "alter view w2 alter a set default ('b'::d)::text", "alter view w4 alter a set default ('b'::e)::text", "alter view w5 alter a set default ('b'::e)::text", "drop type e", "drop domain d", "drop domain d cascade", "insert into w2 (id) values (1)", "begin", "drop type e cascade", "rollback",
+        "alter view w1 alter a set default ('b'::e)::text", "create or replace view w1 as select id, a from t where id > 0", "alter view w2 alter a set default ('b'::d)::text", "create or replace view w2 as select * from w1 where id > 0", "alter view w4 alter a set default ('b'::e)::text", "alter view w5 alter a set default ('b'::e)::text", "drop type e", "drop domain d", "drop domain d cascade", "insert into w2 (id) values (1)", "begin", "drop type e cascade", "rollback",
         "insert into w1 (id) values (2)", "drop type e cascade", "insert into w1 (id) values (3)", "select * from t order by id", "select relname from pg_class where relkind = 'v' and relnamespace = 'public'::regnamespace order by 1", "select count(*) from pg_attrdef",
         "create schema s", "create type s.x as enum ('q')", "alter view w1 alter a set default ('q'::s.x)::text", "insert into w1 (id) values (4) returning *", "drop schema s cascade", "insert into w1 (id) values (5) returning *",
     ],
