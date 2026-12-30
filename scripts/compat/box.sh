@@ -3,7 +3,8 @@
 # the SQL, on 5442 and 5443.
 #
 # box.sh start          starts stock
-# box.sh fresh          gives both an empty database `app`, and starts to write down anew in /tmp/{stock,marrow}.log
+# box.sh fresh          gives both an empty database `app`, and starts to write down anew in /tmp/{stock,marrow}.log. A second
+#                       one, `second`, is on 5432 for stock and on 5434 for Marrow, where it's a server of its own
 # box.sh rows SERVER    makes the app's tables if the library didn't, and puts the rows in them
 # box.sh alive          fails if Marrow ended since `fresh`
 set -euo pipefail
@@ -22,18 +23,19 @@ case $1 in
     [ -f /tmp/keeper ] && kill "$(cat /tmp/keeper)" 2>/dev/null || true
     pkill -KILL -x marrow || true
     rm -rf /tmp/db /tmp/*.log /tmp/ended /step/now && mkdir /tmp/db
-    psql -d postgres -c 'drop database if exists app with (force)' -c 'create database app'
+    psql -d postgres -c 'drop database if exists app with (force)' -c 'create database app' -c 'drop database if exists second with (force)' -c 'create database second'
     # A crash is written down, and the next step gets a new server, as it would from systemd or Docker.
     (while true; do
       /marrow/marrow serve /tmp/db/app.db --port 5433 2>> /tmp/serve.log && code=0 || code=$?
       echo "Marrow ended with $code in step $(cat /step/now 2>/dev/null)" | tee -a /tmp/serve.log >> /tmp/ended
     done) > /dev/null 2>&1 &
     echo $! > /tmp/keeper
+    /marrow/marrow serve /tmp/db/second.db --port 5434 > /dev/null 2>&1 &
     for s in stock marrow; do
       python3 /scripts/proxy.py $(($(port $s) + 10)) "$(port $s)" /tmp/$s.log /step/now > /tmp/proxy.$s.log 2>&1 &
       touch /tmp/$s.log
     done
-    for p in 5433 5442 5443; do wait_for $p; done
+    for p in 5433 5434 5442 5443; do wait_for $p; done
     ;;
   rows)
     made=own

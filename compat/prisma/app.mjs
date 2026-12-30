@@ -1,4 +1,4 @@
-import { cpSync, rmSync } from 'node:fs';
+import { appendFileSync, cpSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { Prisma, PrismaClient } from './generated/client.ts';
 import { code, main, show, showText, step, tool } from './steps.mjs';
@@ -23,6 +23,25 @@ function first() {
   cpSync('migrations', '/tmp/first', { recursive: true });
   rmSync('/tmp/first/20260102000000_bio', { recursive: true });
   return '/tmp/first';
+}
+
+/** `prisma migrate dev` as in the guide, with a second database that's there already for trying the migrations. */
+async function withShadow() {
+  process.env.SHADOW_DATABASE_URL = process.env.SECOND_URL;
+  process.env.MIGRATIONS = '/tmp/mine';
+  process.env.SCHEMA = '/tmp/mine.prisma';
+  cpSync('migrations', '/tmp/mine', { recursive: true });
+  cpSync('schema2.prisma', '/tmp/mine.prisma');
+  const made = (name) => showText(readFileSync(`/tmp/mine/${readdirSync('/tmp/mine').find((d) => d.endsWith(`_${name}`))}/migration.sql`, 'utf8'));
+  await step('prisma migrate dev with a shadow database, nothing to do', () => prisma('migrate', 'dev'));
+  await step('prisma migrate dev with a shadow database, a new table', () => {
+    appendFileSync('/tmp/mine.prisma', '\nmodel Extra {\n  id Int @id\n  note String @default("x")\n}\n');
+    prisma('migrate', 'dev', '--name', 'extra');
+    made('extra');
+  });
+  await step('prisma migrate diff with a shadow database', () => prisma('migrate', 'diff', '--from-migrations', '/tmp/mine', '--to-schema', '/tmp/mine.prisma', '--exit-code'));
+  delete process.env.SHADOW_DATABASE_URL;
+  process.env.MIGRATIONS = 'migrations';
 }
 
 main({
@@ -203,6 +222,8 @@ main({
     await step('prisma migrate status', () => showText(prisma('migrate', 'status').replace(/127\.0\.0\.1:\d+/g, 'the server')));
     process.env.SCHEMA = 'schema2.prisma';
     await step('prisma migrate dev, nothing to do', () => prisma('migrate', 'dev'));
+    await withShadow();
+    process.env.SCHEMA = 'schema2.prisma';
     await step('prisma db pull', () => showText(prisma('db', 'pull', '--print')));
     await step('prisma db push, nothing to do', () => prisma('db', 'push'));
     await step('prisma migrate reset', () => prisma('migrate', 'reset', '--force'));
