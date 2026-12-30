@@ -23,10 +23,12 @@ CHECKS = {
     "text": ["%s <> 'it''s'", "length(%s) < 50", "%s like '%%' -- all\n", "%s is distinct from E'\\\\'"],
     "timestamptz": ["%s > '02/01/1999 01:30'", "%s is null or %s < 'infinity'"],
     "date": ["%s >= '03/02/1950'"],
+    "int[]": ["%s in ('{1,null,-3}', '{}') or true", "%s not in ('{77}', array[78, 79], '{{1},{2}}')", "%s in ('{1}', null) or %s is not null"], "text[]": ["%s not in ('{\"it''s, one\",\"a\\\\\\\\b\"}', array['-- no', null]) or true"],
+    "varchar(3)[]": ["%s in ('{ab,\"c d\"}', '{x}')"], "timestamptz[]": ["%s not in ('{02/01/1999 01:30}', array['03/02/2026'::timestamptz])"],
 }
 
 # Types that a column may well get instead of its own.
-ALIKE = {"int": ["int8", "numeric", "int2", "text", "float8"], "int8": ["int", "numeric", "text"], "int2": ["int", "int8"], "text": ["varchar(9)", "text"], "varchar(9)": ["text"], "numeric(6,2)": ["numeric", "float8", "int"],
+ALIKE = {"int": ["int8", "numeric", "int2", "text", "float8"], "int[]": ["int8[]", "text[]"], "varchar(3)[]": ["text[]"], "int8": ["int", "numeric", "text"], "int2": ["int", "int8"], "text": ["varchar(9)", "text"], "varchar(9)": ["text"], "numeric(6,2)": ["numeric", "float8", "int"],
          "numeric": ["numeric(6,2)", "text", "float8"], "timestamp": ["timestamptz", "date", "timestamp(1)"], "timestamp(1)": ["timestamp"], "timestamptz": ["timestamp", "date", "text"], "date": ["timestamp", "timestamptz", "text"]}
 
 
@@ -74,7 +76,7 @@ DEFAULTS = {
 
 # Expressions for indexes.
 FORMS = {
-    "int": ["(%s + 1)", "abs(%s)", "((%s))"], "text": ["lower(%s)", "(%s || E'\\\\''')", "length(%s)"], "timestamptz": ["(%s > '02/01/1999 01:30')"], "date": ["(%s - '03/02/1950'::date)"],
+    "int": ["(%s + 1)", "abs(%s)", "((%s))"], "text": ["lower(%s)", "(%s || E'\\\\''')", "length(%s)"], "timestamptz": ["(%s > '02/01/1999 01:30')"], "date": ["(%s - '03/02/1950'::date)"], "int[]": ["(%s in ('{}', '{1,null,-3}'))"],
     "json": ["(%s->>'a')", "(%s #>> '{a,b}')"], "jsonb": ["(%s->>'a')", "((%s->'b')::text)", "(%s ? 'it''s')"],
 }
 
@@ -95,7 +97,7 @@ def index(r, table, columns):
 
 ENUM_LABELS = ["", "x", "it's", "back\\slash", "NULL", "é漢😀", '"q"', "-- no", ", ", "{}"]
 WHOLE = ["int", "int8", "int2"]
-WORKED_OUT = {"int": ["%s + 1", "coalesce(%s, 0) %% 7"], "text": ["upper(%s)", "%s || '-- x'"], "int8": ["%s / 2"], "date": ["%s + 1"], "bool": ["not %s"], "numeric": ["%s"]}
+WORKED_OUT = {"int": ["%s + 1", "coalesce(%s, 0) %% 7"], "text": ["upper(%s)", "%s || '-- x'"], "int8": ["%s / 2"], "date": ["%s + 1"], "bool": ["not %s", "array[%s] in ('{true}', '{null}')"], "numeric": ["%s"]}
 
 
 def own_types(r, schemas):
@@ -115,7 +117,7 @@ def own_types(r, schemas):
         many = lambda r, labels=labels, name=name: r.choice(["array[%s, null]::%s[]" % (literal(r.choice(labels)), name), "array[]::%s[]" % name])
         VALUES.update({name: value, name + "[]": many})
         DEFAULTS.update({name: ["%s::%s" % (one, name), "(enum_range(null::%s))[2]" % name, "enum_last(null::%s)" % name], name + "[]": ["enum_range(null::%s)" % name, "array[%s::%s]" % (two, name)]})
-        CHECKS.update({name: ["%s <> " + one + " or true", "%s in (" + one + ", " + two + ") or %s::" + name.replace("%", "%%") + " > " + two + " or true", "%s::text <> 'x'"], name + "[]": ["%s <> array[" + one + "]::" + name + "[]"]})
+        CHECKS.update({name: ["%s <> " + one + " or true", "%s in (" + one + ", " + two + ") or %s::" + name.replace("%", "%%") + " > " + two + " or true", "%s::text <> 'x'"], name + "[]": ["%s <> array[" + one + "]::" + name + "[]", "%s not in (array[" + one + "]::" + name + "[], array[" + two + ", null]::" + name + "[]) or true"]})
         FORMS[name] = ["(%s = " + one + "::" + name + ")", "(%s > " + two + ")"]
         WORKED_OUT[name] = ["coalesce(%s, " + two + ")", "case when %s = " + one + " then " + two + "::" + name + " end"]
     return out
@@ -152,7 +154,7 @@ def domains(r, schemas, made):
         RULES[name] = rules
         VALUES.update({name: value, name + "[]": many})
         DEFAULTS.update({name: ["%s::%s" % (value(r), name), "null"], name + "[]": ["array[%s::%s]" % (value(r), name)]})
-        CHECKS.update({name: ["%s is distinct from " + name.replace("%", "%%") + "'x' or true" if under == "text" else "(%s)::text <> 'x'"], name + "[]": ["cardinality(%s) < 90"]})
+        CHECKS.update({name: ["%s is distinct from " + name.replace("%", "%%") + "'x' or true" if under == "text" else "(%s)::text <> 'x'"], name + "[]": ["cardinality(%s) < 90", "%s in (null, array[]::" + name.replace("%", "%%") + "[]) or true"]})
         FORMS[name] = ["(%s is null)"]
         WORKED_OUT[name] = ["%s"]
     for of in [x for x in RULES if '"Dom ' in x]:
@@ -500,11 +502,58 @@ def run(*args):
     return p.returncode, p.stdout, p.stderr.decode("utf-8", "replace")
 
 
+DEFINED = [
+    """select 'alter table ' || c.conrelid::regclass || ' drop constraint ' || quote_ident(c.conname), 'alter table ' || c.conrelid::regclass || ' add constraint ' || quote_ident(c.conname) || ' ' || pg_get_constraintdef(c.oid)
+       from pg_constraint c where c.contype = 'c' and c.conrelid <> 0""",
+    """select 'alter domain ' || c.contypid::regtype || ' drop constraint ' || quote_ident(c.conname), 'alter domain ' || c.contypid::regtype || ' add constraint ' || quote_ident(c.conname) || ' ' || pg_get_constraintdef(c.oid)
+       from pg_constraint c where c.contype = 'c' and c.contypid <> 0""",
+    """select 'drop index ' || i.indexrelid::regclass, pg_get_indexdef(i.indexrelid) from pg_index i join pg_class t on t.oid = i.indrelid join pg_namespace n on n.oid = t.relnamespace
+       where n.nspname !~ '^pg_' and n.nspname <> 'information_schema' and not exists (select from pg_constraint c where c.conindid = i.indexrelid)""",
+    """select 'select', 'alter table ' || d.adrelid::regclass || case when a.attgenerated = '' then ' alter ' || quote_ident(a.attname) || ' set default ' || pg_get_expr(d.adbin, d.adrelid)
+         else ' add column "read back" ' || format_type(a.atttypid, a.atttypmod) || ' generated always as (' || pg_get_expr(d.adbin, d.adrelid) || ') stored' end
+       from pg_attrdef d join pg_attribute a on a.attrelid = d.adrelid and a.attnum = d.adnum""",
+]
+
+
+def read_back(marrow, path):
+    """What our own definitions are refused with when they're run again, and how many were."""
+    out, tried = [], 0
+    name = os.path.basename(path)[:-3]
+    server = subprocess.Popen(["timeout", "60", marrow, "serve", path, "--port", "5499"], stderr=subprocess.PIPE, text=True)
+    try:
+        while line := server.stderr.readline():
+            if "marrow: serving" in line:
+                break
+        else:
+            return ["the server didn't start"], 0
+        with psycopg.connect(host="127.0.0.1", port=5499, user="me", dbname=name) as conn:
+            cur = conn.cursor()
+            for q in DEFINED:
+                for gone, back in cur.execute(q).fetchall():
+                    cur.execute("savepoint s")
+                    try:
+                        cur.execute(gone)
+                    except psycopg.errors.DependentObjectsStillExist:
+                        cur.execute("rollback to s")
+                        continue
+                    tried += 1
+                    try:
+                        cur.execute(back)
+                    except psycopg.Error as e:
+                        out.append("read back: %s: %s" % (back, str(e).strip()))
+                    cur.execute("rollback to s")
+            conn.rollback()
+    finally:
+        server.terminate()
+        server.communicate()
+    return out, tried
+
+
 def main():
     seed, count, marrow = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
     first = psycopg.connect("host=127.0.0.1 user=postgres dbname=first options='-c timezone=UTC -c client_min_messages=error'", autocommit=True).cursor()
     second = psycopg.connect("host=127.0.0.1 user=postgres dbname=second options='-c timezone=UTC -c client_min_messages=error'", autocommit=True).cursor()
-    shown = wrong = tables = indexes = lines = counts = refused = unsupported = 0
+    defined = shown = wrong = tables = indexes = lines = counts = refused = unsupported = 0
     missing = collections.Counter()
     folder = "/tmp/dumps"
     os.makedirs(folder, exist_ok=True)
@@ -540,6 +589,9 @@ def main():
             status, _, err = run(marrow, *what)
             if status != 0 or err:
                 faults.append("%s: %s" % (what[0], err.strip()))
+        if not faults:
+            faults, tried = read_back(marrow, new)
+            defined += tried
         # Constraints that were added later come in another order.
         lines_of = lambda path: sorted(x.rstrip(b",") for x in open(path, "rb").read().split(b"\n"))
         if not faults and lines_of(script) != lines_of(again):
@@ -575,8 +627,8 @@ def main():
         if faults:
             wrong += 1
             print("--- %d\n%s" % (i, "\n".join(faults)))
-    print("%d databases with %d tables, %d views, %d indexes, %d rows and %d sequences: %d differ, %d refused, %d use what we don't support yet %s" % (count, tables, shown, indexes, lines, counts, wrong, refused, unsupported, dict(missing.most_common(5)) or ""))
-    sys.exit(1 if wrong or refused or lines < count or indexes < count or counts < count // 4 or unsupported * 10 > count else 0)
+    print("%d databases with %d tables, %d views, %d indexes, %d definitions read back, %d rows and %d sequences: %d differ, %d refused, %d use what we don't support yet %s" % (count, tables, shown, indexes, defined, lines, counts, wrong, refused, unsupported, dict(missing.most_common(5)) or ""))
+    sys.exit(1 if wrong or refused or lines < count or indexes < count or defined < count or counts < count // 4 or unsupported * 10 > count else 0)
 
 
 main()

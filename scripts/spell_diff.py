@@ -105,6 +105,19 @@ dt in ('2020-01-01', '2020-01-02')
 ts in (dt, '2020-01-02')
 lower(vc) in ('a', 'b')
 (i4 + 1) in (1, 2)
+ai in ('{1}', '{4}')
+ai not in ('{1}', '{4}')
+ai in ('{1}')
+ai in ('{1}', '{{1,2}}', null)
+ai in ('{1}', array[i4])
+ai in ('{1}', '{4}', array[i4], array[i8]::int[])
+at in ('{a}', '{"b c"}')
+at not in (array['x'], array[null, 'y'])
+av in ('{ab}', '{}')
+array[i4] in ('{1}', '{4}')
+'{5}' not in (ai, '{6}', '{7}')
+(ai in ('{1}', '{4}')) or b
+(ai not in ('{1}', '{4}')) and b and i4 > 1
 txt = 'a'
 vc = 'a'
 vn = 'a'
@@ -585,6 +598,9 @@ def other_makers(r, seed, count):
 
 def one(r, name):
     k, depth = r.random(), r.choice([1, 1, 2, 2, 3, 4])
+    if r.random() < 0.08:
+        x = listed(r)
+        return "create table %s (%s, %s)" % (name, columns(x), r.choice(["check (%s)", "x bool generated always as (%s) stored"]) % x)
     maker = Maker(r, T)
     maker.wrong = 0
     of = r.choice(TYPES)
@@ -606,7 +622,26 @@ def index(r, j):
     return "create index i%d on t (%s)%s" % (j, keys, " where i4 is not null and " + maker.wrap(maker.make("bool", 2)) if r.random() < 0.4 else "")
 
 
+# Arrays in IN lists, by the columns that they stand beside.
+ARRAYS = {
+    "ai": ["'{1,2}'", "'{}'", "'{{1,2},{3,null}}'", "'[0:1]={5,6}'", "null", "array[1, 2]", "array[i4, 1]", "array[]::int[]", "ai", "ai[1:2]", "'{4}'::int[]"],
+    "at": ["'{a,\"b c\"}'", "'{}'", "null", "array['x', null]", "array[txt]", "array['x'::text]", "at", "at || 'z'::text"],
+    "av": ["'{ab}'", "'{\"\",null}'", "null", "av", "array['x'::varchar]"],
+}
+
+
+def listed(r, depth=1):
+    """`x in ('{1}', array[2])`, also in other conditions."""
+    if depth and r.random() < 0.5:
+        return r.choice(["(%s) or b", "not (%s)", "b and (%s)", "(%s) is not true", "case when %s then 1 end = 1", "(%s) and (%s)"]).replace("%s", "{}").format(*[listed(r, depth - 1) for _ in range(2)])
+    of = r.choice(list(ARRAYS))
+    left = of if r.random() < 0.8 else r.choice(ARRAYS[of])
+    return "%s %sin (%s)" % (left, r.choice(["", "", "not "]), ", ".join(r.choice(ARRAYS[of]) for _ in range(r.choice([1, 2, 2, 3, 4]))))
+
+
 def bare(r, others):
+    if r.random() < 0.08:
+        return r.choice(["\\i ", "\\c ", "\\c "]) + listed(r)
     if r.random() < 0.6 and others:
         return "\\c " + others.pop()
     maker = Maker(r, T)

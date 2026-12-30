@@ -37,7 +37,7 @@ Do the first with the Marrow that made the database, and the second with the new
 - **Once `dump` returns with status 0, the script is safe on disk.** It never overwrites a file, and if it fails, nothing is left behind.
 - **Text sorts as it did:** a comment in the dump names the database's collation, and `load` makes the new database with it. `marrow --collation NAME load ..` chooses another. For stock Postgres, make the database with the same one yourself.
 - **`load` first looks whether a dump has its end,** so one that was cut off isn't loaded half. If a statement fails, what came before it stays: delete the new database and start again.
-- **Stock Postgres can load it too,** with `psql -f all.sql`. `scripts/dump-diff.sh` does that with random databases and compares every table, rule and row.
+- **Stock Postgres can load it too,** with `psql -f all.sql`. `scripts/dump-diff.sh` does that with random databases and compares every table, rule and row. It also runs each check, index and default again from the text that `pg_get_constraintdef` and its like give.
 - **All of it is there:** tables, views, rows, sequences and how far they've come, indexes, constraints (also those that aren't valid) and comments.
 - **Defaults and checks** mean what they did: `default '02/01/2026'` is written as the date it was. Only a check that was compared with `'now'` can't be kept, and `dump` warns of it.
 - **Users and their passwords** aren't in it, as with `pg_dump`. Make them again after loading. Neither is who owns what, who may do what and who's a member of whom: `dump` warns of it, and everything belongs to whoever loads it.
