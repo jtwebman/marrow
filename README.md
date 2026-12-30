@@ -5,6 +5,8 @@ A new database written in [Blood](https://github.com/anomalyco/blood). It aims t
 > [!WARNING]
 > **Start building apps with it, but don't run them in production yet.** With 0.2.0, Marrow does most of what an ordinary app asks of Postgres. It's good for prototypes, side projects, local development and tests, not for data that you can't lose. [Is it ready for my app?](docs/releases/0.2.0.md#is-it-ready-for-my-app)
 >
+> **0.2.0 has a bug that can lose data** if tables are changed while a `REPEATABLE READ` transaction runs. The default, `READ COMMITTED`, is safe. [When it happens and how to check](docs/releases/0.2.0.md#known-bug-repeatable-read-and-changes-to-tables-can-lose-data). 0.2.1 will fix it.
+>
 > **Anything may change until version 1.0, the file format too.** We don't promise that a newer Marrow opens a database made by an older one. If it can't, it says so and leaves the file alone. To move your data, run `marrow dump` with the old version and `marrow load` with the new one ([how](docs/library.md#moving-a-database-to-another-version)).
 >
 > **Marrow can only be as stable as Blood.** The language it's written in is pre-alpha and changes almost daily, and its own authors say that its safety checks have gaps and its cryptography hasn't been audited. Marrow won't reach 1.0 before Blood is stable and has a stable release.
