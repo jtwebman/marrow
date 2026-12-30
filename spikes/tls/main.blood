@@ -1,0 +1,236 @@
+namespace tls_spike
+
+pub enum Failed { Config(tls.ServerConfigError), Tls(tls.Error), System }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let args = std.os.args()
+    let r = try { if args.len() == 5 && args[0] == "bench" { bench(args[1], args[2], args[3], args[4])? } else if args.len() == 4 && args[0] == "serve" { serve(args[1], args[2], args[3])? } else {
+        if args.len() == 6 && args[0] == "fuzz" { fuzz(args[1], args[2], args[3], args[4], args[5])? } else { say("tls bench CERT KEY ROOT NAME | tls fuzz CERT KEY ROOT NAME ROUNDS | tls serve PORT CERT KEY") }
+    } }
+    match r {
+        .Ok(_) => 0
+        .Err(Failed.Config(e)) => { say("the certificate or key is refused: $e"); 1 }
+        .Err(Failed.Tls(e)) => { say("TLS: $e"); 1 }
+        .Err(Failed.System) => { say("system error"); 1 }
+    }
+}
+
+fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$text\n") }
+
+fn file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Failed } { std.sys.Fs.read(path) catch { _ => fail Failed.System } }
+
+fn fresh() -> [u8; 32] needs { std.sys.Random } fails { Failed } {
+    let seed: [u8; 32] = [0; 32]
+    let bytes = std.sys.Random.bytes(32) catch { _ => fail Failed.System }
+    for i in 0..32 { seed[i] = bytes[i] }
+    seed
+}
+
+fn server(cert: str, key: str) -> tls.TlsServer needs { std.sys.Fs } fails { Failed } {
+    let (chain, secret) = (file(cert)?, file(key)?)
+    let id = tls.ServerIdentity.from_pem(chain.view_of(), secret.view_of(), []) catch { e => fail Failed.Config(e) }
+    tls.TlsServer.from_config(tls.ServerConfig { identities: [id], fallback: .Some(0), alpn: ["postgresql"] }) catch { e => fail Failed.Config(e) }
+}
+
+/// Handshakes in memory, and how long the server's half takes. Then what sealing and opening cost.
+fn bench(cert: str, key: str, root: str, name: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Failed } {
+    let s = server(cert, key)?
+    defer s.close()
+    let root = file(root)?
+    let spent: Vec<u64> = []
+    let bytes: u64 = 0
+    let n: u64 = 400
+    for i in 0..n {
+        let before = std.perf.heap_bytes()
+        let roots = tls.TrustStore.from_pem(root.view_of()) catch { e => fail Failed.Tls(e) }
+        let (one, two) = (fresh()?, fresh()?)
+        let c = tls.TlsHandshake.client(tls.ClientConfig { server_name: .Dns { name: name.clone() }, roots, alpn: ["postgresql"] }, one, std.sys.Clock.wall())
+        let h = s.handshake(two)
+        let (up, down) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let took: u64 = 0
+        let (mine, theirs) = meet(move c, move h, mut up, mut down, mut took)?
+        spent.push(took)
+        if i == n - 1 { data(move mine, move theirs)? } else { mine.abort(); theirs.abort() }
+        bytes = std.perf.heap_bytes() - before
+    }
+    spent.sort()
+    say("handshake, server's half: ${spent[n / 2] / 1000} us in the middle, ${spent[n * 9 / 10] / 1000} us for nine of ten, all it took from memory with the client's: $bytes bytes")
+}
+
+fn meet(move c: tls.TlsHandshake, move h: tls.ServerHandshake, mut up: std.bytes.Bytes, mut down: std.bytes.Bytes, mut took: u64) -> (tls.Session, tls.Session) needs { std.sys.Clock } fails { Failed } {
+    let c = match c.step(mut down, mut up) catch { e => { let _ = h.abort(); fail Failed.Tls(e) } } {
+        tls.Progress.NeedMore { hs } => move hs
+        tls.Progress.Established { session, .. } => { session.abort(); let _ = h.abort(); fail Failed.System }
+    }
+    let from = std.sys.Clock.now()
+    let h = match h.step(mut up, mut down) catch { e => { let _ = c.abort(); fail Failed.Tls(e) } } {
+        tls.ServerProgress.NeedMore { hs } => move hs
+        tls.ServerProgress.Established { session, .. } => { session.abort(); let _ = c.abort(); fail Failed.System }
+    }
+    took += std.sys.Clock.now() - from
+    let mine = match c.step(mut down, mut up) catch { e => { let _ = h.abort(); fail Failed.Tls(e) } } {
+        tls.Progress.Established { session, .. } => move session
+        tls.Progress.NeedMore { hs } => { let _ = hs.abort(); let _ = h.abort(); fail Failed.System }
+    }
+    let from = std.sys.Clock.now()
+    let theirs = match h.step(mut up, mut down) catch { e => { mine.abort(); fail Failed.Tls(e) } } {
+        tls.ServerProgress.Established { session, .. } => move session
+        tls.ServerProgress.NeedMore { hs } => { let _ = hs.abort(); mine.abort(); fail Failed.System }
+    }
+    took += std.sys.Clock.now() - from
+    (move mine, move theirs)
+}
+
+fn data(move c: tls.Session, move s: tls.Session) needs { std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    for (size, times) in [(100u64, 200_000u64), (16_384, 20_000)] {
+        let plain: Vec<u8> = Vec.filled(size, 7)
+        let (wire, got, back) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let (seals, opens): (u64, u64) = (0, 0)
+        for _ in 0..times {
+            wire.clear()
+            got.clear()
+            wire.reserve(tls.sealed_len(size))
+            let a = std.sys.Clock.now()
+            let sealed = s.seal(plain.view_of(), mut wire)
+            let b = std.sys.Clock.now()
+            let opened = try c.open(mut wire, mut got, mut back)
+            if !sealed.is_ok() || !opened.is_ok() || got.len() != size { break }
+            seals += b - a
+            opens += std.sys.Clock.now() - b
+        }
+        say("$size bytes: seal ${seals / times} ns, open ${opens / times} ns")
+    }
+    c.abort()
+    s.abort()
+}
+
+/// One client after the other: says what it agreed on, and sends back what it gets.
+fn serve(port: str, cert: str, key: str) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { Failed } {
+    let s = server(cert, key)?
+    defer s.close()
+    let port = std.num.parse_u64(port) catch { _ => fail Failed.System }
+    let l = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0), port.to_u16()), std.sys.ListenOptions {}) catch { _ => fail Failed.System }
+    defer std.sys.Net.close_quiet(move l)
+    say("listening")
+    loop {
+        let fd = std.sys.Net.accept(l) catch { _ => fail Failed.System }
+        let done = try client(fd, s)
+        std.sys.Net.close_quiet(move fd)
+        if done is .Err(Failed.Tls(e)) { say("TLS: $e") }
+    }
+}
+
+fn client(fd: std.os.Fd, s: tls.TlsServer) needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { Failed } {
+    let (rx, tx) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let h = s.handshake(fresh()?)
+    let session = loop (h = move h) {
+        let stepped = try h.step(mut rx, mut tx)
+        let _ = try std.sys.Net.send(fd, tx.view_of())
+        tx.clear()
+        match stepped {
+            .Err(e) => fail Failed.Tls(e)
+            .Ok(tls.ServerProgress.Established { session, peer }) => { say("$peer"); break session }
+            .Ok(tls.ServerProgress.NeedMore { hs }) => {
+                let n: u64 = std.sys.Net.recv(fd, mut rx) ?? 0
+                if n == 0 { fail Failed.Tls(tls.Error.Truncated { at: hs.abort() }) }
+                continue(move hs)
+            }
+        }
+    }
+    loop {
+        let plain = std.bytes.Bytes.new()
+        let opened = try session.open(mut rx, mut plain, mut tx)
+        let more = opened is .Ok(tls.Opened.NeedMore)
+        if plain.len() > 0 {
+            tx.reserve(tls.sealed_len(plain.len()))
+            let _ = session.seal(plain.view_of(), mut tx)
+        }
+        let _ = try std.sys.Net.send(fd, tx.view_of())
+        tx.clear()
+        if opened is .Err(_) | .Ok(tls.Opened.PeerClosed) { break }
+        if more && (std.sys.Net.recv(fd, mut rx) ?? 0) == 0 { break }
+    }
+    session.abort()
+}
+
+/// Damaged bytes at every step of the server: it may refuse them, but a trap would end the process.
+fn fuzz(cert: str, key: str, root: str, name: str, rounds: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Failed } {
+    let s = server(cert, key)?
+    defer s.close()
+    let root = file(root)?
+    let rounds = std.num.parse_u64(rounds) catch { _ => fail Failed.System }
+    let r = std.rand.seeded(rounds)
+    let seen: Vec<u64> = [0, 0, 0, 0, 0, 0]
+    for i in 0..rounds {
+        let (one, two, stage) = (fresh()?, fresh()?, i % 3)
+        let roots = tls.TrustStore.from_pem(root.view_of()) catch { e => fail Failed.Tls(e) }
+        let c = tls.TlsHandshake.client(tls.ClientConfig { server_name: .Dns { name: name.clone() }, roots, alpn: ["postgresql"] }, one, std.sys.Clock.wall())
+        let h = s.handshake(two)
+        let (up, down, took) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), 0u64)
+        if stage == 2 {
+            let (mine, theirs) = meet(move c, move h, mut up, mut down, mut took)?
+            for _ in 0..3 {
+                let plain: Vec<u8> = Vec.filled(1 + r.below(300), 9)
+                up.reserve(tls.sealed_len(plain.len()))
+                let _ = mine.seal(plain.view_of(), mut up)
+            }
+            up = harm(up, mut r)
+            let got = std.bytes.Bytes.new()
+            let refused = false
+            for _ in 0..20 {
+                let o = try theirs.open(mut up, mut got, mut down)
+                if o is .Err(_) { refused = true ; break }
+                if o is .Ok(tls.Opened.NeedMore | tls.Opened.PeerClosed) { break }
+            }
+            seen[if refused { 5 } else { 4 }] += 1
+            mine.abort()
+            theirs.abort()
+        } else {
+            seen[2 * stage + if early(move c, move h, stage, mut r, mut up, mut down) { 1 } else { 0 }] += 1
+        }
+    }
+    say("damaged first message: ${seen[0]} went on, ${seen[1]} refused; the last one: ${seen[2]} and ${seen[3]}; data: ${seen[4]} and ${seen[5]}")
+}
+
+/// Whether the server refused.
+fn early(move c: tls.TlsHandshake, move h: tls.ServerHandshake, stage: u64, mut r: std.rand.Rng, mut up: std.bytes.Bytes, mut down: std.bytes.Bytes) -> bool {
+    let c = match try c.step(mut down, mut up) {
+        .Ok(tls.Progress.NeedMore { hs }) => move hs
+        .Ok(tls.Progress.Established { session, .. }) => { session.abort(); let _ = h.abort(); return false }
+        .Err(_) => { let _ = h.abort(); return false }
+    }
+    if stage == 0 { up = harm(up, mut r) }
+    let h = match try h.step(mut up, mut down) {
+        .Ok(tls.ServerProgress.NeedMore { hs }) => move hs
+        .Ok(tls.ServerProgress.Established { session, .. }) => { session.abort(); let _ = c.abort(); return false }
+        .Err(_) => { let _ = c.abort(); return true }
+    }
+    if stage == 0 { let _ = c.abort(); let _ = h.abort(); return false }
+    match try c.step(mut down, mut up) {
+        .Ok(tls.Progress.NeedMore { hs }) => { let _ = hs.abort() }
+        .Ok(tls.Progress.Established { session, .. }) => session.abort()
+        .Err(_) => {}
+    }
+    up = harm(up, mut r)
+    match try h.step(mut up, mut down) {
+        .Ok(tls.ServerProgress.NeedMore { hs }) => { let _ = hs.abort(); false }
+        .Ok(tls.ServerProgress.Established { session, .. }) => { session.abort(); false }
+        .Err(_) => true
+    }
+}
+
+fn harm(b: std.bytes.Bytes, mut r: std.rand.Rng) -> std.bytes.Bytes {
+    let v = b.view_of().to_vec()
+    if v.is_empty() { return std.bytes.Bytes.new() }
+    for _ in 0..1 + r.below(4) {
+        let at = r.below(v.len())
+        match r.below(5) {
+            0 => { v[at] = (r.next() & 255).to_u8() }
+            1 => { v[at] = 0 }
+            2 => { v[at] = 255 }
+            3 => { v.truncate(at + 1) }
+            _ => { for _ in 0..r.below(40) { v.push((r.next() & 255).to_u8()) } }
+        }
+    }
+    std.bytes.Bytes.from_vec(move v)
+}

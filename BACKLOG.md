@@ -1122,9 +1122,10 @@ Before step 5, because everything should work before we test connections and spe
 - done when: `\du` works for every user, and scripts with these say the same as stock.
 
 ### S6-13e TLS
-- status: todo
+- status: doing
 - deps: S6-13
 - do: look at the choices first and write down the decision: Blood's own TLS, which isn't audited, a proxy in front that we document, or a library that is audited, for which Marrow would need FFI. Then certificates, `sslmode=require` and `verify-full`, and channel binding (`SCRAM-SHA-256-PLUS`).
+- decided (2026-12-30): Blood's own, off until there's a certificate (`plan.md`, "Decided without asking"). To mend in Blood first: it refuses a certificate file with text around the certificate, and one that is its own authority, and `openssl req -x509 -text`, as Postgres's manual has it, makes both.
 - done when: `psql`, psycopg and node-postgres connect with `sslmode=verify-full`, or `docs/server.md` shows a tested way with a proxy.
 
 ### S6-13b Who sees which rows and columns

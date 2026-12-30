@@ -18,7 +18,7 @@
 - **Like Postgres, not a copy of it** (the user's call, 2026-12-27). Drivers, ORMs and the usual tools must work without changes, answers must be right, and an error needs the right code. Beyond that, differ wherever it's simpler or faster: the words of an error, which of two mistakes comes first, odd corners nobody relies on. Never make common queries slower just to match. Differences that a user could notice go in the docs.
 - **Never a wrong answer:** unsupported SQL gets a clear Postgres-style error. No unsafe code in Marrow itself.
 - **One file is one database,** named like the file. A client that names no database asks for one named after its user, and is let in too, so that `psql` works without options. Any other name is refused, so nobody ends up in the wrong database.
-- **Safe defaults:** listens only on this computer until someone has a password, and `--listen` says where else. TLS goes in front, because Blood's own is unaudited.
+- **Safe defaults:** listens only on this computer until someone has a password, and `--listen` says where else. TLS is off until someone gives a certificate, and says that it's Blood's own and unaudited; whoever needs an audited one puts a proxy in front (see below).
 - **Text sorts as people expect** (the user's call, 2026-12-27): Unicode's own order by default, languages that differ from it on top, and `COLLATE "C"` for whoever wants bytes. It's built in, so an order never changes with the operating system. Until S6-8c is done, text sorts by its bytes.
 - **Changing case knows every letter** (decided 2026-12-27), as Postgres's built-in `C.UTF-8` does: `lower('É')` is `é` and `ILIKE` finds it. Blood's Unicode is 18 and Postgres 19's is 17, which only differ in letters that are new.
 - **Big sorts may use 10 GB of temporary files** (`temp_mb`, decided 2026-12-27). Postgres has no limit, but one bad query that fills the disk would stop everyone's commits.
@@ -67,6 +67,12 @@ The user wants to hear of each of these when it's made, and can change any of th
   - A `MERGE` or `UPDATE` that names no column of its table goes by the rules for `UPDATE` and `DELETE` alone, as in Postgres: it reads nothing, so what a `SELECT` shows doesn't count.
   - A query in a rule, a sequence, and `'name'::regclass` are refused in rules for now. The first comes with views, which keep a query's tables by number: by name, somebody could put another table in its place.
   - `marrow dump` writes the rules with the names of their roles, warns which users must be there first, and has them after the rows. A rule for the database's owner is written as `current_user`.
+- **TLS is Blood's own** (2026-12-30, S6-13e), off until someone gives a certificate. Before, the plan was a proxy in front only.
+  - Most people run a database without setting up a second program, and without TLS a password's hash and all data cross the network in the open. An unaudited TLS keeps out whoever only listens; that it withstands a skilled attacker is what nobody has checked. The server's start, `docs/server.md` and the notes say so.
+  - It needs no foreign code, and it does no I/O itself, so it fits the event loop. Measured with `spikes/tls`: 60 microseconds of server time for a login with a P-256 key, 1.8 ms with RSA-2048, 13 ms with RSA-4096, and 2.5 microseconds for 16 KB of data. 200,000 connections with damaged bytes ended none of the servers.
+  - It speaks only TLS 1.3. Older clients get a clear refusal. There are no client certificates (`cert` logins) and no session tickets.
+  - A proxy in front stays the answer for whoever needs audited TLS or TLS 1.2, and the docs show one that we tested. With it, Marrow sees every client as one from the proxy's computer, and channel binding can't work.
+  - AWS-LC, a library that is audited, isn't taken for now: Blood has a package for it (`tls.awslc`), but it's C code in the same process, which our rules don't allow, and as packaged it speaks only TLS 1.3 too. Our calls to TLS stay in one package, so that it can take its place.
 - **Nobody needs `VACUUM`,** it only gives back nearly empty pages, and `VACUUM FULL` is refused.
 - **One file is one database,** and other names are refused.
 - **Two rows with one key in a repeatable read** give `40001`, where Postgres shows both.
