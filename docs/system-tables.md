@@ -7,7 +7,8 @@ Tools find out what tables there are by asking Postgres's own tables: `pg_class`
 - About the database's own objects: `pg_class`, `pg_attribute`, `pg_index`, `pg_constraint`, `pg_attrdef`, `pg_sequence`, `pg_enum`, `pg_depend`, `pg_policy`, `pg_namespace`, `pg_database`, `pg_authid` and `pg_collation`.
 - The same in every database: `pg_proc`, `pg_am`, `pg_opclass` and others. They only list what Marrow has. `pg_type` has the enums and domains too, and the array of each.
 - Always empty, because Marrow has no such things yet: `pg_trigger`, `pg_inherits` and others.
-- The views `pg_tables`, `pg_indexes`, `pg_sequences`, `pg_roles`, `pg_user`, `pg_views`, `pg_policies`, `pg_stat_user_tables` and others, and those of `information_schema` that tools ask for: `tables`, `columns`, `table_constraints`, `key_column_usage`, `referential_constraints`, `views`, `view_column_usage`, `table_privileges`, `applicable_roles` and more. As in Postgres, those of `information_schema` show each user only what they own or have some right on, and a view's definition only to its owner. Those about things that Marrow doesn't have, such as triggers and routines, are there and empty.
+- The views `pg_tables`, `pg_indexes`, `pg_sequences`, `pg_roles`, `pg_user`, `pg_views`, `pg_policies`, `pg_stat_user_tables`, `pg_settings` and others, and those of `information_schema` that tools ask for: `tables`, `columns`, `table_constraints`, `key_column_usage`, `referential_constraints`, `views`, `view_column_usage`, `table_privileges`, `applicable_roles` and more. As in Postgres, those of `information_schema` show each user only what they own or have some right on, and a view's definition only to its owner. Those about things that Marrow doesn't have, such as triggers and routines, are there and empty.
+- Functions that give such rows: `pg_get_keywords()`, `pg_show_all_settings()`, `pg_available_extensions()` and `information_schema._pg_expandarray()`, which JDBC's driver uses to list a primary key.
 - Any other system table or view gets `0A000`.
 
 ## How it works
@@ -26,12 +27,14 @@ Tools find out what tables there are by asking Postgres's own tables: `pg_class`
 - `information_schema` gives its columns' plain types (`varchar`, `int4`, `name`), which is also what a client of Postgres is told, and not the domains `sql_identifier` and so on.
 - Numbers of objects differ. Those of Postgres's own tables, types and functions are the same.
 - Columns for things that Marrow doesn't have are 0, null or false: sizes in pages, toast tables and `relfrozenxid`. `reltuples` is -1, "not counted".
-- `regproc` and `pg_proc` know the functions that types are made of, such as `array_in`. Other functions, such as `now`, are `0A000` as a `regproc`.
+- `regproc` and `pg_proc` know the functions that types and casts are made of, such as `array_in`. Other functions, such as `now`, are `0A000` as a `regproc`.
 - The type of a table's or view's rows has the same number as the table itself (`pg_class.reltype` is `pg_class.oid`), where Postgres gives it one of its own. It has no array type: its `typarray` is 0, and an array of a table's rows is a `record[]`.
 - `adbin`, `conbin`, `indexprs`, `indpred`, `polqual` and `polwithcheck` hold the expression as SQL, and not Postgres's inner form. `pg_get_expr` gives the same text as in Postgres.
 - `pg_get_constraintdef(oid, true)` and `pg_get_indexdef(oid, 0, true)` give the same text as without `true`. Postgres leaves out some parentheses there.
 - `conpfeqop`, `conppeqop` and `conffeqop`, the operators that a foreign key compares with, are null, because there's no `pg_operator`. Postgres keeps foreign keys with triggers, and we don't, so `pg_trigger` has none, but `relhastriggers` is true for both tables as in Postgres.
-- `ctid`, `xmin` and the other hidden columns aren't there.
+- `ctid`, `xmin` and the other hidden columns aren't there, apart from `tableoid`, which queries can read. `pg_attribute` doesn't list any of them.
+- `pg_settings` lists only what Marrow knows. `source` is `session`, `client`, `user` or `default`, and there's no file to name.
+- `pg_cast` has the casts between types that Marrow has.
 - The size functions (`pg_table_size`, `pg_total_relation_size` and the others) count our pages. That's exact for small tables. For big ones they look at up to a few hundred pages and work out the rest, so the answer can be some percent off. A primary key's index has no size of its own, because the table is stored in its order. System tables have none either.
 - `relowner`, `nspowner`, `typowner` and `pg_auth_members` are real. So are `relacl`, `attacl`, `nspacl`, `typacl`, `datacl` and `pg_default_acl`, but their type is `text[]`, not `aclitem[]`, and there's no `aclexplode` yet. `has_table_privilege` and its like go by them, and are always true for a superuser.
 - `has_function_privilege` takes a function's number, not yet its signature as text.

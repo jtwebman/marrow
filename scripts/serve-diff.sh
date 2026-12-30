@@ -1,7 +1,8 @@
 #!/bin/bash
 # Asks `marrow serve` and stock Postgres 19 the same things over the network, and reports every difference.
-# First whole scripts through libpq, then pipelines of prepared queries, message by message, then COPY, then settings, then time limits, then LISTEN and NOTIFY.
-# Usage: scripts/serve-diff.sh [SEED [COUNT [scripts|pipelines|copies|settings|times|notices]]]
+# First whole scripts through libpq, then pipelines of prepared queries, message by message, then COPY, then settings, then time limits, then LISTEN and NOTIFY, then
+# the ways to write an interval.
+# Usage: scripts/serve-diff.sh [SEED [COUNT [scripts|pipelines|copies|settings|times|notices|spans]]]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 exec scripts/linux.sh bash -c '
@@ -33,6 +34,9 @@ exec scripts/linux.sh bash -c '
   fi
   if [ "$3" = all ] || [ "$3" = notices ]; then
     python3 scripts/notify_diff.py "$1" "$2" 5432 5433 || failed=1
+  fi
+  if [ "$3" = all ] || [ "$3" = spans ]; then
+    python3 scripts/span_diff.py "$1" "$2" 5432 5433 || failed=1
   fi
   kill -0 $server && [ $failed = 0 ] || { cat /tmp/serve.log; exit 1; }
 ' _ "${1:-1}" "${2:-1000}" "${3:-all}"

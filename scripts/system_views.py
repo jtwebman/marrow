@@ -17,7 +17,7 @@ COLUMNS = """with recursive t (of, typmod, base) as (select oid, -1, oid from pg
     select a.attname::text, format_type(t.base, case when a.atttypmod >= 0 then a.atttypmod else t.typmod end), a.attcollation
     from pg_attribute a join t on t.of = a.atttypid join pg_type b on b.oid = t.base and b.typtype <> 'd' where a.attrelid = %s::regclass and a.attnum > 0 order by a.attnum"""
 # Postgres's own roles and extensions, which Marrow doesn't have.
-OTHERS = {"pg_catalog.pg_available_extensions", "information_schema.enabled_roles", "pg_catalog.pg_roles"}
+OTHERS = {"pg_catalog.pg_available_extension_versions", "pg_catalog.pg_available_extensions", "information_schema.enabled_roles", "pg_catalog.pg_roles"}
 MORE = [
     """create table every (a smallint, b int, c bigint, d real, e float8, f numeric, g numeric(7), h numeric(9, 4), i numeric(3, -2), j varchar, k varchar(9), l char(4), m text, n name,
         o date, p time, q time(2), r timetz(1), s timestamp(0), t timestamptz, u interval, v interval(2), w interval day to second(3), x interval year, y bit(5), z varbit(7), aa varbit, ab bytea, ac bool,
