@@ -4,7 +4,7 @@ Small apps made with the libraries people use, run against stock Postgres 19 and
 
 ## What works
 
-Tested on 2026-12-29 with what became Marrow 0.2.0 a day later. A step counts when the program printed the same with both servers. Steps that read the tables, such as `prisma db pull`, print all that they read.
+Tested on 2026-12-30 with Marrow 0.2.0 (`a49a6122`). A step counts when the program printed the same with both servers. Steps that read the tables, such as `prisma db pull`, print all that they read.
 
 | | version | steps the same | what fails |
 |---|---|---|---|
