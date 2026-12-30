@@ -113,9 +113,45 @@ The user wants to hear of each of these when it's made, and can change any of th
   - The rows of a JSON document are checked as they're read, so a query that stops early (`LIMIT`) isn't told of a value that breaks a rule further on. Postgres reads all of them first.
   - `ALTER TABLE .. DROP COLUMN` of a `serial` column whose sequence a domain's default uses is refused (`0A000`) until the default is changed. The domain could be in any other table.
 - **`marrow schema` is a function in the database,** `marrow_schema()`, and the command only asks for it. So a file, a server and any driver tell the same, and an AI that's only connected through a driver can ask too.
+- **Marrow gets a real PL/pgSQL, which grows part by part** (2026-12-30, S6-14d). The agents decided this under the user's standing word to go on; the user has been told and hasn't said anything about it yet. The first part, `DO`, changes no file format, so it can still be taken back. Before a part that does, we stop.
+  - **Who meets it, as seen in our own runs.** Entity Framework Core sends a `DO` block before the first migration of every `dotnet ef database update` and `Migrate()`, with `IF`, `PERFORM` and a block with `EXCEPTION`. `migrations script --idempotent` puts every single change in a block of its own. Diesel's `diesel setup` makes two functions in every new project, one of them for a trigger that sets `updated_at`.
+  - **Who else, as far as we know:** people who write such triggers, audit tables and search columns in the raw SQL of their migrations. They're the first thing that stops an existing schema from moving to Marrow.
+  - **Not by knowing EF's blocks by their text.** In an idempotent script any SQL there is stands inside, so we'd have to run that anyway. It would break with EF's next version, and does nothing for Diesel or triggers.
+  - **One parser and one interpreter from the start, in four parts:** `DO`; `CREATE FUNCTION` in PL/pgSQL and SQL, called by itself; triggers; functions anywhere in a query. What a part doesn't have is `0A000` when the block or function is read, and not only when that line is reached.
+  - **`DO` runs its statements as a client would,** one after the other in one transaction, through the same `Client.step`. So locks, stops, rights, rules about rows and errors are those we have. A block with `EXCEPTION` is a savepoint, and an expression is a small query whose parameters are the variables, as in Postgres.
+  - **It's code from outside.** Variables, calls and the parsed text are counted before they're allocated (`53200`). Calls are kept in a list and not on the thread's stack, and past a fixed depth it's `54001`. Each step of the interpreter counts as work, so an endless loop gives others their turn, and ends with a cancel, `statement_timeout`, or at the latest `transaction_timeout`. A block can do what its user can do in SQL and no more: no files, network or programs.
+  - **What comes later is harder:** for triggers and functions in queries a statement must stop halfway, let another run, and go on. Foreign keys that cascade do that already after a row has changed (`pkg/run/bonds.blood`). Functions and triggers have to be stored, so the catalog's format goes up with the second part, which means a dump and load.
 - **Views** (S6-9, `docs/views.md`). A view keeps the words it was written with, and beside them the number of every table and type it reads. Postgres keeps only a tree of numbers and prints it back in its own layout, so authors lose their comments and formatting.
   - An object's name as a constant in a view, such as `'people'::regclass`, is refused until S6-9c. The name would silently mean another object after a rename.
   - Changing rows through a view is a task of its own (S6-9b) and gets an error until then.
+
+## To decide
+Written on 2026-12-30 for S6-14f, which waits for the user (`## Questions` in `BACKLOG.md`). Nothing of it is built. Where it says "seen", it's from our own runs; the rest is what we know of these tools and haven't run.
+
+### Several databases
+**Who meets it**
+- **Prisma's `migrate dev`** makes a shadow database and drops it again (seen). A second Marrow server does the job today (seen, `docs/compat.md`), but one has to know that.
+- **EF Core's `EnsureDeleted()`** is `DROP DATABASE` (seen).
+- **Test runs of Django and Rails (seen, a small app of each).** `manage.py test` connects to `postgres` and makes `test_app`; if it may not, it stops there. `bin/rails db:create` makes two, and after each new migration `bin/rails test` drops the test database and makes it again. On Postgres, a user who may not make databases is stopped at the same places. Django's tests pass today with a second Marrow whose file is `test_app.db`, and `--keepdb`. A developer meets this on the first day, so it stops more people than Prisma alone.
+- **Others,** such as Laravel, make one for each process that tests.
+
+**The choices**
+1. **All in one file (recommended).** Each database has a catalog tree of its own in the same file. Log, cache, history, memory limit and helper threads stay shared.
+   - **With one database nothing changes:** the same file, the same work, and still one file to copy. With several, a copy holds all of them, so a backup can't forget one. That's how a Postgres server works too.
+   - **`CREATE DATABASE`** is an ordinary transaction that writes a name and an empty catalog, and touches no other file. **`DROP DATABASE`** gives the pages back as `DROP SCHEMA .. CASCADE` does. Both are all or nothing after a crash. Neither runs in a transaction block (`25001`), as in Postgres.
+   - **The price:** one database can't be copied or deleted as a file, only dumped. After a `DROP` the file doesn't shrink, but its room is used again. A long reader in one keeps old rows for all.
+2. **A file for each,** beside the first one.
+   - Each can be copied alone, and a dropped one gives its room back to the disk.
+   - Each needs a log, a cache, a part of the memory and at least five threads of its own, and every event loop has to juggle several stores. `CREATE` and `DROP` have to be made safe against crashes with files. Users would live in one of the files, so a copy of another has owners that nobody knows. And whoever copies `app.db` doesn't notice that there was more.
+3. **None, and a second server where one is needed,** as now. It costs nothing and helps Prisma, but not tests in Django or Rails.
+
+**How the first would work**
+- **Connections:** the login picks the database, and it stays that for the session. Every event loop serves every database, and an idle connection takes 4 bytes more. Kept plans, advisory locks and `NOTIFY` go by database too. `DROP` is `55006` while somebody is connected; `WITH (FORCE)` ends them with `57P01`.
+- **Names:** any database that isn't there is `3D000`, as today. A client that names none goes on getting the first one. Tools that make databases first connect to `postgres` (`diesel` does, seen), so an empty one of that name would always be there, and cost nothing.
+- **Users belong to the file,** as they belong to the server in Postgres, with one password for all. Tables, schemas and rights belong to a database, and `CONNECT` and `CREATEDB`, which we keep already, begin to matter. `DROP ROLE` looks in all of them.
+- **`TEMPLATE`** other than an empty one is `0A000` at first.
+- **It changes a decision:** "One file is one database" becomes "one file holds everything, and most hold one database". The library and the shell open the first one unless told otherwise.
+- **Costs:** middling. The catalog's root is named in 14 places in 7 files, and numbers of tables are never used twice in a file, so storage hardly changes. The catalog's format goes up. The work is in tests: that nothing of one database shows in another.
 
 ## Where it runs
 - **Linux on Intel/AMD and ARM, macOS on ARM, Windows on Intel/AMD.** Linux is where speed and durability are judged.
@@ -207,7 +243,7 @@ Each step starts before the next is needed, and ends by itself once there's room
 ## Not in the first version
 Automatic restart, crash reports, blocking queries that crash it, and keeping one crash to one query (waiting on [Blood issue 3113](https://github.com/anomalyco/blood/issues/3113)).
 
-Replication, extensions, PL/pgSQL, several programs opening one file at once, and matching Postgres's query plans.
+Replication, extensions, several programs opening one file at once, and matching Postgres's query plans.
 
 ## Main risks
 - History can still grow large within the time limit on a very busy database, or if someone turns the limit off. We'll show which session is holding it.
