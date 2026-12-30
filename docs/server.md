@@ -137,6 +137,8 @@ Forgetting a check should be a refusal and not a hole, so there are few places t
 
 `--memory` is for everything: pages, sessions, queries and messages. What doesn't fit fails with `53200` for that client only.
 
+- **A client that's connected takes about 1 KB of it,** and 28 KB more while its transaction is open, plus what that does. Without room for them it gets `53200`.
+- **Linux shows more than `--memory`,** because it also counts the parts of the program's own file that are in memory, about 12 MB. It drops those when it needs room.
 - **Give it less than the computer or container has.** Marrow doesn't check that yet. On Linux the system ends the whole process when memory runs out, at the start or later: it's gone without a message from us, with exit code 137 (`Killed` in a shell, `OOMKilled` in Docker). What was committed is still there afterwards.
 - **Set two variables on Linux,** or the process can take more than that:
 

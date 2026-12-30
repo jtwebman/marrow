@@ -1,0 +1,177 @@
+/// What connections take, and that they ask for it first.
+namespace marrow
+
+fn must_do(mut c: Connection, script: str) needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } {
+    if (try c.run(script)) is .Err(e) { std.test.fail_msg("${e.code} ${e.message}: $script") }
+}
+
+fn close_all(move all: Vec<Connection>) needs { std.sys.Fs, std.sys.Clock } { std.Vec.drain_with(move all) { move c => c.close() } }
+
+/// The first one to leave also tidies up after making the database.
+fn used_when_nobody_is_there(db: Db) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    let c = db.connect()?
+    c.close()
+    db.memory_used()
+}
+
+/// Whether there are rows.
+fn begin_query(mut c: Connection, query: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    c.start(query, [])?
+    c.fetch()?
+}
+
+/// Opens connections until there's no memory for another, and gives them with what the last one was told.
+fn open_all(db: Db) -> (Vec<Connection>, str) from { db } {
+    let all = Vec.new_linear<Connection>()
+    loop {
+        match try db.connect() {
+            .Ok(c) => all.push_linear(move c)
+            .Err(e) => return (move all, e.code.clone())
+        }
+    }
+}
+
+test "opening and closing 10,000 connections leaves nothing taken" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = open("app.db", Options { memory_mb: 13, most_connections: 2 })?
+        defer db.close()
+        let before = used_when_nobody_is_there(db)?
+        for _ in 0u64..10_000 {
+            let c = db.connect()?
+            c.close()
+        }
+        std.test.assert_eq("bytes, and $before before", db.memory_used(), before)
+    }
+}
+
+fn leave_in_the_middle(mb: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { expr.Error } {
+    let db = open("app$mb.db", Options { memory_mb: mb, most_connections: 2 })?
+    defer db.close()
+    let used: Vec<u64> = []
+    for i in 0u64..400 {
+        let c = db.connect()?
+        if i == 0 { must_do(mut c, "create table t (id int primary key, v text); insert into t select i, repeat('x', 300) from generate_series(1, 100) i") }
+        must_do(mut c, "begin; insert into t values (${1000 + i}, 'y'); select id from t where id < 50 for update; lock table t in row share mode; select pg_advisory_xact_lock($i); savepoint a; update t set v = 'z' where id = 60")
+        let got = try begin_query(mut c, "select a.id, b.v from t a, t b")
+        c.close()
+        assert got is .Ok(true)
+        if i % 100 == 99 {
+            let last = db.connect()?
+            // A transaction that was undone is forgotten once the log is flushed.
+            must_do(mut last, "insert into t values (${5000 + i}, 'last')")
+            must_do(mut last, "delete from t where id = ${5000 + i}")
+            must_do(mut last, "vacuum")
+            last.close()
+            used.push(db.memory_used())
+        }
+    }
+    std.test.assert_eq("bytes after each hundred with $mb MB: $used", used[3] <= used[0], true)
+}
+
+test "a connection that's closed in the middle of a transaction gives everything back" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        // With the least there may be, nobody gets what only saves work.
+        for mb in [13u64, 64] { leave_in_the_middle(mb)? }
+    }
+}
+
+test "without memory for another connection it's refused, and nothing is lost" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = open("app.db", Options { memory_mb: 13, most_connections: 200 })?
+        defer db.close()
+        let before = used_when_nobody_is_there(db)?
+        let (all, code) = open_all(db)
+        let n = all.len_linear()
+        std.test.assert_eq("$n connections", n >= 6, true)
+        std.test.assert_eq("they fit", db.memory_used() <= 13 << 20, true)
+        std.test.assert_eq("the next", code, "53200")
+        // If a refused one kept its place, these would soon get 53300.
+        for _ in 0u64..1000 {
+            match try db.connect() {
+                .Ok(c) => {
+                    c.close()
+                    std.test.fail_msg("there was room after all")
+                }
+                .Err(e) => std.test.assert_eq("again", e.code, "53200")
+            }
+        }
+        close_all(move all)
+        std.test.assert_eq("bytes", db.memory_used(), before)
+        let (again, _) = open_all(db)
+        std.test.assert_eq("as many as before", again.len_linear(), n)
+        close_all(move again)
+    }
+}
+
+/// Rows, records and old versions as big as they get, in a tree with more branches than a worker keeps.
+fn work_hard(mut c: Connection, rows: u64) needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } {
+    must_do(mut c, "create table t (id int primary key, v text, w text); create index on t (v collate \"C\"); create index on t (md5(w))")
+    for i in 0..rows / 100 { must_do(mut c, "insert into t select i, repeat(chr(65 + i % 26), i % 900) || i, repeat('y', 200) || i from generate_series(${i * 100 + 1}, ${i * 100 + 100}) i") }
+    must_do(mut c, "update t set v = 'x' || v where id % 3 = 0; update t set w = repeat('z', 1900) where id % 5 > 0; delete from t where id % 7 = 0")
+    must_do(mut c, "begin; update t set w = repeat('q', 9000) where id % 5 = 1; update t set v = repeat(md5(id::text), 30) where id % 5 = 0; rollback")
+    must_do(mut c, "select count(*) from t where v > 'M'")
+}
+
+test "a worker never takes more than its connection paid for it" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        for mb in [13u64, 64] {
+            let db = open("app$mb.db", Options { memory_mb: mb })?
+            defer db.close()
+            let c = db.connect()?
+            defer c.close()
+            work_hard(mut c, 4000)
+            let paid = c.room - (cost_of_connection(8192) - store.Worker.cost(8192, FEW_BRANCHES))
+            std.test.assert_eq("with $mb MB it takes ${c.worker.weight()} of $paid", c.worker.weight() <= paid, true)
+        }
+    }
+}
+
+test "making a connection takes no more than it asks for" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = open("app.db", Options {})?
+        defer db.close()
+        let (used, had) = (db.memory_used(), std.perf.heap_bytes())
+        let c = db.connect()?
+        defer c.close()
+        let (paid, took) = (db.memory_used() - used, std.perf.heap_bytes() - had + std.mem.size_of<Connection>())
+        std.test.assert_eq("it took $took and paid $paid", took <= paid, true)
+    }
+}
+
+test "with the usual options every connection can have a transaction and a query at the same time" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let options = Options {}
+        let db = open("app.db", options)?
+        defer db.close()
+        let first = db.connect()?
+        must_do(mut first, "create table t (id int primary key, v text); insert into t select i, repeat('x', 100) from generate_series(1, 1000) i")
+        first.close()
+        let all = Vec.new_linear<Connection>()
+        for i in 0..options.most_connections {
+            let .Ok(c) = try db.connect() else { break }
+            must_do(mut c, "begin; insert into t values (${10_000 + i}, 'y'); update t set v = 'z' where id = ${i + 1}")
+            let got = try begin_query(mut c, "select a.id, b.v from t a join t b on b.id = 1001 - a.id where a.v > 'a'")
+            all.push_linear(move c)
+            std.test.assert_eq("connection $i, ${db.memory_used()}: ${if got is .Err(e) { e.message.clone() } else { "" }}", if got is .Err(e) { e.message.clone() } else { "" }, "")
+        }
+        std.test.assert_eq("connections", all.len_linear(), options.most_connections)
+        std.test.assert_eq("they fit", db.memory_used() <= options.memory_mb << 20, true)
+        std.Vec.drain_with(move all) { move c =>
+            let more = try c.fetch()
+            c.close()
+            assert more is .Ok(true)
+        }
+    }
+}
+
+test "a connection works with as little memory as a database may have" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = open("app.db", Options { memory_mb: store.least_memory(8192) })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        work_hard(mut c, 1000)
+        let sorted = c.query("select a.id from t a join t b using (id) order by a.v desc, a.id", [])?
+        std.test.assert_eq("rows", sorted.rows.len(), 858)
+    }
+}

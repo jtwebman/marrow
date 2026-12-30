@@ -28,9 +28,11 @@ pub linear struct Connection {
     writer: Vec<copy.Writer>
     /// What it was granted for data that it holds.
     paid: u64
-    /// The same for `plans`, and for the running statement's parameters.
+    /// The same for itself, for `plans`, for the running statement's parameters, and for its rows beyond `LEAST_ROWS`.
+    room: u64
     kept: u64
     given: u64
+    rows_room: u64
     /// The enums of all rows that it gave, so that `show` still knows them after another statement, and what they take.
     seen: Vec<types.EnumType>
     seen_paid: u64
@@ -60,31 +62,88 @@ priv fn take_slot(mut taken: Vec<bool>) -> Option<u64> {
     .None
 }
 
+/// How many branches of indexes and tables its worker may keep copies of, and with how many it gets by if memory is short.
+priv const BRANCHES: u64 = 16
+priv const FEW_BRANCHES: u64 = 1
+
+priv const PLAN_SETS: u64 = 2
+
+/// What a connection takes before anything runs. It's asked for before there is one.
+fn cost_of_connection(page_size: u64) -> u64 {
+    session.Talk.cost() + std.mem.size_of<Connection>() - std.mem.size_of<session.Talk>() + store.Worker.cost(page_size, FEW_BRANCHES) + run.Batch.cost(LEAST_ROWS)
+}
+
+/// How many bytes of rows it gets at a time if there's no memory for more.
+priv const LEAST_ROWS: u64 = 2 << 10
+
+/// Rows come in big batches if there's memory for them.
+fn Connection.make_room_for_rows(mut c: Connection) {
+    if c.rows_room > 0 { return }
+    let more = run.Batch.full_cost() - run.Batch.cost(LEAST_ROWS)
+    if !c.db.house.store.take_memory(more, .Spare) { return }
+    c.rows_room = more
+    c.batch = run.Batch.new()
+}
+
+/// Nobody looks at its rows any more.
+fn Connection.drop_rows(mut c: Connection) {
+    c.batch.clear(c.db.house.store)
+    if c.rows_room == 0 { return }
+    c.batch = few_rows()
+    c.db.house.store.give_memory(std.mem.replace(mut c.rows_room, 0))
+}
+
+priv fn few_rows() -> run.Batch { run.Batch.of(run.ENOUGH_ROWS, LEAST_ROWS) }
+
+/// Fails with `53300` past `most_connections`, and with `53200` if there's no memory for another.
 pub fn Db.connect(db: Db) -> Connection from { db } fails { expr.Error } {
     let .Some(slot) = db.taken.with({ mut t => take_slot(mut t) }) else { fail session.refused("53300", "too many connections: the limit is ${db.options.most_connections}") }
+    let (s, page_size): (view store.Store, u64) = (db.house.store, db.house.store.page_size())
+    let room = cost_of_connection(page_size)
+    if !s.take_shared(room) {
+        db.leave_slot(slot)
+        fail expr.Error { hint: "Close connections that aren't needed, or open the database with more memory.", ..expr.out_of_memory() }
+    }
     let who = db.house.session(db.house.owner_name(), "marrow", slot.to_u32() + 1)
-    let talk = session.Talk.new(desk.Who { at: 0, id: slot }, who, (db.options.memory_mb << 20) / 4)?
-    let limit = db.house.store.shares().limit
-    let kept: u64 = std.num.clamp(limit / 256, 32 << 10, 1 << 20)
-    if !db.house.store.take_memory(kept, .Elastic) { kept = 0 }
+    let talk = session.Talk.new(desk.Who { at: 0, id: slot }, who, (db.options.memory_mb << 20) / 4) catch {
+        e => {
+            s.give_shared(room)
+            db.leave_slot(slot)
+            fail e
+        }
+    }
+    // It works without these too, only slower.
+    let (sets, kept): (u64, u64) = (PLAN_SETS, run.Plans.room(PLAN_SETS) + std.num.clamp(s.shares().limit / 256, 32 << 10, 1 << 20))
+    if !s.take_memory(kept, .Spare) {
+        sets = 0
+        kept = 0
+    }
+    let (branches, more) = (BRANCHES, store.Worker.cost(page_size, BRANCHES) - store.Worker.cost(page_size, FEW_BRANCHES))
+    if s.take_memory(more, .Spare) { room += more } else { branches = FEW_BRANCHES }
     Connection {
-        db, slot, talk, worker: store.Worker.new(db.house.store.page_size(), 16), plans: run.Plans.new(2, db.house.seed, kept)
-        hands: Hands.new(), owes: false, batch: run.Batch.new(), tag: "", moving: .Nothing, writer: [], paid: 0, kept, given: 0, seen: [], seen_paid: 0, news: std.VecDeque.new<store.Notice>()
+        db, slot, talk, worker: store.Worker.new(page_size, branches), plans: run.Plans.new(sets, db.house.seed, kept.saturating_sub(run.Plans.room(sets)))
+        hands: Hands.new(), owes: false, batch: few_rows(), tag: "", moving: .Nothing, writer: [], paid: 0, room, kept, given: 0, rows_room: 0, seen: [], seen_paid: 0, news: std.VecDeque.new<store.Notice>()
     }
 }
+
+priv fn Db.leave_slot(db: Db, slot: u64) { db.taken.with { mut all => all[slot] = false } }
+
+/// How many bytes of `memory_mb` are taken now, or set aside.
+pub fn Db.memory_used(db: Db) -> u64 { db.house.store.memory_used() }
 
 /// Rolls back what isn't committed.
 pub fn Connection.close(move c: Connection) needs { std.sys.Fs, std.sys.Clock } {
     c.leave()
-    let Connection { db, slot, .. } = move c
-    db.taken.with { mut all => all[slot] = false }
+    let Connection { db, slot, room, .. } = move c
+    db.house.store.give_shared(room)
+    db.leave_slot(slot)
 }
 
 fn Connection.leave(mut c: Connection) needs { std.sys.Fs, std.sys.Clock } {
     c.talk.leave(c.db.house)
     c.finish()
     c.forget_copy()
-    c.batch.clear(c.db.house.store)
+    c.drop_rows()
     c.talk.let_go(c.db.house, c.db.bells)
     c.talk.free(c.db.house)
     c.db.house.store.give_memory(std.mem.replace(mut c.kept, 0) + std.mem.replace(mut c.seen_paid, 0))
@@ -182,6 +241,8 @@ fn Connection.collect(mut c: Connection) -> Rows needs { std.sys.Fs, std.sys.Clo
 fn Connection.ask(mut c: Connection, query: str, known: [Option<types.Type>]) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
     c.cancel()
     c.forget_copy()
+    c.drop_rows()
+    c.make_room_for_rows()
     c.tag = ""
     let all = c.talk.ask(c.db.house, mut c.plans, query, known)
     if c.talk.is_busy() { c.fail_now()? }
@@ -308,10 +369,14 @@ pub fn Connection.start(mut c: Connection, query: str, params: [types.Value]) ne
 
 /// Gets the next rows, for `row`. False once there are none left.
 pub fn Connection.fetch(mut c: Connection) -> bool needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    if !c.talk.is_busy() {
+        c.drop_rows()
+        return false
+    }
     c.batch.clear(c.db.house.store)
-    if !c.talk.is_busy() { return false }
     if !(c.moving is .Nothing) { fail session.refused("55000", "a COPY is running, which gives no rows") }
     let _ = c.go()?
+    c.batch.count_beyond(c.db.house.store, run.Batch.cost(LEAST_ROWS) + c.rows_room)
     if c.batch.rows > 0 { c.remember_enums()? }
     c.batch.rows > 0
 }

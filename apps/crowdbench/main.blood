@@ -1,0 +1,91 @@
+/// Connections of the library, each with an open transaction, until there's no memory for another.
+namespace crowdbench
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let a = std.os.args()
+    let mb: Option<u64> = if a.len() == 2 { try std.num.parse_u64(a[1]) } else { .None }
+    let .Some(budget) = mb else {
+        std.sys.Stdio.write_out("usage: crowdbench FOLDER MEMORY_MB\n")?
+        return 1
+    }
+    match try crowd("${a[0]}/crowd$budget.db", budget) {
+        .Ok(got) => {
+            std.sys.Stdio.write_out("${got.connections} connections with $budget MB took ${got.most} KB, then ${got.why}\n")?
+            std.sys.Stdio.write_out("each of the second half took ${got.each / 1024} KB and paid for ${got.paid / 1024}\n")?
+            // A few connections say little about each: memory is taken in big pieces.
+            let is_honest = got.each <= got.paid || got.connections < 64
+            if got.most <= budget * 1024 && is_honest && got.connections > 1 && got.why.starts_with("53200") { return 0 }
+            std.sys.Stdio.write_out("FAILED: they should take less, pay for it, and be refused for want of memory\n")?
+        }
+        .Err(e) => std.sys.Stdio.write_out("FAILED: ${e.code} ${e.message}\n")?
+    }
+    1
+}
+
+/// What the process has now, in KB, without the pages of the program's own file, which Linux drops when it needs room.
+/// Only Linux says.
+priv fn own() -> u64 needs { std.sys.Fs } {
+    let got: Option<str> = try std.sys.Fs.read_text("/proc/self/status")
+    let .Some(text) = got else { return 0 }
+    for line in text.lines() {
+        if !line.starts_with("RssAnon:") { continue }
+        let n: Option<u64> = try std.num.parse_u64(line[8..].trim().replace(" kB", ""))
+        return n ?? 0
+    }
+    0
+}
+
+priv const MOST: u64 = 10_000
+
+/// Everything that a connection does keeps memory for as long as its transaction is open.
+priv fn settle_in(mut c: marrow.Connection, i: u64) needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    let _ = c.run("begin; insert into t values (${1_000_000 + i}, repeat('y', 400))")?
+    let _ = c.run("select id from t where id = ${2 + i} for update; select id from t where id = 1 for key share")?
+    let _ = c.run("lock table t in row share mode; select pg_advisory_xact_lock($i); savepoint a")?
+    let _ = c.query("select a.id, b.v from t a join t b on b.id = a.id + 1 where a.id < 50 order by a.v", [])?
+    c.start("select id, v from t", [])?
+    let _ = c.fetch()?
+}
+
+/// What they took at most in KB, and what each of the second half took and paid for in bytes.
+struct Got { connections: u64, most: u64, each: u64, paid: u64, why: str }
+
+/// More rows than fit in memory, so that all of that is really in use.
+priv fn fill(mut c: marrow.Connection, mb: u64) needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    let _ = c.run("create table t (id int primary key, v text)")?
+    for i in 0..3 * mb { let _ = c.run("insert into t select i, repeat('x', 400) from generate_series(${i * 1000 + 1}, ${(i + 1) * 1000}) i")? }
+}
+
+fn crowd(path: str, mb: u64) -> Got needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { expr.Error } {
+    let db = marrow.open(path, marrow.Options { memory_mb: mb, most_connections: MOST })?
+    defer db.close()
+    let first = db.connect()?
+    let made = try fill(mut first, mb)
+    first.close()
+    made?
+    let (all, most) = (Vec.new_linear<marrow.Connection>(), own())
+    let why = "$MOST are enough"
+    let seen: Vec<(u64, u64)> = []
+    while all.len_linear() < MOST {
+        let c = match try db.connect() {
+            .Ok(x) => move x
+            .Err(e) => {
+                why = "${e.code} ${e.message}"
+                break
+            }
+        }
+        let got = try settle_in(mut c, all.len_linear())
+        all.push_linear(move c)
+        most = std.num.max(most, own())
+        seen.push((own() * 1024, db.memory_used()))
+        if got is .Err(e) {
+            why = "${e.code} ${e.message}"
+            break
+        }
+    }
+    let n = all.len_linear()
+    std.Vec.drain_with(move all) { move c => c.close() }
+    if seen.len() < 2 { return Got { connections: n, most, each: 0, paid: 0, why } }
+    let (from, to, many) = (seen[seen.len() / 2 - 1], seen[seen.len() - 1], seen.len() - seen.len() / 2)
+    Got { connections: n, most, each: to.0.saturating_sub(from.0) / many, paid: to.1.saturating_sub(from.1) / many, why }
+}
