@@ -86,6 +86,10 @@ pub struct Taken {
     priv bytes: std.sync.Atomic<u64>
     /// Given back since the allocator was last told to let go of what's free. It may still have all of that.
     priv loose: std.sync.Atomic<u64>
+    /// What's taken only to be faster, and is given back soon after others need it.
+    priv spare: std.sync.Atomic<u64>
+    /// What statements took to start with.
+    priv at_work: std.sync.Atomic<u64>
     /// What the lists of pages and slots take. They grow with the database.
     priv lists: std.sync.Atomic<u64>
     /// How many of `bytes` hold messages on their way.
@@ -98,7 +102,7 @@ pub struct Taken {
 pub fn Taken.new(shares: Shares) -> Taken {
     let tabs: Vec<Tab> = []
     for _ in 0..MOST_TURNS { tabs.push(Tab.new()) }
-    Taken { shares, bytes: std.sync.Atomic.new<u64>(0), loose: std.sync.Atomic.new<u64>(0), lists: std.sync.Atomic.new<u64>(0), buffers: std.sync.Atomic.new<u64>(0), tabs, places: std.sync.Atomic.new<u64>(0) }
+    Taken { shares, bytes: std.sync.Atomic.new<u64>(0), loose: std.sync.Atomic.new<u64>(0), spare: std.sync.Atomic.new<u64>(0), at_work: std.sync.Atomic.new<u64>(0), lists: std.sync.Atomic.new<u64>(0), buffers: std.sync.Atomic.new<u64>(0), tabs, places: std.sync.Atomic.new<u64>(0) }
 }
 
 pub fn Store.shares(s: Store) -> Shares { s.taken.shares }
@@ -136,15 +140,41 @@ priv fn Store.fits_beside(s: Store, asked: u64, bytes: u64, need: Need, all: u64
     let spare = std.num.max(need.spares(free), std.num.min(all.saturating_mul(4), free / 10))
     // Messages have the last sixteenth to themselves, so up to there they take nothing from queries.
     let counts = used - std.num.min(s.taken.buffers.load(.Acquire), std.num.min(last, used))
-    counts <= ordinary - spare && bytes <= ordinary - spare - counts
+    let most = ordinary - spare + (if need.can_wait() { 0 } else { std.num.min(s.taken.spare.load(.Acquire), last) })
+    counts <= most && bytes <= most - counts
 }
 
-/// Whether another transaction may begin.
-pub fn Store.has_room(s: Store) -> bool { s.fits(TXN_COST, .Ordinary) }
+/// Whether it only makes something faster. Whatever can't be done without may have the last sixteenth too, for as long as
+/// it takes to get back what others have to spare.
+priv fn Need.can_wait(n: Need) -> bool { n is .Spare | .Elastic }
+
+/// Whether whoever stopped with `.OverBudget` may go on, or with `.Short` if it `can_wait`.
+pub fn Store.has_room(s: Store, room: u64, can_wait: bool) -> bool { s.fits(room, if can_wait { .Modest } else { .Ordinary }) }
 
 pub fn Store.has_room_for_lock(s: Store, need: Need) -> bool { s.fits(LOCK_COST, need) }
 
 fn Store.has_room_to_keep(s: Store, need: Need) -> bool { s.fits(KEEP_COST, need) }
+
+/// Takes memory for what only makes something faster. Whoever has some must give it back once memory `is_tight`.
+pub fn Store.take_spare(s: Store, bytes: u64, need: Need) -> bool requires need is .Spare | .Elastic {
+    if !s.take(bytes, need, 0) { return false }
+    let _ = s.taken.spare.fetch_add(bytes, .AcqRel)
+    true
+}
+
+pub fn Store.give_spare(s: Store, bytes: u64) {
+    let _ = s.taken.spare.fetch_sub(bytes, .AcqRel)
+    s.give_shared(bytes)
+}
+
+/// Whether little is left, and someone has memory to spare.
+pub fn Store.is_tight(s: Store) -> bool {
+    if s.taken.spare.load(.Acquire) == 0 { return false }
+    let asked = s.taken.bytes.load(.Acquire)
+    let shares = s.taken.shares
+    let ordinary = shares.limit - shares.limit / 16
+    s.memory_beside(asked) > ordinary - (ordinary - std.num.min(shares.fixed, ordinary)) / 8
+}
 
 /// Asks for memory before it's allocated. If the answer is yes, `give_memory` the same number back later. If it's no,
 /// spill something or fail with `53200`.
@@ -154,6 +184,22 @@ pub fn Store.take_memory(s: Store, bytes: u64, need: Need) -> bool {
     s.on_tab(bytes)
     true
 }
+
+/// The same for what a statement can't do anything without. That isn't greed, so it's on nobody's tab. `give_started` it back.
+/// One that can wait leaves some for what it needs later, and for those already at work, or they would have to give up halfway.
+pub fn Store.take_to_start(s: Store, bytes: u64, can_wait: bool) -> bool {
+    if !s.take(bytes, if can_wait { .Modest } else { .Ordinary }, 0) { return false }
+    let _ = s.taken.at_work.fetch_add(bytes, .AcqRel)
+    true
+}
+
+pub fn Store.give_started(s: Store, bytes: u64) {
+    let _ = s.taken.at_work.fetch_sub(bytes, .AcqRel)
+    s.give_shared(bytes)
+}
+
+/// Whether any statement has started and isn't over, so that whoever needs memory may wait for it.
+pub fn Store.is_at_work(s: Store) -> bool { s.taken.at_work.load(.Acquire) > 0 }
 
 /// The same for what no single client has. `give_shared` it back.
 pub fn Store.take_shared(s: Store, bytes: u64) -> bool { s.take(bytes, .Ordinary, 0) }
@@ -218,13 +264,20 @@ pub fn Taken.count_lists(t: Taken, slots: u64) { t.lists.store(slots + slots / 2
 /// Gives a transaction its number, before its first change.
 pub fn Store.begin(s: Store, mut t: Txn, need: Need) fails { Stop } {
     if t.id != 0 { return }
-    if !s.fits(TXN_COST, need) { fail .OverBudget }
+    if !s.fits(TXN_COST, need) { fail .OverBudget { room: TXN_COST } }
     t.id = s.txns.begin()
 }
 
-/// Cuts off the oldest snapshots if they're why ended transactions still take memory. Returns whether that may help:
-/// if so, `clean` again. Otherwise the memory went elsewhere.
-pub fn Store.cut_oldest(s: Store) -> bool {
+/// Cuts off the oldest snapshots if there would be `room` without the ended transactions that are kept for snapshots.
+/// Returns whether that may help: if so, `clean` again. Otherwise the memory went elsewhere, and readers are left alone.
+pub fn Store.cut_oldest(s: Store, room: u64) -> bool {
     let oldest = s.oldest_seen()
-    s.txns.is_kept_by(oldest) && s.snapshots.cut_before(oldest + 1) > 0
+    let kept = s.txns.kept_by(oldest) * TXN_COST
+    kept > 0 && s.fits_without(kept, room) && s.snapshots.cut_before(oldest + 1) > 0
+}
+
+/// Whether there would be room for `bytes` if `gone` of what's used weren't.
+priv fn Store.fits_without(s: Store, gone: u64, bytes: u64) -> bool {
+    let asked = s.taken.bytes.load(.Acquire)
+    s.fits_beside(asked.saturating_sub(gone), bytes.saturating_sub(gone.saturating_sub(asked)), .Ordinary, 0)
 }

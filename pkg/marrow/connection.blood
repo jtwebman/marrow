@@ -16,8 +16,6 @@ pub linear struct Connection {
     /// Its place among the connections.
     slot: u64
     talk: session.Talk
-    worker: store.Worker
-    plans: run.Plans
     hands: Hands
     /// It did some of others' work, and there may be more to it.
     owes: bool
@@ -28,9 +26,8 @@ pub linear struct Connection {
     writer: Vec<copy.Writer>
     /// What it was granted for data that it holds.
     paid: u64
-    /// The same for itself, for `plans`, for the running statement's parameters, and for its rows beyond `LEAST_ROWS`.
+    /// The same for itself, for the running statement's parameters, and for its rows beyond `LEAST_ROWS`.
     room: u64
-    kept: u64
     given: u64
     rows_room: u64
     /// The enums of all rows that it gave, so that `show` still knows them after another statement, and what they take.
@@ -61,12 +58,6 @@ priv fn take_slot(mut taken: Vec<bool>) -> Option<u64> {
     }
     .None
 }
-
-/// How many branches of indexes and tables its worker may keep copies of, and with how many it gets by if memory is short.
-priv const BRANCHES: u64 = 16
-priv const FEW_BRANCHES: u64 = 1
-
-priv const PLAN_SETS: u64 = 2
 
 /// What a connection takes before anything runs. It's asked for before there is one.
 fn cost_of_connection(page_size: u64) -> u64 {
@@ -100,7 +91,12 @@ pub fn Db.connect(db: Db) -> Connection from { db } fails { expr.Error } {
     let .Some(slot) = db.taken.with({ mut t => take_slot(mut t) }) else { fail session.refused("53300", "too many connections: the limit is ${db.options.most_connections}") }
     let (s, page_size): (view store.Store, u64) = (db.house.store, db.house.store.page_size())
     let room = cost_of_connection(page_size)
-    if !s.take_shared(room) {
+    let is_paid = s.take_shared(room)
+    if !is_paid {
+        db.strip_all()
+        is_paid = s.take_shared(room)
+    }
+    if !is_paid {
         db.leave_slot(slot)
         fail expr.Error { hint: "Close connections that aren't needed, or open the database with more memory.", ..expr.out_of_memory() }
     }
@@ -112,17 +108,9 @@ pub fn Db.connect(db: Db) -> Connection from { db } fails { expr.Error } {
             fail e
         }
     }
-    // It works without these too, only slower.
-    let (sets, kept): (u64, u64) = (PLAN_SETS, run.Plans.room(PLAN_SETS) + std.num.clamp(s.shares().limit / 256, 32 << 10, 1 << 20))
-    if !s.take_memory(kept, .Spare) {
-        sets = 0
-        kept = 0
-    }
-    let (branches, more) = (BRANCHES, store.Worker.cost(page_size, BRANCHES) - store.Worker.cost(page_size, FEW_BRANCHES))
-    if s.take_memory(more, .Spare) { room += more } else { branches = FEW_BRANCHES }
+    db.put_kit(slot, [Kit.new(db.house)])
     Connection {
-        db, slot, talk, worker: store.Worker.new(page_size, branches), plans: run.Plans.new(sets, db.house.seed, kept.saturating_sub(run.Plans.room(sets)))
-        hands: Hands.new(), owes: false, batch: few_rows(), tag: "", moving: .Nothing, writer: [], paid: 0, room, kept, given: 0, rows_room: 0, seen: [], seen_paid: 0, news: std.VecDeque.new<store.Notice>()
+        db, slot, talk, hands: Hands.new(), owes: false, batch: few_rows(), tag: "", moving: .Nothing, writer: [], paid: 0, room, given: 0, rows_room: 0, seen: [], seen_paid: 0, news: std.VecDeque.new<store.Notice>()
     }
 }
 
@@ -146,7 +134,9 @@ fn Connection.leave(mut c: Connection) needs { std.sys.Fs, std.sys.Clock } {
     c.drop_rows()
     c.talk.let_go(c.db.house, c.db.bells)
     c.talk.free(c.db.house)
-    c.db.house.store.give_memory(std.mem.replace(mut c.kept, 0) + std.mem.replace(mut c.seen_paid, 0))
+    let kit = c.db.take_kit(c.slot)
+    if kit.len() > 0 { kit[0].strip(c.db.house.store) }
+    c.db.house.store.give_memory(std.mem.replace(mut c.seen_paid, 0))
 }
 
 pub fn Connection.state(c: Connection) -> run.State { c.talk.client.state() }
@@ -244,7 +234,10 @@ fn Connection.ask(mut c: Connection, query: str, known: [Option<types.Type>]) ->
     c.drop_rows()
     c.make_room_for_rows()
     c.tag = ""
-    let all = c.talk.ask(c.db.house, mut c.plans, query, known)
+    let kit = c.db.take_kit(c.slot)
+    kit[0].fill(c.db.house.store)
+    let all = c.talk.ask(c.db.house, mut kit[0].plans, query, known)
+    c.db.put_kit(c.slot, move kit)
     if c.talk.is_busy() { c.fail_now()? }
     all
 }
@@ -275,7 +268,11 @@ fn Connection.step(mut c: Connection) -> Turn needs { std.sys.Fs, std.sys.Clock 
     let nap_until: Option<u64> = .None
     loop {
         c.talk.client.tell_time(session.now_micros())
-        match c.talk.step(c.db.house, c.db.bells, mut c.plans, mut c.worker, mut c.batch) {
+        c.db.make_way()
+        let kit = c.db.take_kit(c.slot)
+        let got = c.talk.step(c.db.house, c.db.bells, mut kit[0].plans, mut kit[0].worker, mut c.batch)
+        c.db.put_kit(c.slot, move kit)
+        match got {
             .Rows => return .Rows
             .Slice => ()
             .Copies => {
