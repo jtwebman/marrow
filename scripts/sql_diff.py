@@ -1260,6 +1260,17 @@ def but_for_literals(text):
     return re.sub(r"\(?-?\d+(?:\.\d+)?\)?", "?", text)
 
 
+def but_for_array_types(text, literals_only):
+    """A definition without the types of its arrays, or only of those that are written as a text."""
+    kind = r"::[\w. ]+(?:\([\d,]+\))?\[\]"
+    if literals_only:
+        return re.sub(r"('(?:[^']|\'\')*')" + kind, r"\1", text)
+    text = re.sub(kind, "", text)
+    while (less := re.sub(r"\(('(?:[^']|\'\')*'|\w+)\)", r"\1", text)) != text:
+        text = less
+    return text
+
+
 def allowed(statement, a, b, before, script):
     """Why a difference is all right, if it is (docs/queries.md). `before` is what stock said until then, and `script`
     what it was asked."""
@@ -1269,6 +1280,11 @@ def allowed(statement, a, b, before, script):
         return "the type below an array of a domain"
     if statement.startswith("select pg_get_constraintdef(oid)") and "create domain ds as" in script and but_for_literals(a) == but_for_literals(b):
         return "a literal that has its domain's precision already"
+    if "pg_get_constraintdef(oid)" in statement and a.startswith("ok") and a != b:
+        if but_for_array_types(a, True) == but_for_array_types(b, True):
+            return "a literal beside an array of a domain is shown as an array of the type below"
+        if "\\nCASE" in a and re.search(r"alter table \w+ alter \w+ type text\[\]", script) and but_for_array_types(a, False) == but_for_array_types(b, False):
+            return "S6-10i, 4: CASE over an array of a domain that became text[]"
     if through := changes_a_view(statement, a, b, script):
         return through
     if a.startswith("ok\tFETCH ") and a.split("\t|")[0] == b.split("\t|")[0] and statement not in cursor_scripts.QUERIES:
