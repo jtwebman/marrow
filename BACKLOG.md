@@ -1351,6 +1351,12 @@ After step 6. No benchmarks and no connection tests before it.
 - do: take CLDR's list of language aliases into `pkg/collate` with the other data, and look a name up there before it's refused. Say the new name in the catalog.
 - done when: every alias in that list that stock Postgres 19 accepts sorts here as it does there, and a test goes over the whole list.
 
+### S3-6f Two untyped literals in an `IN` list with arrays
+- status: todo
+- deps: none
+- do: `SELECT '{1}' IN ('{ 1 }', ARRAY[2])` is true here and false in stock. If the left side and an item are both literals without a type, stock compares those two as text and only the others as arrays; we take the type that the whole list has in common. Found on 2026-12-30 with 6,000 random lists: only then do they differ. A column, a typed value or a parameter on the left and lists of single values are the same as in stock.
+- done when: those two are compared as text, also in definitions, or `docs/` says what we do and why.
+
 ### S3-6b Plans for queries with other literals
 - status: todo
 - deps: S3-6, S4-1, step 6
