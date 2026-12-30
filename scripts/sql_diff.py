@@ -790,6 +790,7 @@ def ask(scripts):
             c.conn.execute("select pg_advisory_unlock_all()")
             c.conn.execute("close all")
             c.conn.execute("deallocate all")
+            c.conn.execute("discard temp")
         for (schema,) in first.execute("select nspname from pg_namespace where nspname !~ '^pg_' and nspname <> 'information_schema'").fetchall():
             first.execute('drop schema "%s" cascade' % schema)
         left = ", ".join('"%s"' % name for (name,) in first.execute("select rolname from pg_authid where oid >= 16384").fetchall())
@@ -1287,6 +1288,8 @@ def allowed(statement, a, b, before, script):
         return "other words for a name with too many parts"
     if a.startswith("err\t42804\tcollations are not supported by type public.") and a.replace("public.", "") == b:
         return "a type's name with its schema"
+    if re.match(r"alter table .* type ", statement) and (re.match(r"err\t42804\tdefault for column", a) and b.startswith("err\t0A000\tcannot alter type of a column used by") or a.startswith("err\t22003\t") and re.match(r"err\t42804\tdefault for column", b)):
+        return "the first of two mistakes"
     if re.match(r"insert into \w+ values \(.*::text::[kl]\b", statement) and a.startswith("err\t23") and b.startswith("err\t22P02\tinvalid input value for enum"):
         return "the first of two mistakes"
     if a.startswith("err\t22P02\tinvalid input value for enum") and re.match(r"ok\t((UPDATE|DELETE|SELECT) 0(\t[^|]*)?|SELECT 1\tmax:[^|]*\|\t\\N\t\\N\t0\t0\t\\N ?)$", b) and "::text::" in statement:
