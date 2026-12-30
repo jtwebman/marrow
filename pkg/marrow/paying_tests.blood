@@ -8,6 +8,23 @@ priv fn use_up(db: Db, left: u64) -> u64 {
     sum
 }
 
+/// The same of what only messages and commits may have. Returns how much that was.
+priv fn use_up_messages(db: Db) -> Vec<u64> {
+    let (all, step): (Vec<u64>, u64) = ([], 256 << 10)
+    while step > 0 { if db.house.store.take_buffer(step, 0) { all.push(step) } else { step /= 2 } }
+    all
+}
+
+/// Runs `script` without any of that either.
+priv fn do_with_nothing(db: Db, mut c: Connection, script: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let taken = use_up(db, 0)
+    let last = use_up_messages(db)
+    let got: Result<(), expr.Error> = try { let _ = c.run(script)? }
+    for n in last { db.house.store.give_buffer(n) }
+    db.house.store.give_shared(taken)
+    how_it_went(got)
+}
+
 priv fn how_it_went(got: Result<(), expr.Error>) -> str { if got is .Err(e) { "${e.code} ${e.message}" } else { "" } }
 
 /// Runs `script` while there's no memory left at all.
@@ -196,5 +213,56 @@ test "foreign keys and checks at commit need no more memory than the statements 
         let got: Result<(), expr.Error> = try { let _ = c.run("commit")? }
         db.house.store.give_shared(taken)
         std.test.assert_eq("refused: ${how_it_went(got)}", got is .Err(e) && e.code == "23503", true)
+    }
+}
+
+test "what a commit checks was paid when the rows changed, however long the keys are" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = open("app.db", Options { memory_mb: 16 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        // An index takes keys of about 1,000 bytes. A row that refers to one can have more.
+        must_do(mut c, "create table p (k text collate \"C\" primary key, n int); create table f (id int primary key, k text collate \"C\" references p deferrable initially deferred)")
+        must_do(mut c, "create table pp (a text collate \"C\", b text collate \"C\", n int, primary key (a, b)); create table ff (id int primary key, a text collate \"C\", b text collate \"C\", foreign key (a, b) references pp deferrable)")
+        must_do(mut c, "insert into p select repeat(chr(65 + i % 26), 900) || i, i from generate_series(1, 300) i; insert into f select n, k from p where n <= 100")
+        must_do(mut c, "insert into pp select repeat(chr(65 + i % 26), 480) || i, repeat('b', 490) || i, i from generate_series(1, 50) i; insert into ff select n, a, b from pp where n <= 10; create index on ff (a, b)")
+        let good = [
+            // Rows that refer to what comes later.
+            "insert into f select 1000 + i, repeat('n', 950) || i from generate_series(1, 20) i; insert into p select k, id from f where id > 1000"
+            "insert into f select 2000, repeat('m', 950); update p set k = repeat('m', 950) where n = 300"
+            // Keys that go, that nobody refers to or that come back.
+            "delete from p where n between 101 and 250"
+            "delete from p where n <= 60; insert into p select repeat(chr(65 + i % 26), 900) || i, i from generate_series(1, 60) i"
+            "set constraints all deferred; delete from pp; insert into pp select repeat(chr(65 + i % 26), 480) || i, repeat('b', 490) || i, i from generate_series(1, 50) i"
+            "savepoint a; delete from p where n = 1; rollback to a; insert into f values (3000, repeat('z', 900)); delete from f where id = 3000"
+        ]
+        for script in good {
+            must_do(mut c, "begin; $script")
+            std.test.assert_eq("commit after $script", do_with_nothing(db, mut c, "commit"), "")
+        }
+        for script in ["delete from p where n = 1", "insert into f values (4000, repeat('y', 900))", "insert into f values (4000, repeat('y', 6000))", "set constraints all deferred; delete from pp where n = 3", "set constraints all deferred; insert into ff values (4000, repeat('y', 500), repeat('y', 500))"] {
+            must_do(mut c, "begin; $script")
+            let got = do_with_nothing(db, mut c, "commit")
+            std.test.assert_eq("commit after $script: $got", got.starts_with("23503"), true)
+            std.test.assert_eq("it's over", c.state() is .Idle, true)
+        }
+        std.test.assert_eq("nothing else was lost", count_of(mut c, "select count(*) from f")?, 121)
+    }
+}
+
+test "COMMIT and ROLLBACK go through even if messages have the last memory" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = open("app.db", Options { memory_mb: 16 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        must_do(mut c, "create table t (id int primary key, v text); insert into t select i, repeat('x', 100) from generate_series(1, 1000) i")
+        for ending in ["rollback", "commit"] {
+            must_do(mut c, "begin; update t set v = '$ending'; savepoint a; delete from t where id < 10; rollback to a")
+            std.test.assert_eq(ending, do_with_nothing(db, mut c, ending), "")
+            std.test.assert_eq(ending, c.state() is .Idle, true)
+        }
+        std.test.assert_eq("only the commit counts", count_of(mut c, "select count(*) from t where v = 'commit'")?, 1000)
     }
 }
