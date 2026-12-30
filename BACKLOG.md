@@ -720,6 +720,14 @@ Before step 5, because everything should work before we test connections and spe
 - do: each query and step gives those inside it a share of its own share of the memory (`Reader.set_up`, `Merger.new`), so little is left after many levels, though nobody uses what was set aside. With the default memory and tables of two rows, `EXCEPT` with a `LIMIT` gets `53200` between 60 and 70 levels, `EXCEPT` alone between 80 and 90, and a `UNION ALL` in which every level casts another column before 60. The stack would let the first two go to 104 and 176 (`pkg/run/stack.blood`). Share it out by who needs it at once.
 - done when: each shape in `scripts/stack.py` gets its answer on a server with the default memory, at the limit that the script finds, and no statement takes more than its limit.
 
+### S6-3q Two gaps in counting how deep a query nests
+- status: todo
+- deps: none
+- found (2026-12-29, reading badcf51c): neither can end the server in an optimised build.
+  1. `GROUPING SETS` inside each other aren't counted on the way to a view (`Binder.sets_of`). 23 views with 230 levels each stayed under 4 MB of the 8. Unoptimised it wasn't measured.
+  2. `CREATE VIEW` checks how deep the text is, but not the plan. 32 views on each other with five `UNION .. LIMIT` in each can be made, and the upper 12 then give `54001` when they're read.
+- done when: the first counts, with a shape in `scripts/stack.py`, and `CREATE VIEW` refuses what nobody could read.
+
 ### S6-3i Long values that a join hands on
 - status: doing
 - deps: S6-1
