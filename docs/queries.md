@@ -99,7 +99,7 @@ UPDATE jobs SET state = 'taken' WHERE id =
 - **A row that the same statement has changed is left out**, as in Postgres.
 - **Portals:** whoever fetches a few rows at a time holds only those. An `INSERT`, `UPDATE` or `DELETE` in between doesn't make the rest be read, unlike with other queries, because that would hold it too. The query tells later changes from what it saw by the transaction's steps. A statement that changes tables does make it read the rest.
 - **It holds its tables as `ROW SHARE`,** so nobody drops or alters them meanwhile. In a read-only transaction it's refused (`25006`).
-- **Memory:** each row takes 160 bytes until the transaction ends. With `FOR KEY SHARE` it's as much again for every other unique key of the table, and with `FOR UPDATE` for every one that a foreign key refers to. If there's no room it's `53200` (R55 in `storage.md`).
+- **Memory:** each row takes 160 bytes until the transaction ends. If there's no room it's `53200` (R55 in `storage.md`).
 
 ## `LOCK TABLE`
 
@@ -374,8 +374,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | `FOR KEY SHARE` with `NOWAIT` or `SKIP LOCKED`, and someone changed the row and then took it `FOR UPDATE` or deleted it | Waits all the same | Fails or skips it |
 | Repeatable read: a row got another `b`, which is unique, after the snapshot, and then a row is added that refers to its `a` | `40001` | Works, because `a` stayed the same |
 | Repeatable read: a row was deleted after the snapshot and another one has its `a` now, and then a row is added that refers to that `a` | `40001`, at the commit if the foreign key is deferred | Works, because there's a row with that `a` |
-| A row is added that refers to another one's `a`, and before that's committed someone changes that one's `b`, which is unique too | Waits, because all keys that a foreign key could refer to count | Goes on, because `a` stays the same |
-| A table has a second unique column `b`. One transaction adds a row that refers to another one's `b`, or holds that one `FOR KEY SHARE`; a second one waits to change that `b`, or to delete the row that's referred to; and then the first one changes that row or holds it more strongly | Goes on | `40P01`, because the second one has the row already and waits for the key. `NOWAIT` gives `55P03`, and `SKIP LOCKED` leaves the row out. Not if the foreign key is to the primary key |
+| A row is added that refers to another one's `a`, and before that's committed someone changes that one's `b`, which is unique too | Waits, because all keys that a foreign key could refer to count | Goes on if `a` is the primary key, because that stays the same. Otherwise it waits too |
 | Repeatable read: the row changed after the snapshot, and someone is changing it again | `40001` at once | Waits for them, then `40001`, or `40P01` if they wait for this one |
 | `MERGE` would give a row a value that it can't have, such as a null for `NOT NULL`, while another transaction is changing that row | Told at once | Waits for them, and then looks again which `WHEN` fits. So it's told only if it's still so |
 | Repeatable read: a row was changed, and then deleted | "concurrent update" | "concurrent delete", with the same `40001` |

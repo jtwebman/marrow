@@ -1164,10 +1164,17 @@ Before step 5, because everything should work before we test connections and spe
 - decided (2026-12-30): Blood's own, off until there's a certificate (`plan.md`, "Decided without asking"), and with TLS 1.2, which we add to it.
 - parts, in this order:
   1. done: Blood reads the certificate and key files that OpenSSL writes (anomalyco/blood#13084 and #12953, branch `tls-certs` of our fork).
-  2. TLS 1.3 in the event loop: after `SSLRequest`, and direct as in Postgres 17. Handshakes run in threads of their own. Files loaded again without a restart. `--allow-plain`.
-  3. TLS 1.2 for servers in Blood (anomalyco/blood#4160), read by someone who didn't write it.
-  4. Channel binding (`SCRAM-SHA-256-PLUS`), and a tested proxy in the docs.
+  2. on `main` (2026-12-30), but not done: TLS 1.3 in the event loop, after `SSLRequest`, and direct as in Postgres 17. Handshakes run in threads of their own. Files loaded again without a restart. Other computers must use it, unless `--allow-plain`. The nearest tests pass on Windows. Real clients haven't been tried with this version, nor has Linux: that's `scripts/tls-check.sh`, which needs Docker. An earlier state let in `psql`, psycopg and node-postgres.
+  3. TLS 1.2 for servers in Blood (anomalyco/blood#4160), branch `tls12` of our fork, read by a helper that didn't write it. To do: all of `pkg/tls` and the http tests, Linux, and the comparisons with OpenSSL and BoringSSL on 870f52a8a. Then the pin after 360ab5062 takes it, and Marrow turns it on (written, with `--tls-min 1.3` to turn it off).
+  4. on `main` (2026-12-30), but not done: channel binding (`SCRAM-SHA-256-PLUS`), not tried with real clients either. The docs show stunnel in front, tried with stock Postgres behind it so far, not with Marrow.
+  5. .NET on the Mac, which only knows TLS 1.2 by itself, and 1,000 logins with an RSA key while others work.
 - done when: `psql`, psycopg, node-postgres and Npgsql connect with `sslmode=verify-full`, also with TLS 1.2, and a client that can't is told why. 1,000 logins at once with an RSA key don't hold up others.
+
+### S6-13g TLS keys leave no copies in memory
+- status: todo
+- deps: S6-13e
+- do: Blood wipes the keys of a connection where they are, but a move can leave the bytes at the old place on the stack. A review saw such copies in the compiled code of the TLS 1.2 server, on the way of a handshake that succeeds and in `srv12_abort`, and TLS 1.3 in the same package is written the same way. Nobody gets in through that alone: it takes a second bug that shows memory, and then the connection's data can be read. Keep the secrets of a handshake and of a session in one allocation that moves only as a pointer, so that one wipe reaches all of them, for 1.2 and 1.3. Fix it in our fork, with an issue at `anomalyco/blood`.
+- done when: a test looks through the stack and the heap after handshakes that succeed, fail and are given up, and finds none of the keys. The optimised code was looked at too. Logins cost no more than before.
 
 ### S6-13b Who sees which rows and columns
 - status: doing (row-security)
@@ -1385,10 +1392,11 @@ After step 6. No benchmarks and no connection tests before it.
 - note: `trace` takes a `View`, with the caller's transaction in it. The three callers still don't look again when someone only holds the row, because there's nothing new to see, so no statement gets to `trace` with a row that it changed itself. To see that they needn't know, those checks were taken out once: `foreign_tests` (`UPDATE`, `DELETE`, `MERGE`) and `apps/sql_diff/lock_tests` (`FOR UPDATE`) then pass, and fail with the old `trace`. The model in `trail_tests.blood` has it for good.
 
 ### S2-8l An update sees that a unique key is held before it changes the row
-- status: doing
+- status: done
 - deps: S2-8j
 - do: whoever changes or deletes a row waits for those who keep one of its other unique keys only when it comes to that index, after it has changed the row. If the one it waits for then wants the row too, that one gets `40P01`, where Postgres lets it go on and the other one waits or fails. It takes a second unique column (`homes (id primary key, code unique)`) and one of these: `FOR KEY SHARE` by hand beside a change of `code`; or a new child whose foreign key refers to `code`, beside a delete of the parent or a change of `code`. Foreign keys to the primary key are right (`pkg/marrow/overtake_tests.blood`). Perhaps as Postgres does: a foreign key's check keeps the row too, and an update takes `.Update` when a unique value really changes, not just because its column is set (ORMs set them all). First of the tasks about locks.
 - done when: the test has the foreign key to `code` and `FOR KEY SHARE` with each of its changes, whoever holds the row goes on in all of them, the pairs beside stock show nothing new, and updates that change no key are as fast as before.
+- note: all unique keys of a row are held at the row now (R58 in `docs/storage.md`; the choice is in `plan.md`), and `FOR KEY SHARE` and foreign keys no longer hold index entries. An update counts as one of keys only if a value really differs. Tests: `queue_tests`, `overtake_tests`, `foreign_tests`, `keys_tests`, the model in `holding_tests`; each of three faults put in on purpose makes some of them fail. Beside stock (6,258 random scripts about foreign keys and locks) nothing differs that didn't before. Instructions for each statement: an update without keys -0.1%, one that sets every column to what it was +0.3%, one that changes another unique key +1.8%, a new row that refers to such a key +3.3%. `CREATE INDEX` waits for all who hold rows of the table, where Postgres lets some of them be. The line about deadlocks in `docs/releases/0.2.0.md` can be left out of the notes of the release that has this.
 
 ### S2-8g A store that checks itself in tests
 - status: todo

@@ -12,8 +12,6 @@ struct Marked {
     shape: Shape
     how: store.Strength
     wait: sql.Lock.Wait
-    /// Where the row's entry is locked too.
-    indexes: Vec<Index>
     /// Where the row that's read has its key, or its number.
     key: Vec<u64>
     /// Where that has columns of the table, and which.
@@ -33,29 +31,9 @@ struct Locking {
 fn strength_of(how: sql.Lock.Strength) -> store.Strength { match how { .KeyShare => .KeyShare, .Share => .Share, .NoKeyUpdate => .NoKeyUpdate, .Update => .Update } }
 
 /// For one row at a time, whose key is known.
-fn Marked.alone(shape: Shape, how: store.Strength, most: u64) -> Marked fails { expr.Error } { Marked { at: 0, shape: shape.clone(), how, wait: .Wait, indexes: indexes_to_lock(shape.table, how, most)?, key: [], places: [], columns: [] } }
+fn Marked.alone(shape: Shape, how: store.Strength) -> Marked { Marked { at: 0, shape: shape.clone(), how, wait: .Wait, key: [], places: [], columns: [] } }
 
-fn Marked.weight(m: Marked) -> u64 {
-    let sum = std.mem.size_of<Marked>() + m.shape.weight()
-    for ix in m.indexes { sum += ix.weight() }
-    sum
-}
-
-/// The unique indexes whose entries are locked with a row. An UPDATE deletes the entry when it changes the key, and that's
-/// what FOR KEY SHARE has to keep out. FOR UPDATE has to keep out rows that refer to it by that key.
-priv fn indexes_to_lock(t: catalog.Table, how: store.Strength, most: u64) -> Vec<Index> fails { expr.Error } {
-    let out: Vec<Index> = []
-    if how is .Share | .NoKeyUpdate { return out }
-    for r in t.rules { if r.kind is .Unique && (how is .KeyShare || is_referred_to(t, r.index)) { out.push(Index.of_rule(t, r)?) } }
-    for ix in t.indexes {
-        if !ix.is_unique || ix.condition.is_some() || !(how is .KeyShare || is_referred_to(t, ix.id)) { continue }
-        let made = Index.of_index(t, ix, most)?
-        if made.is_plain_key() { out.push(made) }
-    }
-    out
-}
-
-priv fn is_referred_to(t: catalog.Table, index: u32) -> bool { t.referrers.any { x => x.key == index } }
+fn Marked.weight(m: Marked) -> u64 { std.mem.size_of<Marked>() + m.shape.weight() }
 
 /// Merges the queries in its FROM, so far as they can be, and with them what's in theirs. If rows are locked, those that
 /// can't be merged lock theirs themselves.
@@ -117,8 +95,6 @@ priv fn begin_locking(c: expr.Checked, f: expr.Froms, mut t: expr.Tree, set: Set
         if t.origins[x.at] is .Query { .. } { continue }
         let .Some(shape) = set.shape(t.origins[x.at]) else { fail unsupported("${expr.lock_clause(x.strength)} for a system table", 0) }
         t.spend(shape.weight())?
-        let indexes = indexes_to_lock(shape.table, strength_of(x.strength), set.env.most)?
-        for ix in indexes { t.spend(ix.weight())? }
         let own: Vec<expr.Place> = []
         for column in shape.key { own.push(expr.Place { table: x.at, column }) }
         if own.is_empty() { own.push(expr.Place { table: x.at, column: ROW_NUMBER }) }
@@ -127,7 +103,7 @@ priv fn begin_locking(c: expr.Checked, f: expr.Froms, mut t: expr.Tree, set: Set
             if !columns.contains(place) { columns.push(place) }
             key.push(found_at(columns, place).column.to_u64())
         }
-        marks.push(Marked { at: x.at, shape, how: strength_of(x.strength), wait: x.wait, indexes, key, places: [], columns: [] })
+        marks.push(Marked { at: x.at, shape, how: strength_of(x.strength), wait: x.wait, key, places: [], columns: [] })
     }
     for (_, p) in q.late { p.add_columns(mut columns) }
     for k in q.sort { if k.by is .Value { program } { program.add_columns(mut columns) } }
@@ -187,9 +163,7 @@ struct Gate {
     news: Vec<News>
     /// How many of those are in the row already.
     told: u64
-    /// The keys of its entries in the mark's indexes so far, and then those of its older version.
-    filed: Vec<Vec<u8>>
-    /// The version, or one of `news`, that `Current` has turned to.
+    /// The one of `news` that `Current` has turned to.
     turned: Option<u64>
     /// For the parts of the FROM so far: whether there's a row, and whether it's a new one.
     parts: Vec<(bool, bool)>
@@ -199,7 +173,7 @@ struct Gate {
     filter: expr.Machine
 }
 
-fn Gate.new() -> Gate { Gate { next: 0, news: [], told: 0, filed: [], turned: .None, parts: [], is_through: false, ons: [], filter: expr.Machine.idle() } }
+fn Gate.new() -> Gate { Gate { next: 0, news: [], told: 0, turned: .None, parts: [], is_through: false, ons: [], filter: expr.Machine.idle() } }
 
 /// Gets ready for the next row.
 fn Gate.close(mut g: Gate, s: store.Store) {
@@ -207,7 +181,6 @@ fn Gate.close(mut g: Gate, s: store.Store) {
     g.news.clear()
     g.next = 0
     g.told = 0
-    g.filed.clear()
     g.turned = .None
     g.parts.clear()
     g.is_through = false
@@ -220,29 +193,13 @@ fn Gate.lets_in(mut g: Gate, s: store.Store, mut w: store.Worker, v: Look, mut h
     while g.next < l.marks.len() {
         let m = l.marks[g.next]
         let .Some(claim) = std.mem.take(mut h.claim) else {
-            h.claim = .Some(Claim.new(m.shape.table.tree, m.shape.table.name, m.how, m.wait, m.key_in(s, row, mut p)?, !m.indexes.is_empty()))
+            h.claim = .Some(Claim.new(m.shape.table.tree, m.shape.table.name, m.how, m.wait, m.key_in(s, row, mut p)?))
             fail .Again
         }
         let done = claim
         match done.end {
             .None => {
                 h.claim = .Some(done)
-                fail .Again
-            }
-            .Some(.Asks) => {
-                g.file(s, v, m, done, mut c, x.env, mut p) catch {
-                    e: expr.Error => {
-                        done.close(s)
-                        fail e
-                    }
-                    stop => {
-                        h.claim = .Some(done)
-                        fail stop
-                    }
-                }
-                done.take_entries(m, mut g.filed)
-                h.claim = .Some(done)
-                g.turned = .None
                 fail .Again
             }
             .Some(.Gone | .Skipped) => {
@@ -274,37 +231,11 @@ priv fn Marked.key_in(m: Marked, s: store.Store, row: [types.Value], mut p: Purs
     key
 }
 
-/// Works out the keys of the row's entries, for its older version too if it has one. If it stops, do it again.
-fn Gate.file(mut g: Gate, s: store.Store, v: Look, m: Marked, x: Claim, mut c: Current, env: types.Env, mut p: Purse) fails { store.Stop, expr.Error } {
-    let n = m.indexes.len()
-    while g.filed.len() < (if x.old_body.is_empty() { n } else { 2 * n }) {
-        let is_old = g.filed.len() >= n
-        let (key, body) = if is_old { (x.old_key[..], x.old_body[..]) } else { (x.key[..], x.body[..]) }
-        g.turn(mut c, m, key, if is_old { 1 } else { 0 })?
-        let at: store.View = if !is_old && x.fresh is .Some(now) { store.View { at: now, txn: v.at.txn } } else { v.at }
-        let ix = m.indexes[g.filed.len() % n]
-        let values = c.values(s, at, m.shape, body, ix.sorted_columns(), env, mut p)?
-        g.filed.push(ix.key_for(s, mut p, values, key)?)
-    }
-}
-
 /// Only once, or a value that takes several stops would begin again after each.
 priv fn Gate.turn(mut g: Gate, mut c: Current, m: Marked, key: [u8], to: u64) fails { expr.Error } {
     if g.turned == .Some(to) { return }
     c.turn_to(m.shape, key, true)?
     g.turned = .Some(to)
-}
-
-/// What the claim asked for.
-fn Claim.take_entries(mut x: Claim, m: Marked, mut filed: Vec<Vec<u8>>) {
-    let (all, n) = (std.mem.take(mut filed), m.indexes.len())
-    let entries: Vec<Pinned> = []
-    for i in 0..n {
-        if all.len() > n && all[i] != all[n + i] { x.keeps_keys = false }
-        if m.indexes[i].tree is .Some(tree) { entries.push(Pinned { tree, key: std.mem.take(mut all[i]) }) }
-    }
-    x.entries = .Some(entries)
-    x.end = .None
 }
 
 /// Puts what a row is now in the place of what it was.

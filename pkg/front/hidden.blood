@@ -1,0 +1,133 @@
+/// Connections with TLS.
+namespace front
+
+/// What's kept of one.
+@derive(Copy)
+struct Hidden { ticket: veil.Ticket, holds: u64, is_open: bool }
+
+/// What a TLS connection begins with.
+priv const HANDSHAKE: u8 = 0x16
+
+/// How much of the memory strangers may use to shake hands: one part of this many of what sessions share.
+priv const SHAKING_PART: u64 = 8
+
+/// Begins TLS, if there's memory for it. `is_direct`: the client didn't ask first.
+fn Host.hide(mut e: Host, w: Front, id: server.ConnId, is_direct: bool, mut out: std.bytes.Bytes) -> server.Next {
+    let i = id.at.to_u64()
+    if !w.hold(0, veil.SHAKING_COST, true) {
+        // Without TLS it wouldn't understand.
+        return if is_direct { .Close } else { e.break_off(w, id, fatal("53200", "out of memory"), mut out) }
+    }
+    if !is_direct { wire.push_consent(mut out) }
+    e.seats[i].flow.veil()
+    if w.veils is .Some(v) { e.seats[i].hidden = .Some(Hidden { ticket: v.enter(e.at, id.raw(), is_direct), holds: veil.SHAKING_COST, is_open: false }) }
+    .Veil
+}
+
+/// What arrived, decrypted.
+fn Host.see(mut e: Host, w: Front, id: server.ConnId, input: [u8], mut plain: std.bytes.Bytes, mut out: std.bytes.Bytes) -> server.Veil {
+    let i = id.at.to_u64()
+    let .Some(h) = e.seats[i].hidden else { return .Over }
+    if !h.is_open && e.must_end(id) is .Some(_) { return .Over }
+    let .Some(got) = w.look(h.ticket, input, mut plain, mut out) else { return .Over }
+    if got.trouble is .Some(t) { w.note("${describe(e.seats[i].ends.there)} couldn't use TLS: ${reason(t)}") }
+    if got.state is .Over { return .Over }
+    let is_open = got.state is .Open
+    if !w.rehold(h, got.holds, is_open) { return .Over }
+    e.seats[i].hidden = .Some(Hidden { ticket: h.ticket, holds: got.holds, is_open })
+    if is_open { .Open } else if got.state is .Full { .Full } else { .Shaking }
+}
+
+priv fn Front.look(f: Front, t: veil.Ticket, input: [u8], mut plain: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Option<veil.Got> {
+    if f.veils is .Some(v) { .Some(v.take(t, input, mut plain, mut out)) } else { .None }
+}
+
+/// The connection is gone.
+fn Front.unhide(f: Front, h: Hidden) {
+    if f.veils is .Some(v) { v.leave(h.ticket) }
+    f.house.store.give_shared(h.holds)
+    if !h.is_open { let _ = f.shaking.fetch_sub(h.holds, .AcqRel) }
+}
+
+/// Counts memory: `now` in place of `was`. False if there isn't that much, and then `was` still counts.
+priv fn Front.hold(f: Front, was: u64, now: u64, is_shaking: bool) -> bool {
+    if now <= was {
+        f.house.store.give_shared(was - now)
+        if is_shaking { let _ = f.shaking.fetch_sub(was - now, .AcqRel) }
+        return true
+    }
+    let more = now - was
+    if is_shaking && f.shaking.fetch_add(more, .AcqRel) + more > f.most_shaking() {
+        let _ = f.shaking.fetch_sub(more, .AcqRel)
+        return false
+    }
+    if f.house.store.take_shared(more, if is_shaking { .Elastic } else { .Ordinary }) { return true }
+    if is_shaking { let _ = f.shaking.fetch_sub(more, .AcqRel) }
+    false
+}
+
+fn Front.most_shaking(f: Front) -> u64 {
+    let x = f.house.store.shares()
+    x.limit.saturating_sub(x.fixed) / SHAKING_PART
+}
+
+priv fn Front.rehold(f: Front, h: Hidden, now: u64, is_open: bool) -> bool {
+    if h.is_open == is_open { return f.hold(h.holds, now, !is_open) }
+    if !f.hold(h.holds, now, false) { return false }
+    let _ = f.shaking.fetch_sub(h.holds, .AcqRel)
+    true
+}
+
+priv fn reason(t: veil.Trouble) -> str {
+    match t {
+        .Old => "it doesn't know TLS 1.3"
+        .Distrust => "it doesn't trust the certificate"
+        .Stranger => "it didn't say that it speaks \"postgresql\""
+        .Nothing => "it knows no cipher or signature that we have"
+        .Broken => "what it sent isn't right"
+        .NoRandom => "the system gave no random numbers"
+    }
+}
+
+priv fn describe(a: Option<std.sys.SocketAddr>) -> str { if a is .Some(x) { x.text() } else { "a client" } }
+
+/// Whether this connection may go on without TLS: there's none, or it doesn't leave the computer, or that was allowed.
+fn Front.may_be_plain(f: Front, ends: server.Ends) -> bool { f.veils is .None || f.allows_plain || is_same_computer(ends) }
+
+priv fn is_same_computer(ends: server.Ends) -> bool {
+    let .Some(there) = ends.there else { return false }
+    if is_local(plain_ip(there)) { return true }
+    ends.here is .Some(here) && plain_ip(here) == plain_ip(there)
+}
+
+/// An IPv6 socket that takes IPv4 clients too calls them ::ffff:1.2.3.4.
+priv fn plain_ip(a: std.sys.SocketAddr) -> std.sys.IpAddr {
+    match a {
+        .V4 { ip, .. } => .V4(ip)
+        .V6 { ip, .. } => {
+            let bytes = ip.octets()
+            let is_v4 = std.bytes.load_u64_be(bytes, 0) == 0 && std.bytes.load_u32_be(bytes, 8) == 0xFFFF
+            if is_v4 { .V4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(bytes, 12))) } else { .V6(ip) }
+        }
+    }
+}
+
+fn too_plain() -> wire.Error {
+    wire.Error {
+        hint: "Connect with sslmode=verify-full, or at least sslmode=require. If you did, your client may not know TLS 1.3, which this server needs."
+        ..fatal("28000", "connections from other computers must use TLS")
+    }
+}
+
+/// Shakes hands until the server ends.
+fn Front.shake_hands(f: Front) needs { std.sys.Random } {
+    loop {
+        match f.shake_one(true) {
+            .Some { room, who } => f.posts.wake(room, server.ConnId.of(who))
+            .Gone | .None => {}
+            .Over => return
+        }
+    }
+}
+
+fn Front.shake_one(f: Front, waits: bool) -> veil.Helped needs { std.sys.Random } { if f.veils is .Some(v) { v.help(waits) } else { .Over } }

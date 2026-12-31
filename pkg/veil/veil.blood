@@ -1,0 +1,543 @@
+/// The encrypted connections of a server: its certificate, handshakes that are under way, and open sessions.
+namespace veil
+
+/// All threads share it. A loop only touches its own room, and so does the helper that shakes hands for it.
+pub linear struct Veils {
+    priv server: std.sync.Mutex<Served>
+    priv rooms: Vec<std.sync.Mutex<Room>>
+    /// Whose handshake can go on.
+    priv queue: std.sync.Mutex<std.VecDeque<Job>>
+    priv work: std.sync.Semaphore
+}
+
+priv linear struct Served { priv by: tls.TlsServer, priv end_point: Option<Vec<u8>> }
+
+priv linear struct Room {
+    priv all: std.SlotMap<One>
+    /// What `Stage` names. They're changed where they are, so that their keys aren't copied around.
+    priv shakes: std.SlotMap<tls.ServerHandshake>
+    priv sessions: std.SlotMap<tls.Session>
+}
+
+/// One connection of one loop.
+@derive(Copy, Eq, Show)
+pub struct Ticket { priv room: u64, priv raw: u64 }
+
+@derive(Copy)
+priv struct Job { priv ticket: Ticket, priv is_over: bool }
+
+priv struct One {
+    /// Whom to wake, as the server knows it.
+    priv who: u64
+    /// It began with TLS without asking first, so it must say what for.
+    priv is_direct: bool
+    priv stage: Stage
+    /// What arrived and isn't done with, and what must go out before anything else.
+    priv rx: std.bytes.Bytes
+    priv tx: std.bytes.Bytes
+    /// How much arrived before it was open.
+    priv heard: u64
+    /// It's in the queue, or a helper has it.
+    priv is_busy: bool
+    /// It has left while a helper had it.
+    priv is_gone: bool
+    priv trouble: Option<Trouble>
+    /// Of the certificate that it was shown.
+    priv end_point: Option<Vec<u8>>
+}
+
+@derive(Copy)
+priv enum Stage {
+    New
+    /// A helper has it.
+    Away
+    Shaking { hs: u64 }
+    Open { session: u64 }
+    Over
+}
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Shaking
+    /// As before, but it takes no more until `help` has told of it.
+    Full
+    Open
+    Over
+}
+
+/// What came of new bytes.
+pub struct Got {
+    pub state: State
+    /// How many bytes wait for the rest of their record.
+    pub rest: u64
+    /// How much memory to count for it until next time.
+    pub holds: u64
+    /// Why it's over, if that isn't how connections usually end.
+    pub trouble: Option<Trouble>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Trouble {
+    /// The client knows no TLS 1.3.
+    Old
+    /// It doesn't trust the certificate, or finds another name in it.
+    Distrust
+    /// It began with TLS, but not for Postgres's protocol.
+    Stranger
+    /// Nothing that both know.
+    Nothing
+    /// What it sent isn't TLS, or was changed on the way.
+    Broken
+    /// The system gave no random numbers.
+    NoRandom
+}
+
+pub struct Fault { pub message: str }
+
+/// The name of Postgres's protocol, for clients that begin with TLS at once.
+priv const PROTOCOL: str = "postgresql"
+/// After this much, a handshake must be done with what there is. A client may say more right behind it, but it isn't read
+/// until then.
+pub const MOST_HEARD: u64 = 32 << 10
+/// What a handshake takes, besides twice what was heard, and a session that has nothing to do.
+pub const SHAKING_COST: u64 = 16 << 10
+pub const OPEN_COST: u64 = 4 << 10
+
+priv fn served(chain: [u8], key: [u8]) -> Served fails { Fault } {
+    let mine = tls.ServerIdentity.from_pem(chain, key, []) catch { e => fail fault_of(e) }
+    let end_point = end_point_of(mine.chain[0])
+    let by = tls.TlsServer.from_config(tls.ServerConfig { identities: [mine], fallback: .Some(0), alpn: [PROTOCOL] }) catch { e => fail fault_of(e) }
+    Served { by, end_point }
+}
+
+/// `tls-server-end-point` (RFC 5929, section 4.1): the certificate, hashed as its signature does, or with SHA-256 if that
+/// used something older. Ed25519 has no hash that one could name, and then there's nothing.
+fn end_point_of(certificate: [u8]) -> Option<Vec<u8>> {
+    let read = (try tls.Cert.parse_anchor(certificate)).ok() ?? return .None
+    let hash: tls.HashAlg = match read.sig_alg {
+        .RsaPkcs1 { hash } | .RsaPss { hash } | .Ecdsa { hash } => hash
+        .RsaPkcs1Sha1 | .EcdsaSha1 => .Sha256
+        .Ed25519 => return .None
+    }
+    .Some(match hash {
+        .Sha256 => std.slice.to_vec(std.crypto.sha256(certificate))
+        .Sha384 => std.slice.to_vec(std.crypto.sha384(certificate))
+        .Sha512 => std.slice.to_vec(std.crypto.sha512(certificate))
+    })
+}
+
+priv fn fault_of(e: tls.ServerConfigError) -> Fault {
+    let message = match e {
+        .EmptyChain => "the certificate file has no certificate in it"
+        .ChainTooLarge => "the certificates are too long"
+        .BadPem => "the certificate or key file isn't PEM, or has something else in it"
+        .EncryptedKey => "the key is locked with a password. Write it without one, as \"openssl pkey -in KEY -out NEW\" does"
+        .UnsupportedKey => "the key is of a kind that isn't supported. RSA of 2048 to 4096 bits, P-256, P-384 and Ed25519 are"
+        .KeyMismatch => "the key doesn't belong to the certificate"
+        .BadChain { fault, depth } => "certificate number ${depth + 1} in the file can't be used: $fault"
+        .BadFallback | .BadName => "the certificate can't be used: $e"
+    }
+    Fault { message }
+}
+
+/// For the connections of `rooms` loops, with what's in the certificate file and the key file.
+pub fn Veils.new(rooms: u64, chain: [u8], key: [u8]) -> Veils fails { Fault } {
+    let now = served(chain, key)?
+    let all: Vec<std.sync.Mutex<Room>> = Vec.new_linear<std.sync.Mutex<Room>>()
+    for _ in 0..rooms { all.push_linear(std.sync.Mutex.new<Room>(Room { all: std.SlotMap.new<One>(), shakes: std.SlotMap.new<tls.ServerHandshake>(), sessions: std.SlotMap.new<tls.Session>() })) }
+    Veils { server: std.sync.Mutex.new<Served>(move now), rooms: move all, queue: std.sync.Mutex.new<std.VecDeque<Job>>(std.VecDeque.new<Job>()), work: std.sync.Semaphore.new(0) }
+}
+
+/// Call it once every loop and helper has ended.
+pub fn Veils.free(move v: Veils) {
+    let Veils { server, rooms, queue, work: _ } = move v
+    std.Vec.drain_with(move rooms) { move m =>
+        let Room { all: _, shakes, sessions } = std.sync.Mutex.into_inner(move m)
+        std.Vec.drain_with(shakes.into_values()) { move x => { let _ = x.abort() } }
+        std.Vec.drain_with(sessions.into_values()) { move x => x.abort() }
+    }
+    let _ = std.sync.Mutex.into_inner(move queue)
+    let Served { by, .. } = std.sync.Mutex.into_inner(move server)
+    by.close()
+}
+
+/// Uses another certificate from now on. Open connections stay as they are.
+pub fn Veils.renew(v: Veils, chain: [u8], key: [u8]) fails { Fault } {
+    let now = served(chain, key)?
+    let old = v.server.with { mut s => std.mem.replace(mut s, move now) }
+    let Served { by, .. } = move old
+    by.close()
+}
+
+/// A new connection in the loop's room. `who` is for whoever gets it back from `help`.
+pub fn Veils.enter(v: Veils, room: u64, who: u64, is_direct: bool) -> Ticket {
+    let one = One { who, is_direct, stage: .New, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), heard: 0, is_busy: false, is_gone: false, trouble: .None, end_point: .None }
+    let rooms: [std.sync.Mutex<Room>] = v.rooms.view_linear()
+    Ticket { room, raw: rooms[room].with({ mut r => r.all.insert(move one) }).raw() }
+}
+
+/// Whether a helper has something to do for it, or is at it.
+pub fn Veils.is_busy(v: Veils, t: Ticket) -> bool {
+    let is_busy = false
+    let rooms: [std.sync.Mutex<Room>] = v.rooms.view_linear()
+    rooms[t.room].with { mut r => is_busy = r.is_busy(t) }
+    is_busy
+}
+
+priv fn Room.is_busy(r: Room, t: Ticket) -> bool { t.key() is .Some(key) && r.all.get_view(key) is .Some(x) && x.is_busy }
+
+/// The connection is gone.
+pub fn Veils.leave(v: Veils, t: Ticket) {
+    let rooms: [std.sync.Mutex<Room>] = v.rooms.view_linear()
+    rooms[t.room].with { mut r => r.dismiss(t) }
+}
+
+/// One that a helper has is ended when it comes back.
+priv fn Room.dismiss(mut r: Room, t: Ticket) {
+    let .Some(key) = t.key() else { return }
+    let stage: Stage = .Over
+    r.all.update(key, { mut x => stage = x.go() }) ?? ()
+    if stage is .Away { return }
+    r.end(stage)
+    let _ = r.all.remove(key)
+}
+
+priv fn One.go(mut x: One) -> Stage {
+    x.is_gone = true
+    x.stage
+}
+
+priv fn Ticket.key(t: Ticket) -> Option<std.SlotMap.Key<One>> { std.SlotMap.Key.from_raw<One>(t.raw) }
+
+/// Ends what the stage names.
+priv fn Room.end(mut r: Room, stage: Stage) {
+    match stage {
+        .Shaking { hs } => if std.SlotMap.Key.from_raw<tls.ServerHandshake>(hs) is .Some(key) && r.shakes.remove(key) is .Some(x) { let _ = x.abort() }
+        .Open { session } => if std.SlotMap.Key.from_raw<tls.Session>(session) is .Some(key) {
+            r.sessions.update(key, { mut x => x.mark_failed() }) ?? ()
+            if r.sessions.remove(key) is .Some(x) { x.abort() }
+        }
+        .New | .Away | .Over => {}
+    }
+}
+
+/// Nothing more goes in or out of it.
+priv fn Room.close(mut r: Room, key: std.SlotMap.Key<One>, trouble: Option<Trouble>) {
+    let stage: Stage = .Over
+    r.all.update(key, { mut x => stage = x.close(trouble) }) ?? ()
+    r.end(stage)
+}
+
+priv fn One.close(mut x: One, trouble: Option<Trouble>) -> Stage {
+    if x.trouble is .None { x.trouble = trouble }
+    std.mem.replace(mut x.stage, .Over)
+}
+
+/// What a login over this connection can be bound to: which certificate the client was shown.
+pub fn Veils.end_point(v: Veils, t: Ticket) -> Option<Vec<u8>> {
+    let found: Option<Vec<u8>> = .None
+    let rooms: [std.sync.Mutex<Room>] = v.rooms.view_linear()
+    rooms[t.room].with { mut r => found = r.end_point(t) }
+    found
+}
+
+priv fn Room.end_point(r: Room, t: Ticket) -> Option<Vec<u8>> { if t.key() is .Some(key) && r.all.get_view(key) is .Some(x) { x.end_point.clone() } else { .None } }
+
+/// How many connections it knows.
+pub fn Veils.count(v: Veils) -> u64 {
+    let rooms: [std.sync.Mutex<Room>] = v.rooms.view_linear()
+    let n: u64 = 0
+    for i in 0..rooms.len { rooms[i].with { mut r => n += r.all.len() } }
+    n
+}
+
+/// Handles bytes that arrived. What the client says goes to `plain`, and what must be sent as it is to `out`. While the
+/// handshake goes on, whoever runs `help` says when to call this again, with nothing new.
+pub fn Veils.take(v: Veils, t: Ticket, input: [u8], mut plain: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Got {
+    let got = Got { state: .Over, rest: 0, holds: 0, trouble: .None }
+    let is_job = false
+    let rooms: [std.sync.Mutex<Room>] = v.rooms.view_linear()
+    rooms[t.room].with { mut r => is_job = r.take(t, input, mut plain, mut out, mut got) }
+    if is_job { v.ask(Job { ticket: t, is_over: false }) }
+    got
+}
+
+priv fn Veils.ask(v: Veils, job: Job) {
+    v.queue.with { mut q => q.push_back(job) }
+    v.work.release(1)
+}
+
+priv fn Room.take(mut r: Room, t: Ticket, input: [u8], mut plain: std.bytes.Bytes, mut out: std.bytes.Bytes, mut got: Got) -> bool {
+    let .Some(key) = t.key() else { return false }
+    let is_job = false
+    let rx = std.bytes.Bytes.new()
+    r.all.update(key, { mut x => is_job = x.hear(input, mut rx, mut out) }) ?? ()
+    if r.session_of(key) is .Some(s) {
+        let end: Option<End> = .None
+        r.sessions.update(s, { mut y => end = read_all(mut y, mut rx, mut plain, mut out) }) ?? ()
+        if end is .Some(e) { r.close(key, e.trouble) } else if !rx.is_empty() { r.all.update(key, { mut x => x.rx = rx.clone() }) ?? () }
+    } else if !is_job { r.close_if_troubled(key) }
+    r.all.update(key, { mut x => got = Got { state: x.state(), rest: x.rx.len(), holds: x.holds(), trouble: x.trouble } }) ?? ()
+    is_job
+}
+
+priv fn Room.session_of(r: Room, key: std.SlotMap.Key<One>) -> Option<std.SlotMap.Key<tls.Session>> {
+    let .Some(x) = r.all.get_view(key) else { return .None }
+    if x.stage is .Open { session } { std.SlotMap.Key.from_raw<tls.Session>(session) } else { .None }
+}
+
+/// Ends one if something is wrong with it, unless a helper has it. If it's open, the client is told.
+priv fn Room.close_if_troubled(mut r: Room, key: std.SlotMap.Key<One>) {
+    let .Some(x) = r.all.get_view(key) else { return }
+    if x.trouble is .None || x.stage is .Over | .Away { return }
+    if r.session_of(key) is .Some(s) {
+        let last = std.bytes.Bytes.new()
+        r.sessions.update(s, { mut y => y.close_notify_in_place(mut last) }) ?? ()
+        r.all.update(key, { mut x => x.tx.push_bytes(last.view_of()) }) ?? ()
+    }
+    r.close(key, .None)
+}
+
+/// Takes in what arrived, which is `ready` to be read if it's open, and gives what must be sent. Whether there's work for
+/// a helper.
+priv fn One.hear(mut x: One, input: [u8], mut ready: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool {
+    x.rx.push_bytes(input)
+    out.push_bytes(x.tx.view_of())
+    x.tx = std.bytes.Bytes.new()
+    match x.state() {
+        .Open => {
+            ready = std.mem.replace(mut x.rx, std.bytes.Bytes.new())
+            false
+        }
+        .Shaking | .Full => x.shake(input.len)
+        .Over => false
+    }
+}
+
+priv fn One.holds(x: One) -> u64 {
+    match x.state() {
+        .Shaking | .Full => SHAKING_COST + 2 * x.heard
+        .Open => OPEN_COST + x.rx.len()
+        .Over => 0
+    }
+}
+
+priv fn One.state(x: One) -> State {
+    match x.stage {
+        .New | .Away | .Shaking { .. } => if x.heard > MOST_HEARD { .Full } else { .Shaking }
+        .Open { .. } => .Open
+        .Over => .Over
+    }
+}
+
+priv fn One.shake(mut x: One, more: u64) -> bool {
+    if more > 0 && x.heard > MOST_HEARD { x.trouble = .Some(.Broken) }
+    x.heard += more
+    if more == 0 || x.is_busy || x.trouble is .Some(_) { return false }
+    x.is_busy = true
+    true
+}
+
+/// Why a session is over.
+priv struct End { priv trouble: Option<Trouble> }
+
+priv fn read_all(mut s: tls.Session, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Option<End> {
+    loop {
+        match try s.open(mut rx, mut plain, mut out) {
+            .Ok(tls.Opened.NeedMore) => return .None
+            .Ok(tls.Opened.Data | tls.Opened.Handled) => {}
+            .Ok(tls.Opened.PeerClosed) => return .Some(End { trouble: .None })
+            .Err(e) => return .Some(End { trouble: trouble_of(e) })
+        }
+    }
+}
+
+priv fn trouble_of(e: tls.Error) -> Option<Trouble> {
+    match e {
+        .Alert { code, .. } => if is_distrust(code) { .Some(.Distrust) } else { .None }
+        .Protocol { rule, .. } => .Some(match rule {
+            .VersionDowngrade => .Old
+            .NoCommonSuite | .NoCommonSignature | .NoCommonGroup => .Nothing
+            .NoApplicationProtocol => .Stranger
+            _ => .Broken
+        })
+        .Disabled | .Cert { .. } | .Truncated { .. } | .Io { .. } => .Some(.Broken)
+    }
+}
+
+/// `bad_certificate` to `unknown_ca`, with the ones between that say what's wrong with it.
+priv fn is_distrust(code: u8) -> bool { code >= 42 && code <= 46 || code == 48 }
+
+/// Adds `plain` to `out`, encrypted. If that's the last of it, the client is told. False if the session isn't open.
+pub fn Veils.give(v: Veils, t: Ticket, plain: [u8], is_last: bool, mut out: std.bytes.Bytes) -> bool {
+    let is_done = false
+    let rooms: [std.sync.Mutex<Room>] = v.rooms.view_linear()
+    rooms[t.room].with { mut r => is_done = r.give(t, plain, is_last, mut out) }
+    is_done
+}
+
+priv fn Room.give(mut r: Room, t: Ticket, plain: [u8], is_last: bool, mut out: std.bytes.Bytes) -> bool {
+    let .Some(key) = t.key() else { return false }
+    let is_done = false
+    if r.session_of(key) is .Some(s) { r.sessions.update(s, { mut y => is_done = seal(mut y, plain, is_last, mut out) }) ?? () }
+    if is_last { r.close(key, .None) }
+    is_done
+}
+
+priv fn seal(mut s: tls.Session, plain: [u8], is_last: bool, mut out: std.bytes.Bytes) -> bool {
+    // It traps without room for it.
+    out.reserve(tls.sealed_len(plain.len))
+    let is_done = plain.is_empty() || s.seal(plain, mut out).is_ok()
+    if is_last { s.close_notify_in_place(mut out) }
+    is_done
+}
+
+// ---- helpers ----
+
+@derive(Copy, Eq, Show)
+pub enum Helped {
+    /// The loop should call `take` for it, with nothing new.
+    Some { room: u64, who: u64 }
+    /// The connection had left.
+    Gone
+    /// There was nothing to do.
+    None
+    Over
+}
+
+/// Takes one handshake further, for a thread that does nothing else. If it `waits`, then until there's something to do.
+pub fn Veils.help(v: Veils, waits: bool) -> Helped needs { std.sys.Random } {
+    if waits { v.work.acquire(1) } else if !v.work.try_acquire(1) { return .None }
+    let .Some(job) = v.queue.with({ mut q => q.pop_front() }) else { return .None }
+    if job.is_over { return .Over }
+    let seed = fresh_seed()
+    let t = job.ticket
+    let rooms: [std.sync.Mutex<Room>] = v.rooms.view_linear()
+    let hands = rooms[t.room].with { mut r => r.lend(t) }
+    let .Some(mine) = move hands else { return .Gone }
+    let (is_job, helped) = v.shake(t, move mine, seed)
+    if is_job { v.ask(job) }
+    helped
+}
+
+/// Ends as many helpers, once they've done what's in the queue.
+pub fn Veils.stop(v: Veils, helpers: u64) { for _ in 0..helpers { v.ask(Job { ticket: Ticket { room: 0, raw: 0 }, is_over: true }) } }
+
+priv fn fresh_seed() -> Option<[u8; 32]> needs { std.sys.Random } {
+    let bytes = (try std.sys.Random.bytes(32)).ok() ?? return .None
+    if bytes.len() != 32 { return .None }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0u64..32 { seed[i] = bytes[i] }
+    .Some(seed)
+}
+
+/// What a helper takes along. Without a handshake it begins one.
+priv linear struct Hands { priv hs: Option<tls.ServerHandshake>, priv rx: std.bytes.Bytes }
+
+priv fn Room.lend(mut r: Room, t: Ticket) -> Option<Hands> {
+    let .Some(key) = t.key() else { return .None }
+    let rx = std.bytes.Bytes.new()
+    let stage: Stage = .Over
+    r.all.update(key, { mut x => stage = x.lend(mut rx) }) ?? ()
+    match stage {
+        .New => .Some(Hands { hs: .None, rx })
+        .Shaking { hs } => .Some(Hands { hs: if std.SlotMap.Key.from_raw<tls.ServerHandshake>(hs) is .Some(k) { r.shakes.remove(k) } else { .None }, rx })
+        .Away | .Open { .. } | .Over => .None
+    }
+}
+
+priv fn One.lend(mut x: One, mut rx: std.bytes.Bytes) -> Stage {
+    if !(x.stage is .New | .Shaking { .. }) {
+        x.is_busy = false
+        return x.stage
+    }
+    rx = std.mem.replace(mut x.rx, std.bytes.Bytes.new())
+    std.mem.replace(mut x.stage, .Away)
+}
+
+priv linear enum Came { Shaking { hs: tls.ServerHandshake }, Open { session: tls.Session }, Over }
+
+priv linear struct Shaken { priv came: Came, priv rx: std.bytes.Bytes, priv tx: std.bytes.Bytes, priv trouble: Option<Trouble> }
+
+/// A handshake that begins, and with which certificate.
+priv linear struct Begun { priv hs: tls.ServerHandshake, priv end_point: Option<Vec<u8>> }
+
+priv fn Served.begin(s: Served, seed: [u8; 32]) -> Begun { Begun { hs: s.by.handshake(seed), end_point: s.end_point.clone() } }
+
+/// Whether there's more to do for it already, and whom to tell.
+priv fn Veils.shake(v: Veils, t: Ticket, move mine: Hands, seed: Option<[u8; 32]>) -> (bool, Helped) {
+    let Hands { hs, rx } = move mine
+    let shown: Option<Vec<u8>> = .None
+    let done = if move hs is .Some(x) { step_on(move x, move rx) } else {
+        match seed {
+            .Some(s) => {
+                let Begun { hs: first, end_point } = v.server.with { mut now => now.begin(s) }
+                shown = end_point
+                step_on(move first, move rx)
+            }
+            .None => Shaken { came: .Over, rx, tx: std.bytes.Bytes.new(), trouble: .Some(.NoRandom) }
+        }
+    }
+    let rooms: [std.sync.Mutex<Room>] = v.rooms.view_linear()
+    rooms[t.room].with { mut r => r.bring_back(t, move done, shown) }
+}
+
+/// Goes on as far as the bytes allow. Each step takes one record at most.
+priv fn step_on(move hs: tls.ServerHandshake, move rx: std.bytes.Bytes) -> Shaken {
+    let tx = std.bytes.Bytes.new()
+    loop (hs = move hs) {
+        let before = rx.len()
+        match move (try hs.step(mut rx, mut tx)) {
+            .Ok(tls.ServerProgress.Established { session, peer }) => {
+                return Shaken { came: .Open { session }, rx, tx, trouble: if peer.alpn is .None { .Some(.Stranger) } else { .None } }
+            }
+            .Ok(tls.ServerProgress.NeedMore { hs }) => {
+                if rx.is_empty() || rx.len() == before { return Shaken { came: .Shaking { hs }, rx, tx, trouble: .None } }
+                continue(move hs)
+            }
+            .Err(e) => return Shaken { came: .Over, rx, tx, trouble: trouble_of(e) }
+        }
+    }
+}
+
+/// `shown` is the certificate, if the handshake began just now.
+priv fn Room.bring_back(mut r: Room, t: Ticket, move done: Shaken, shown: Option<Vec<u8>>) -> (bool, Helped) {
+    let Shaken { came, rx, tx, trouble } = move done
+    let stage: Stage = match move came {
+        .Shaking { hs } => .Shaking { hs: r.shakes.insert(move hs).raw() }
+        .Open { session } => .Open { session: r.sessions.insert(move session).raw() }
+        .Over => .Over
+    }
+    let who: Option<u64> = .None
+    let is_job = false
+    let .Some(key) = t.key() else {
+        r.end(stage)
+        return (false, .Gone)
+    }
+    r.all.update(key, { mut x =>
+        if !x.is_gone { who = .Some(x.who) }
+        if shown is .Some(_) { x.end_point = shown.clone() }
+        is_job = x.catch_up(stage, rx.view_of(), tx.view_of(), trouble)
+    }) ?? ()
+    let .Some(tell) = who else {
+        r.end(stage)
+        let _ = r.all.remove(key)
+        return (false, .Gone)
+    }
+    r.close_if_troubled(key)
+    (is_job, .Some { room: t.room, who: tell })
+}
+
+/// Takes back what a helper had. Whether it can go on at once.
+priv fn One.catch_up(mut x: One, stage: Stage, rx: [u8], tx: [u8], trouble: Option<Trouble>) -> bool {
+    let news = std.mem.replace(mut x.rx, std.bytes.Bytes.new())
+    x.rx.push_bytes(rx)
+    x.rx.push_bytes(news.view_of())
+    x.tx.push_bytes(tx)
+    x.stage = stage
+    // Clients that asked for TLS first needn't say what for, but may not say something else.
+    if x.trouble is .None && (x.is_direct || !(stage is .Open { .. })) { x.trouble = trouble }
+    if x.heard > MOST_HEARD && news.is_empty() && x.trouble is .None && stage is .Shaking { .. } { x.trouble = .Some(.Broken) }
+    x.is_busy = !news.is_empty() && x.trouble is .None && stage is .Shaking { .. }
+    x.is_busy
+}

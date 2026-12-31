@@ -221,7 +221,9 @@ def change(r):
     if k < 0.86:
         return "update v set d = d + 1 where a = %d" % r.randint(1, 5)
     if k < 0.9:
-        return "update v set e = %s where a = %d" % (r.choice(["e + 100", "e - 100", "e", "null"]), r.randint(1, 5))
+        if r.random() < 0.2:
+            return r.choice(["delete from v where e = %d", "insert into v values (6, 6, %d)", "delete from f where x = %d"]) % (r.randint(1, 5) * 10)
+        return "update v set e = %s where a = %d" % (r.choice(["e + 100", "e - 100", "e", "null", "e, a = a, d = d"]), r.randint(1, 5))
     if k < 0.95:
         return "insert into f values (%d)" % (r.randint(1, 5) * 10)
     return "update u set y = y + 1 where x = %d" % r.randint(1, 3)

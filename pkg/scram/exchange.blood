@@ -1,8 +1,22 @@
 /// One login: the client's two messages and our two answers.
 namespace scram
 
-/// The only way to log in that we offer. The one with `-PLUS` needs TLS.
 pub const MECHANISM: str = "SCRAM-SHA-256"
+/// This one also binds the login to the TLS connection it goes through, so nobody in between can pass it on.
+pub const BINDING_MECHANISM: str = "SCRAM-SHA-256-PLUS"
+
+/// What a login can be bound to.
+pub enum Channel {
+    /// There's nothing, so only `MECHANISM` was offered.
+    Open
+    /// Both were offered, and the client chose `MECHANISM`.
+    Unused
+    /// It chose `BINDING_MECHANISM`. This is what the connection is known by: `tls-server-end-point` of RFC 5929.
+    Bound { end_point: Vec<u8> }
+}
+
+/// The only way that Postgres has to say which connection it is.
+priv const KIND: str = "tls-server-end-point"
 
 /// A message that isn't what the protocol asks for.
 pub struct Fault { pub sqlstate: str, pub message: str, pub detail: str = "" }
@@ -15,21 +29,39 @@ pub struct Exchange {
     priv nonce: str
     /// What the client must repeat of the channel.
     priv channel: str
+    priv is_bound: bool
 }
 
 priv fn broken(detail: str) -> Fault { Fault { sqlstate: "08P01", message: "malformed SCRAM message", detail: detail.clone() } }
 
-/// Reads the client's first message, and says what to answer. `random` is for this login alone.
-pub fn Exchange.begin(move secret: Secret, message: [u8], random: [u8]) -> (Exchange, str) fails { Fault } requires random.len >= 18 {
-    let text = text_of(message)?
-    let channel = match std.bytes.of_str(text).get_cloned(0) {
+/// What a client must give back of what it said about the channel, and what follows that in its first message.
+priv fn read_channel(text: str, channel: Channel) -> (str, str) fails { Fault } {
+    let first = std.bytes.of_str(text).get_cloned(0)
+    if channel is .Bound { end_point } {
+        let way = "p=$KIND"
+        if first != .Some('p') { fail broken("The client selected $BINDING_MECHANISM, but the SCRAM message does not include channel binding data.") }
+        if !text.starts_with("$way,") { fail Fault { sqlstate: "08P01", message: "unsupported SCRAM channel-binding type" } }
+        let all: Vec<u8> = std.bytes.of_str("$way,,")
+        all.append_cloned(end_point)
+        return (std.enc.base64_str(all, .Standard), text[way.len()..].clone())
+    }
+    let said = match first {
         .Some('n') => "biws"
-        // It could bind the login to the channel, and believes that we can't, which is so.
-        .Some('y') => "eSws"
-        .Some('p') => fail Fault { detail: "The client selected SCRAM-SHA-256 without channel binding, but the SCRAM message includes channel binding data.", ..broken("") }
+        // It could bind the login, and believes that we can't. If we do offer it, someone in between took that out.
+        .Some('y') => if channel is .Unused {
+            fail Fault { sqlstate: "28000", message: "SCRAM channel binding negotiation error", detail: "The client supports SCRAM channel binding but thinks the server does not. However, this server does support channel binding." }
+        } else { "eSws" }
+        .Some('p') => fail broken("The client selected $MECHANISM without channel binding, but the SCRAM message includes channel binding data.")
         _ => fail broken("Unexpected channel-binding flag.")
     }
-    let rest: str = text[1..].clone()
+    (said, text[1..].clone())
+}
+
+/// Reads the client's first message, and says what to answer. `random` is for this login alone.
+pub fn Exchange.begin(move secret: Secret, message: [u8], channel: Channel, random: [u8]) -> (Exchange, str) fails { Fault } requires random.len >= 18 {
+    let text = text_of(message)?
+    let is_bound = channel is .Bound { .. }
+    let (bound, rest) = read_channel(text, channel)?
     if !rest.starts_with(",") { fail broken("Comma expected.") }
     if rest.starts_with(",a") { fail Fault { sqlstate: "0A000", message: "client uses authorization identity, but it is not supported" } }
     if !rest.starts_with(",,") { fail broken("Unexpected attribute in client-first-message.") }
@@ -43,7 +75,7 @@ pub fn Exchange.begin(move secret: Secret, message: [u8], random: [u8]) -> (Exch
     for b in std.bytes.of_str(theirs) { if b < 0x21 || b > 0x7E { fail broken("Non-printable characters in SCRAM nonce.") } }
     let nonce = "$theirs${std.enc.base64_str(random, .Standard)}"
     let answered = "r=$nonce,s=${std.enc.base64_str(secret.salt.view_of(), .Standard)},i=${secret.rounds}"
-    let x = Exchange { secret, asked, answered: answered.clone(), nonce, channel }
+    let x = Exchange { secret, asked, answered: answered.clone(), nonce, channel: bound, is_bound }
     (x, answered)
 }
 
@@ -51,7 +83,9 @@ pub fn Exchange.begin(move secret: Secret, message: [u8], random: [u8]) -> (Exch
 pub fn Exchange.finish(x: Exchange, message: [u8]) -> Option<str> fails { Fault } {
     let text = text_of(message)?
     let parts = text.split(",")
-    if value_of(parts, 0, "c")? != x.channel { fail Fault { sqlstate: "08P01", message: "unexpected SCRAM channel-binding attribute in client-final-message" } }
+    if value_of(parts, 0, "c")? != x.channel {
+        fail if x.is_bound { Fault { sqlstate: "28000", message: "SCRAM channel binding check failed" } } else { Fault { sqlstate: "08P01", message: "unexpected SCRAM channel-binding attribute in client-final-message" } }
+    }
     if value_of(parts, 1, "r")? != x.nonce { fail Fault { sqlstate: "08P01", message: "invalid SCRAM response", detail: "Nonce does not match." } }
     let last = value_of(parts, parts.len() - 1, "p")?
     let proof = key_of(last) ?? fail broken("Malformed proof in client-final-message.")

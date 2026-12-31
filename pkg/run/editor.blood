@@ -29,6 +29,8 @@ priv enum Doing {
     /// Passes over the row if another part of the statement had it first.
     Claim
     Plan
+    /// Finds out whether the row gets another key in one of `Edit.keys`: then those who keep them are in the way (R58).
+    Compare { next: u64, is_old: bool }
     /// Makes sure nobody else changes the row while its long values are stored.
     Lock
     Row
@@ -101,6 +103,9 @@ struct Editor {
     /// One for each index: its entry for the row as it was, and as it will be.
     old: Vec<Filing>
     new: Vec<Filing>
+    /// How many of `Edit.keys` have both by now, and whether they differ in the last.
+    compared: u64
+    rekeys: bool
     row: Vec<types.Value>
     done: u64
 }
@@ -138,7 +143,7 @@ fn lost_to(what: str) -> expr.Error { refused("40001", "could not serialize acce
 fn Editor.idle() -> Editor {
     Editor {
         has_shelves: false, begun: false, is_told: false, scan: Scan.nothing(), by_key: false, finding: false, found: Spool.new(), has_key: false, matches: [], is_sure: false, doing: .Find, key: [], body: [], c: Current.new()
-        new_key: [], new_body: [], fresh: .None, held: .None, before: .None, trail: store.Trail.new([]), vow: .None, taken: std.BTreeMap.new<Vec<u8>, bool>(), taken_size: 0, stowed: Stowed.new(), filter: expr.Machine.idle(), set: [], generated: [], before_rules: [], guards: [], checks: [], returning: [], old: [], new: [], row: [], done: 0
+        new_key: [], new_body: [], fresh: .None, held: .None, before: .None, trail: store.Trail.new([]), vow: .None, taken: std.BTreeMap.new<Vec<u8>, bool>(), taken_size: 0, stowed: Stowed.new(), filter: expr.Machine.idle(), set: [], generated: [], before_rules: [], guards: [], checks: [], returning: [], old: [], new: [], compared: 0, rekeys: false, row: [], done: 0
     }
 }
 
@@ -346,12 +351,23 @@ priv fn Editor.go_on(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: 
             }
             .Plan => {
                 g.make_new_key(s, v, e, x, mut memory)?
-                let plan = plan_row(s, e.target.shape, g.new_key, g.c.sources(shape, g.body)?)?
-                g.doing = if plan.move_out.is_empty() { .Row } else { .Lock }
+                if !e.keys.is_empty() && g.new_key == g.key { g.doing = .Compare { next: 0, is_old: true } } else { g.fit(s, shape)? }
+            }
+            .Compare { next, is_old } => {
+                let at = e.keys[next]
+                g.work_out_entry(s, v, at, is_old, e, x, mut memory)?
+                if is_old {
+                    g.doing = .Compare { next, is_old: false }
+                    continue
+                }
+                g.compared = next + 1
+                g.rekeys = g.old[at].e.key != g.new[at].e.key
+                if g.rekeys || g.compared == e.keys.len() { g.fit(s, shape)? } else { g.doing = .Compare { next: next + 1, is_old: true } }
             }
             .Lock => {
                 let held = t.count_held()
-                let got = hold_row(s, mut w, mut t, shape.table.tree, g.key, e.strength(), sight.judge(v.at))?
+                let how: store.Strength = if g.new_key != g.key { .Update } else if g.rekeys { .KeyUpdate } else { .NoKeyUpdate }
+                let got = hold_row(s, mut w, mut t, shape.table.tree, g.key, how, sight.judge(v.at))?
                 if g.is_mine(got, t, sight, shape)? {
                     if g.held.is_none() { g.held = .Some(held) }
                     g.doing = .Row
@@ -365,7 +381,7 @@ priv fn Editor.go_on(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: 
                         continue
                     }
                 }
-                let what: store.Write = if e.deletes { .Delete } else { .Update { body: g.new_body } }
+                let what: store.Write = if e.deletes { .Delete } else if g.rekeys { .Rekey { body: g.new_body } } else { .Update { body: g.new_body } }
                 let wrote = try s.write(mut w, mut t, shape.table.tree, g.key, what, sight.judge(v.at))
                 if g.is_mine(wrote, t, sight, shape)? {
                     g.stop_holding(s, mut t)
@@ -516,6 +532,8 @@ priv fn Editor.find_match(mut g: Editor, s: store.Store, mut w: store.Worker, lo
 /// Starts on the row in `key` and `body`.
 priv fn Editor.turn(mut g: Editor, shape: Shape) fails { expr.Error } {
     g.is_sure = false
+    g.compared = 0
+    g.rekeys = false
     g.c.turn_to(shape, g.key, shape.key.len() > 0)?
     for _ in 0..shape.table.columns.len() { g.c.changed.push(.None) }
     g.stowed.outside.clear()
@@ -637,6 +655,30 @@ priv fn Editor.make_new_key(mut g: Editor, s: store.Store, v: store.View, e: Edi
     for i in 0..all.len() { g.c.changed[i] = .Some(std.mem.replace(mut all[i], .Null)) }
 }
 
+/// What index `at` has for the row as it was, or as it will be.
+priv fn Editor.work_out_entry(mut g: Editor, s: store.Store, v: store.View, at: u64, is_old: bool, e: Edit, x: With, mut memory: Purse) fails { store.Stop, expr.Error } {
+    let shape = e.target.shape
+    let ix = e.target.indexes[at]
+    g.c.shows_changed = !is_old
+    if is_old {
+        if g.old.is_empty() { g.old = old_filings(e.target) }
+        return g.old[at].work(s, v, shape, ix, g.body, mut g.c, g.key, x, mut memory)?
+    }
+    if g.new.is_empty() { g.new = filings(e.target) }
+    g.new[at].work(s, v, shape, ix, g.body, mut g.c, g.new_key, x, mut memory)?
+}
+
+priv fn Editor.has_compared(g: Editor, e: Edit, at: u64) -> bool {
+    for i in 0..g.compared { if e.keys[i] == at { return true } }
+    false
+}
+
+/// Whether long values have to leave the row.
+priv fn Editor.fit(mut g: Editor, s: store.Store, shape: Shape) fails { expr.Error } {
+    let plan = plan_row(s, shape, g.new_key, g.c.sources(shape, g.body)?)?
+    g.doing = if plan.move_out.is_empty() { .Row } else { .Lock }
+}
+
 /// Brings one index in step with the row, one step at a time.
 priv fn Editor.change_entry(mut g: Editor, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, kept: Option<store.Snapshot>, at: u64, step: Upkeep, e: Edit, x: With, mut memory: Purse) fails { store.Stop, expr.Error } {
     let ix = e.target.indexes[at]
@@ -653,15 +695,11 @@ priv fn Editor.change_entry(mut g: Editor, s: store.Store, mut w: store.Worker, 
                 g.doing = after
                 return
             }
-            if g.old.is_empty() { g.old = old_filings(e.target) }
-            g.c.shows_changed = false
-            g.old[at].work(s, v, shape, ix, g.body, mut g.c, g.key, x, mut memory)?
+            if !g.has_compared(e, at) { g.work_out_entry(s, v, at, true, e, x, mut memory)? }
             g.doing = .Entries { next: at, step: if e.deletes { .Cut } else { .New } }
         }
         .New => {
-            if g.new.is_empty() { g.new = filings(e.target) }
-            g.c.shows_changed = true
-            g.new[at].work(s, v, shape, ix, g.body, mut g.c, g.new_key, x, mut memory)?
+            if !g.has_compared(e, at) { g.work_out_entry(s, v, at, false, e, x, mut memory)? }
             if g.old[at].e.is_in && g.new[at].e.is_in && g.old[at].e.key == g.new[at].e.key {
                 if g.old[at].e.body != g.new[at].e.body && !(s.write(mut w, mut t, index, g.new[at].e.key, .Update { body: g.new[at].e.body }, .None)? is .Done) { fail damaged(shape.table) }
                 g.doing = after
@@ -732,8 +770,8 @@ priv fn Editor.lose(mut g: Editor, s: store.Store, v: store.View, r: catalog.Ref
     b.lose(s, shape.table.id, r.rule, values, e.deletes)?
 }
 
-/// How others are kept from a row that's about to be changed.
-fn Edit.strength(e: Edit) -> store.Strength { if e.deletes || e.moves { .Update } else { .NoKeyUpdate } }
+/// How others are kept from a row before it's known what becomes of it.
+fn Edit.strength(e: Edit) -> store.Strength { if e.deletes || e.moves { .Update } else if !e.keys.is_empty() { .KeyUpdate } else { .NoKeyUpdate } }
 
 fn Edit.sets_any(e: Edit, columns: Vec<u32>) -> bool {
     for column in e.changed { if columns.contains(column) { return true } }
