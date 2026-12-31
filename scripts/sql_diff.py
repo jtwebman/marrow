@@ -670,7 +670,13 @@ def make(seed, count):
     chosen = CHOSEN + RETURNING + INDEXES + [s for m, _ in KINDS.values() for s in getattr(m, "CHOSEN", [])]
     chosen += CROWDS + [s for m, _ in KINDS.values() for s in getattr(m, "CROWDS", [])]
     kinds = [crowd_script] * 3 + [random_script] * 4 + [m.script for m, often in KINDS.values() for _ in range(often)]
-    return chosen + [r.choice(kinds)(r) for _ in range(count)]
+    out, seen = [], Counter()
+    for _ in range(count):
+        kind = r.choice(kinds)
+        seen[kind] += 1
+        out.append(kind(r))
+    # The saved ones are few, and tests count on having some of each kind.
+    return chosen + out + [kind(r) for kind in dict.fromkeys(kinds) for _ in range(min(count, 2) - seen[kind])]
 
 
 class Client:
