@@ -4,7 +4,7 @@
 # MARROW_VERSION picks a version and MARROW_INSTALL_DIR a folder. To remove Marrow, delete the one file it puts there.
 set -eu
 
-version=${MARROW_VERSION:-0.2.0}
+version=${MARROW_VERSION:-0.2.1}
 folder=${MARROW_INSTALL_DIR:-$HOME/.local/bin}
 from=${MARROW_DOWNLOAD_URL:-https://github.com/jtwebman/marrow/releases/download/v$version}
 

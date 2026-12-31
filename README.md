@@ -3,7 +3,7 @@
 A new database written in [Blood](https://github.com/anomalyco/blood). It aims to run like SQLite and speak Postgres: one file, nothing to set up, and your existing Postgres drivers just work.
 
 > [!WARNING]
-> **Start building apps with it, but don't run them in production yet.** With 0.2.0, Marrow does most of what an ordinary app asks of Postgres. It's good for prototypes, side projects, local development and tests, not for data that you can't lose. [Is it ready for my app?](docs/releases/0.2.0.md#is-it-ready-for-my-app)
+> **Start building apps with it, but don't run them in production yet.** With 0.2.1, Marrow does most of what an ordinary app asks of Postgres. It's good for prototypes, side projects, local development and tests, not for data that you can't lose. [Is it ready for my app?](docs/releases/0.2.0.md#is-it-ready-for-my-app)
 >
 > **Anything may change until version 1.0, the file format too.** We don't promise that a newer Marrow opens a database made by an older one. If it can't, it says so and leaves the file alone. To move your data, run `marrow dump` with the old version and `marrow load` with the new one ([how](docs/library.md#moving-a-database-to-another-version)).
 >
@@ -53,7 +53,7 @@ For whoever has to learn a database, also an AI that writes code for it, one com
 
 ```
 $ marrow schema app.db
--- Made by marrow 0.2.0. ?: may be null, pk: primary key, ->: refers to, =: default, auto: numbers itself
+-- Made by marrow 0.2.1. ?: may be null, pk: primary key, ->: refers to, =: default, auto: numbers itself
 notes: id integer pk, author bigint -> people, body text, tags text[]?, at timestamptz? = now()
 people: id bigint pk auto, email text unique
 ```
