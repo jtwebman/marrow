@@ -4,7 +4,7 @@ Small apps made with the libraries people use, run against stock Postgres 19 and
 
 ## What works
 
-Tested on 2026-12-30 with Marrow 0.2.0 (`a49a6122`). Diesel and Prisma were tested again later that day, with more steps, on `main`. A step counts when the program printed the same with both servers. Steps that read the tables, such as `prisma db pull`, print all that they read.
+Tested on 2026-12-30 with Marrow 0.2.0 (`a49a6122`). Diesel and Prisma were tested again later that day, with more steps, on `main`. All of them gave the same again on the branch for 0.2.1 (`4e639a1e`), before its release. A step counts when the program printed the same with both servers. Steps that read the tables, such as `prisma db pull`, print all that they read.
 
 | | version | steps the same | what fails |
 |---|---|---|---|
@@ -58,7 +58,7 @@ Tools that read tables or columns without `ORDER BY` can list them in another or
 
 ## What else can start
 
-A quick look at more libraries and tools: each connects the way it does by itself, makes a table, puts a row in, reads it and lists the tables, beside stock Postgres. That says that you can start with one, not that all of it works. Tested on 2026-12-30 with `main`; 0.2.0 is older.
+A quick look at more libraries and tools: each connects the way it does by itself, makes a table, puts a row in, reads it and lists the tables, beside stock Postgres. That says that you can start with one, not that all of it works. Tested on 2026-12-30 with `main`, and with the branch for 0.2.1 (`4e639a1e`), which gave the same. 0.2.0 is older.
 
 | | works | with 0.2.0 |
 |---|---|---|
