@@ -217,8 +217,20 @@ Forgetting a check should be a refusal and not a hole, so there are few places t
 - **A transaction has 10 minutes** unless the client says otherwise, busy or idle. `set transaction_timeout to 0` takes the limit away. Loads and changes to tables get 10 more minutes whenever they get further.
 - **No limit is forgotten.** Stock drops them all after an error, also when the transaction goes on from a savepoint, and doesn't look while a `COPY` waits for its client or a client doesn't read its answer. Here time is up when it's up. A client that doesn't read is cut off without a word.
 - **A limit set in a transaction** replaces the usual one from then on, but not one that the client chose earlier. As in Postgres, that one stays until the transaction ends, or until it's set to 0. A snapshot that was already taken keeps its own 10 minutes, and then reading with it fails with `72000`.
-- **A client that vanished isn't noticed yet,** because there's no TCP keepalive. Its transaction ends at `transaction_timeout`. Outside a transaction it keeps its connection until the server stops, or until `idle_session_timeout`, which is off unless you set it: `ALTER ROLE ALL SET idle_session_timeout = '1h'`. That also ends idle connections of a pool.
 - **The error doesn't say what it waited for,** where stock adds a `CONTEXT` for locks.
+
+### Clients that vanish
+
+If a client's computer or network goes away without closing the connection, the server notices **after two minutes** of silence, closes the connection and frees its locks. It asks a client that's idle for a minute whether it's still there, and again every 10 seconds. After 6 questions without an answer it's gone. That also keeps routers and load balancers from forgetting a connection that's only idle.
+
+`tcp_keepalives_idle`, `tcp_keepalives_interval`, `tcp_keepalives_count` and `tcp_user_timeout` change this as in Postgres, for a session or with `ALTER ROLE ALL SET tcp_keepalives_idle = '10min'` for all. 0 is the system's own value. What's different:
+
+- **The usual values are 60 seconds, 10 seconds and 6,** which is much shorter than Postgres. It takes the system's own, about two hours on Linux. So a laptop or phone that sleeps for three minutes loses its connection, and an open transaction with it. If that's a problem for you, set `tcp_keepalives_idle` higher as above, or to 0 for all three to have it as Postgres does.
+- **`SHOW` gives what was set,** so 0 stays 0. Postgres shows what the system makes of it.
+- **More than 32,767 seconds or 127 questions** is an error. Postgres takes it, and the system then ignores it.
+- **If the client vanishes while an answer is on its way,** the system decides how long it tries, on Linux about 15 minutes. A transaction still ends at `transaction_timeout`. `tcp_user_timeout` makes that shorter. It's off, because on Linux it would also end a client that takes a long time over what it has got before it reads on.
+- **In the library** there's no connection, so only 0 can be set.
+- **Not tried yet with a whole server:** so far we've cut the network only in a test of the part of Blood that this uses. In Marrow we've tested that the settings reach the connection.
 
 ### COPY
 

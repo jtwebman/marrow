@@ -34,6 +34,7 @@ The user wants to hear of each of these when it's made, and can change any of th
 - **Sorts may take 10 GB of temporary files,** then the query fails.
 - **Defaults:** 8 KB pages, 256 MB of memory, 10,000 connections, 4 event loops.
 - **A backup shows the moment it started.**
+- **A client that vanished is gone after two minutes** (2026-12-30, S4-1o): `tcp_keepalives_idle` is 60 seconds, `_interval` 10 and `_count` 6. Postgres leaves it to the system, two hours on Linux, and so a lost laptop or container holds its locks until `transaction_timeout`. A minute is also shorter than cloud load balancers and routers remember an idle connection, which is a common reason for broken pools. It costs one small packet each way per minute and idle connection. `tcp_user_timeout` stays off, because on Linux it also ends clients that read slowly.
 - **Users and passwords** (2026-12-28). Reasons: it must start without any setup, as SQLite does, and never be open to a network by accident.
   - A new database has no users, and programs on the same computer get in by any name. As soon as one user has a password, everybody who connects needs one. The server doesn't listen beyond this computer before that.
   - Opening the file never asks for a password: whoever can read the file has the data anyway.
