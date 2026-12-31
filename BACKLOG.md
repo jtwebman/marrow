@@ -1,7 +1,7 @@
 # Backlog
 
 What's done and what's next. How to work through it: `AGENTS.md`. Why we're doing it: `plan.md`.
-Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their step in `plan.md`. Later steps are rough on purpose; split them when we get there.
+Status is `todo`, `doing`, `built` (not tested yet), `done` or `blocked (why)`. Task IDs start with their step in `plan.md`. Later steps are rough on purpose; split them when we get there.
 
 ## Current state (2026-12-28)
 - Works: storage with crash safety, transactions with history, backups, SQL on several tables (joins, grouping, queries in queries, `UNION`, `WITH` and `WITH RECURSIVE`), numbers that count up, generated columns, text in the order of a language, dates, arrays, JSON, `COPY`, dump and load, the library, the shell, and a server that `psql` and the drivers and ORMs under `compat/` can use. Tested on Windows, Linux (x86-64 and ARM) and a Mac. The Mac's Docker is off, so ARM Linux wasn't in the last runs.
@@ -9,6 +9,13 @@ Status is `todo`, `doing`, `done` or `blocked (why)`. Task IDs start with their 
 - 0.0.1 is out. For 0.2.0 so far: S2-8c (small files), S4-1f (memory of computed values), S6-2 (`GROUP BY`), S6-3 and S6-3c (queries in queries, `WITH`), S6-8 (sequences), S0-C (our own Blood) and most of S0-B. Also S6-4 (indexes). Also S4-3c (system tables). On branches: the rest of S6-2, S6-3b, and S4-3i (regular expressions).
 
 ## What comes first
+**Now, the user's order (2026-12-30):** all the features first, then testing, then a release. No test runs until they say so (`AGENTS.md`). `built` means that it's on `main` and passes `blood check`, but still has to be tested. `release/0.2.1` is finished and tested, and stays unpublished. The features that are left, in five lines of work that go on side by side:
+1. **Functions and tools:** S6-14e, S6-14k, S6-14d, S6-14g, S6-14h, S6-14i.
+2. **Types and transactions:** S6-10h, S6-10f, S6-10d, S6-12, S6-14f if the user wants it.
+3. **Who may see what:** TLS 1.2 (S6-13e), S6-13g, S6-13b, S6-13c, S6-13f.
+4. **Search:** S4-1p, then S6-15, S6-16, S6-17, S6-18, S6-14b.
+5. **Blood, tables made for a job, and tools:** Blood's newest `dev`, S6-3s, S4-2e, S6-18b, S6-21, S6-22, S6-19, S6-20, S6-23.
+
 The user's test (2026-12-27): why does anyone have a database, what do they build with it, and what would most software engineers expect? So the order isn't Postgres's list of features but what an ordinary app needs. Take the first one here whose `deps` are done; after these, the order below.
 **Before anything else, the user's order (2026-12-27):** no workarounds for Blood, so S0-G, S0-C (both done), then S0-B.
 
