@@ -7,9 +7,13 @@ namespace run
 struct Purse {
     /// Its share.
     most: u64
+    /// For what a commit needs: then it may use `saved`, and after that the last memory there is.
+    is_urgent: bool = false
     /// What the database has given it.
     held: u64
     used: u64
+    /// The part of `used` that waits for when there's no other memory.
+    saved: u64 = 0
     /// What `used` has for the current row.
     meter: expr.Meter
     /// How much of it stays after the row, because aggregates keep it.
@@ -36,8 +40,9 @@ fn Purse.new(most: u64) -> Purse { Purse { most, held: 0, used: 0, meter: expr.M
 /// False if there's no more to be had: then put something on disk. `spare` is what that will take, kept for `must`.
 fn Purse.take(mut p: Purse, s: store.Store, bytes: u64, spare: u64) -> bool {
     let want = p.used + bytes + spare
-    let is_little = want <= LEAST_BLOCKS * s.temp_block()
-    if !is_little && want > p.most { return false }
+    let own = want - p.saved
+    let is_little = own <= LEAST_BLOCKS * s.temp_block()
+    if !is_little && own > p.most { return false }
     if !p.hold(s, want, if is_little { .Ordinary } else { .Elastic }) { return false }
     p.used += bytes
     true
@@ -51,6 +56,11 @@ fn Purse.must(mut p: Purse, s: store.Store, bytes: u64) fails { expr.Error } {
 
 /// For what only saves work: false if others may need the memory more.
 fn Purse.may(mut p: Purse, s: store.Store, bytes: u64) -> bool {
+    if p.is_urgent {
+        // What was saved is for what must be.
+        if !s.take_memory(bytes, .Elastic) { return false }
+        p.held += bytes
+    }
     if !p.hold(s, p.used + bytes, .Elastic) { return false }
     p.used += bytes
     true
@@ -60,14 +70,74 @@ fn Purse.may(mut p: Purse, s: store.Store, bytes: u64) -> bool {
 fn Purse.stretch(mut p: Purse, s: store.Store, bytes: u64) fails { expr.Error } {
     let want = p.used + bytes
     if !p.hold(s, want, s.need_for(want)) { fail expr.out_of_memory() }
-    p.used = want
+    p.used += bytes
 }
 
 priv fn Purse.hold(mut p: Purse, s: store.Store, want: u64, need: store.Need) -> bool {
     if want <= p.held { return true }
-    if !s.take_memory(want - p.held, need) { return false }
+    let more = want - p.held
+    if !s.take_memory(more, need) {
+        if !p.is_urgent || need is .Elastic { return false }
+        if p.saved >= more {
+            p.use_some(more)
+            return true
+        }
+        if more > A_LOAN || !s.take_memory(more, .Urgent) { return false }
+    }
     p.held = want
     true
+}
+
+/// Saves what working on disk takes at least, for so many that do. False if others may need it more.
+fn Purse.save(mut p: Purse, s: store.Store, count: u64) -> bool {
+    let bytes = count * LEAST_BLOCKS * s.temp_block()
+    if !p.hold(s, p.used + bytes, .Elastic) { return false }
+    p.used += bytes
+    p.saved += bytes
+    true
+}
+
+/// Sees to it that so many bytes are saved.
+fn Purse.save_up_to(mut p: Purse, s: store.Store, bytes: u64) fails { expr.Error } {
+    if bytes <= p.saved { return }
+    p.must(s, bytes - p.saved)?
+    p.saved = bytes
+}
+
+/// The same if there's as much again as was given back before.
+fn Purse.save_again(mut p: Purse, s: store.Store, bytes: u64) {
+    if bytes <= p.saved || !s.take_memory(bytes - p.saved, .Urgent) { return }
+    p.held += bytes - p.saved
+    p.used += bytes - p.saved
+    p.saved = bytes
+}
+
+/// It can be used from now on.
+fn Purse.use_saved(mut p: Purse) { p.use_some(p.saved) }
+
+priv fn Purse.use_some(mut p: Purse, bytes: u64) {
+    p.saved -= bytes
+    p.used -= bytes
+}
+
+/// Lets go of some of it that's somebody else's now.
+fn Purse.spend_saved(mut p: Purse, bytes: u64) {
+    p.use_some(bytes)
+    p.held -= bytes
+}
+
+/// Saves it in another purse.
+fn Purse.leave(mut p: Purse, mut to: Purse, bytes: u64) {
+    p.saved -= bytes
+    p.pass(mut to, bytes)
+    to.saved += bytes
+}
+
+/// The same for some of it, in another purse.
+fn Purse.pass_saved(mut p: Purse, mut to: Purse, bytes: u64) {
+    p.saved -= bytes
+    p.pass(mut to, bytes)
+    to.give(bytes)
 }
 
 /// Keeps the memory for whatever comes next.
@@ -79,6 +149,17 @@ fn Purse.pass(mut p: Purse, mut to: Purse, bytes: u64) {
     p.held -= bytes
     to.used += bytes
     to.held += bytes
+}
+
+/// What a statement needs that must run now.
+fn Purse.stake(mut p: Purse, s: store.Store, bytes: u64) -> store.Stake fails { expr.Error } {
+    if s.take_to_start(bytes, .Ordinary) is .Some(x) { return x }
+    if !p.is_urgent { fail expr.out_of_memory() }
+    if p.saved >= bytes {
+        p.spend_saved(bytes)
+        return s.stake_from(bytes)
+    }
+    s.take_to_start(bytes, .Urgent) ?? fail expr.out_of_memory()
 }
 
 // ---- the current row's big values ----
@@ -403,11 +484,20 @@ fn Purse.settle(mut p: Purse, s: store.Store) {
     p.held = p.used
 }
 
+/// Gives back what it holds beyond `bytes`, unless that's in use.
+fn Purse.settle_to(mut p: Purse, s: store.Store, bytes: u64) {
+    let keep = std.num.max(p.used, bytes)
+    if p.held <= keep { return }
+    s.give_memory(p.held - keep)
+    p.held = keep
+}
+
 /// The statement is over, and so is its last row.
 fn Purse.close(mut p: Purse, s: store.Store) {
     for i in 0..p.asks.len() { p.asks[i].close(s) }
     p.asks.clear()
     p.waits_for = .None
+    p.use_saved()
     p.rest(s)
 }
 
@@ -416,6 +506,7 @@ fn Purse.empty(mut p: Purse, s: store.Store) {
     p.close(s)
     s.give_memory(p.held)
     p.used = 0
+    p.saved = 0
     p.held = 0
 }
 

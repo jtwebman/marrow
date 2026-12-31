@@ -1,0 +1,310 @@
+/// A statement pays for all that running it takes before it starts, and nothing that must go on needs more later.
+namespace marrow
+
+/// Uses up all memory but `left`.
+priv fn use_up(db: Db, left: u64) -> u64 {
+    let (sum, step): (u64, u64) = (0, 1 << 22)
+    while step > left { if db.house.store.take_shared(step) { sum += step } else { step /= 2 } }
+    sum
+}
+
+/// The same of what only messages and commits may have. Returns how much that was.
+priv fn use_up_messages(db: Db) -> Vec<u64> {
+    let (all, step): (Vec<u64>, u64) = ([], 256 << 10)
+    while step > 0 { if db.house.store.take_buffer(step, 0) { all.push(step) } else { step /= 2 } }
+    all
+}
+
+/// Runs `script` without any of that either.
+priv fn do_with_nothing(db: Db, mut c: Connection, script: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let taken = use_up(db, 0)
+    let last = use_up_messages(db)
+    let got: Result<(), expr.Error> = try { let _ = c.run(script)? }
+    for n in last { db.house.store.give_buffer(n) }
+    db.house.store.give_shared(taken)
+    how_it_went(got)
+}
+
+priv fn how_it_went(got: Result<(), expr.Error>) -> str { if got is .Err(e) { "${e.code} ${e.message}" } else { "" } }
+
+/// Runs `script` while there's no memory left at all.
+priv fn do_without(db: Db, mut c: Connection, script: str) needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } {
+    let taken = use_up(db, 0)
+    let got: Result<(), expr.Error> = try { let _ = c.run(script)? }
+    db.house.store.give_shared(taken)
+    std.test.assert_eq("$script: ${how_it_went(got)}", got.is_ok(), true)
+}
+
+priv fn count_of(mut c: Connection, query: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } { if c.query(query, [])?.rows[0][0] is .Int8(n) { n } else { -1 } }
+
+priv fn read_all(mut c: Connection, query: str) needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    c.start(query, [])?
+    while c.fetch()? {}
+}
+
+test "what a statement paid is given back whichever way it ends" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = open("app.db", Options {})?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        must_do(mut c, "create table t (id int primary key, v text); insert into t select i, repeat('x', 100) from generate_series(1, 5000) i; create table u (id int primary key references t on delete cascade); insert into u select id from t; create table w (id int primary key references t deferrable initially deferred); insert into w select 5000")
+        let query = "select a.id, b.v from t a join t b on b.id = 5001 - a.id"
+        let (idle, hands) = (0u64, Hands.new())
+        for way in 0u64..13 {
+            for again in 0u64..5 {
+                let is_open = way >= 5 && way <= 9
+                if is_open { must_do(mut c, "begin") }
+                match way {
+                    0 => read_all(mut c, query)?
+                    1 => assert (try c.query("select 10 / (id - 4000) from t", [])) is .Err(_)
+                    2 => {
+                        assert begin_query(mut c, query)? && c.talk.held() > 20_000
+                        c.cancel()
+                    }
+                    // The next statement drops it.
+                    3 => assert begin_query(mut c, query)?
+                    4 => assert (try c.query("insert into t values (1, 'twice')", [])) is .Err(_)
+                    5 => must_do(mut c, "declare x cursor for $query; fetch 10 from x; close x")
+                    6 => must_do(mut c, "declare x cursor for $query; fetch 10 from x")
+                    7 => must_do(mut c, "declare x scroll cursor for $query; fetch 10 from x; fetch backward 5 from x")
+                    8 => must_do(mut c, "delete from t where id < 1000")
+                    9 => assert (try c.run("savepoint a; update t set id = 5000 where id = 1")) is .Err(_)
+                    10 => {
+                        let other = db.connect()?
+                        let got = try begin_query(mut other, query)
+                        other.close()
+                        assert got is .Ok(true)
+                    }
+                    11 => assert (try c.query("delete from t where id = 5000", [])) is .Err(_)
+                    _ => {
+                        c.copy_out("copy t to stdout")?
+                        c.cancel()
+                    }
+                }
+                if is_open { must_do(mut c, "rollback") }
+                must_do(mut c, "select 1")
+                // What was rolled back is only gone after a flush.
+                let _ = db.house.desk.tick(db.house.store)
+                db.work_through(mut hands)
+                let used = db.memory_used()
+                // Plans of the first rounds stay.
+                if again < 2 { idle = std.num.max(used, if again == 0 { 0 } else { idle }) } else {
+                    std.test.assert_eq("way $way: $idle bytes became $used", used <= idle, true)
+                }
+            }
+        }
+    }
+}
+
+test "a statement without memory is refused, and leaves the connection as it was" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = open("app.db", Options { memory_mb: 16 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        must_do(mut c, "create table t (id int primary key, v text); insert into t select i, repeat('x', 100) from generate_series(1, 1000) i")
+        let join = "select a.id from t a join t b using (id) order by b.v"
+        for in_block in [false, true] {
+            if in_block { must_do(mut c, "begin; insert into t values (2000, 'new')") }
+            let taken = use_up(db, 8 << 10)
+            let got: Result<(), expr.Error> = try { let _ = c.run(join)? }
+            db.house.store.give_shared(taken)
+            std.test.assert_eq("refused", how_it_went(got), "53200 out of memory")
+            if in_block {
+                std.test.assert_eq("the block failed", (try c.run("select 1")) is .Err(_), true)
+                must_do(mut c, "rollback")
+            }
+            std.test.assert_eq("it goes on", count_of(mut c, "select count(*) from t")?, 1000)
+        }
+    }
+}
+
+test "a statement pays by how many tables it goes through" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = open("app.db", Options {})?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        must_do(mut c, "create table t (id int primary key, v text); insert into t select i, repeat('x', 100) from generate_series(1, 1000) i; create view v1 as select a.id, b.v from t a cross join t b; create view v2 as select a.id, b.v from v1 a cross join v1 b; create view v3 as select a.id, b.v from v2 a cross join v2 b")
+        let paid: Vec<u64> = []
+        for from in ["t", "t a cross join t b", "v1", "v2", "v3"] {
+            assert begin_query(mut c, "select 1 from $from")?
+            paid.push(c.talk.client.room())
+        }
+        c.cancel()
+        std.test.assert_eq("nothing runs", c.talk.client.room(), 0)
+        // A leaf of 8 KB and 64 rows for each.
+        let one = store.scan_room(8192, 64)
+        std.test.assert_eq("one table: ${paid[0]}", paid[0] >= one && paid[0] < one + (16 << 10), true)
+        for (i, tables) in [(1u64, 2u64), (2, 2), (3, 4), (4, 8)] { std.test.assert_eq("$tables tables: ${paid[i]}", paid[i] >= tables * one && paid[i] < 2 * tables * (one + (8 << 10)), true) }
+    }
+}
+
+// ---- with no memory left ----
+
+test "COMMIT and ROLLBACK need no memory" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = open("app.db", Options { memory_mb: 16 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        must_do(mut c, "create table t (id int primary key, v text); insert into t select i, repeat('x', 100) from generate_series(1, 1000) i")
+        for ending in ["rollback", "commit"] {
+            must_do(mut c, "begin; update t set v = '$ending'; savepoint a; delete from t where id < 10; rollback to a")
+            do_without(db, mut c, ending)
+            std.test.assert_eq(ending, c.state() is .Idle, true)
+        }
+        std.test.assert_eq("only the commit counts", count_of(mut c, "select count(*) from t where v = 'commit'")?, 1000)
+    }
+}
+
+test "a cursor that's open goes on and closes with no memory left" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = open("app.db", Options { memory_mb: 16 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        must_do(mut c, "create table t (id int primary key, v text); insert into t select i, repeat('x', 100) from generate_series(1, 1000) i")
+        for query in ["select id, v from t", "select a.id, b.v from t a join t b on b.id = 1001 - a.id", "select id, v from t order by v, id desc", "with x as (select id from t where id < 900) select a.id, (select count(*) from t b where b.id = a.id) from x a"] {
+            must_do(mut c, "begin; declare x cursor for $query; fetch 10 from x")
+            for _ in 0..5 { do_without(db, mut c, "fetch 20 from x") }
+            do_without(db, mut c, "move 100 in x")
+            do_without(db, mut c, "close x")
+            must_do(mut c, "commit")
+        }
+    }
+}
+
+test "a cursor over a join that's on disk goes on with no memory left" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = open("app.db", Options { memory_mb: 16 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        must_do(mut c, "create table t (id int primary key, k int, v text); insert into t select i, i / 3, repeat('x', 400) from generate_series(0, 11999) i")
+        for query in ["select a.id, a.v, b.id, b.v from t a join t b on b.k + 0 = a.k + 0", "select a.id, a.v, b.id, b.v from t a full join t b on b.k + 1 = a.k + 0"] {
+            must_do(mut c, "begin; declare x cursor for $query; fetch 10 from x")
+            std.test.assert_eq("it's on disk", db.house.store.temp_used().0 > 0, true)
+            for _ in 0..20 { do_without(db, mut c, "fetch 200 from x") }
+            do_without(db, mut c, "close x")
+            must_do(mut c, "commit")
+        }
+    }
+}
+
+test "a query that's half read goes on with no memory left" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = open("app.db", Options { memory_mb: 16 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        must_do(mut c, "create table t (id int primary key, v text); insert into t select i, repeat('x', 100) from generate_series(1, 5000) i")
+        for query in ["select id, v from t", "select a.id, b.v from t a join t b on b.id = 5001 - a.id"] {
+            assert begin_query(mut c, query)?
+            let (n, taken) = (c.rows(), use_up(db, 0))
+            let got: Result<(), expr.Error> = try { while c.fetch()? { n += c.rows() } }
+            db.house.store.give_shared(taken)
+            std.test.assert_eq("$query: ${how_it_went(got)}", n, 5000)
+        }
+    }
+}
+
+test "foreign keys and checks at commit need no more memory than the statements paid" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = open("app.db", Options { memory_mb: 16 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        must_do(mut c, "create table p (id int primary key, v text); insert into p select i, repeat('x', 100) from generate_series(1, 100) i")
+        must_do(mut c, "create table later (id int primary key, p int references p deferrable initially deferred); create index on later (p)")
+        // A child whose parent comes later, and a parent that goes and comes back.
+        must_do(mut c, "begin; insert into later values (1, 200); insert into p values (200, 'late')")
+        do_without(db, mut c, "commit")
+        must_do(mut c, "begin; delete from p where id = 200; insert into p values (200, 'again')")
+        do_without(db, mut c, "commit")
+        std.test.assert_eq("both are there", count_of(mut c, "select count(*) from p join later on later.p = p.id")?, 1)
+        // And one that really fails says why.
+        must_do(mut c, "begin; delete from p where id = 200")
+        let taken = use_up(db, 0)
+        let got: Result<(), expr.Error> = try { let _ = c.run("commit")? }
+        db.house.store.give_shared(taken)
+        std.test.assert_eq("refused: ${how_it_went(got)}", got is .Err(e) && e.code == "23503", true)
+    }
+}
+
+test "what a commit checks was paid when the rows changed, however long the keys are" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = open("app.db", Options { memory_mb: 16 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        // An index takes keys of about 1,000 bytes. A row that refers to one can have more.
+        must_do(mut c, "create table p (k text collate \"C\" primary key, n int); create table f (id int primary key, k text collate \"C\" references p deferrable initially deferred)")
+        must_do(mut c, "create table pp (a text collate \"C\", b text collate \"C\", n int, primary key (a, b)); create table ff (id int primary key, a text collate \"C\", b text collate \"C\", foreign key (a, b) references pp deferrable)")
+        must_do(mut c, "insert into p select repeat(chr(65 + i % 26), 900) || i, i from generate_series(1, 300) i; insert into f select n, k from p where n <= 100")
+        must_do(mut c, "insert into pp select repeat(chr(65 + i % 26), 480) || i, repeat('b', 490) || i, i from generate_series(1, 50) i; insert into ff select n, a, b from pp where n <= 10; create index on ff (a, b)")
+        // Here the index only leads to the row, which has another long key.
+        must_do(mut c, "create table u (id text collate \"C\" primary key, k text collate \"C\" unique); create table g (id int primary key, k text collate \"C\" references u (k) deferrable initially deferred)")
+        must_do(mut c, "insert into u select repeat('i', 900) || i, repeat(chr(65 + i % 26), 900) || i from generate_series(1, 60) i; insert into g select i, repeat(chr(65 + i % 26), 900) || i from generate_series(1, 20) i")
+        let good = [
+            // Rows that refer to what comes later.
+            "insert into f select 1000 + i, repeat('n', 950) || i from generate_series(1, 20) i; insert into p select k, id from f where id > 1000"
+            "insert into f select 2000, repeat('m', 950); update p set k = repeat('m', 950) where n = 300"
+            // Keys that go, that nobody refers to or that come back.
+            "delete from p where n between 101 and 250"
+            "delete from p where n <= 60; insert into p select repeat(chr(65 + i % 26), 900) || i, i from generate_series(1, 60) i"
+            "set constraints all deferred; delete from pp; insert into pp select repeat(chr(65 + i % 26), 480) || i, repeat('b', 490) || i, i from generate_series(1, 50) i"
+            "insert into g select 1000 + i, repeat('n', 950) || i from generate_series(1, 20) i; insert into u select repeat('j', 900) || id, k from g where id > 1000"
+            "update u set k = repeat('m', 950) where id = repeat('i', 900) || 50; insert into g values (2000, repeat('m', 950))"
+            "savepoint a; delete from p where n = 1; rollback to a; insert into f values (3000, repeat('z', 900)); delete from f where id = 3000"
+        ]
+        for script in good {
+            must_do(mut c, "begin; $script")
+            std.test.assert_eq("commit after $script", do_with_nothing(db, mut c, "commit"), "")
+        }
+        for script in ["delete from p where n = 1", "insert into f values (4000, repeat('y', 900))", "insert into f values (4000, repeat('y', 6000))", "insert into g values (4000, repeat('y', 900))", "delete from u where id = repeat('i', 900) || 1", "set constraints all deferred; delete from pp where n = 3", "set constraints all deferred; insert into ff values (4000, repeat('y', 500), repeat('y', 500))"] {
+            must_do(mut c, "begin; $script")
+            let got = do_with_nothing(db, mut c, "commit")
+            std.test.assert_eq("commit after $script: $got", got.starts_with("23503"), true)
+            std.test.assert_eq("it's over", c.state() is .Idle, true)
+        }
+        std.test.assert_eq("nothing else was lost", count_of(mut c, "select count(*) from f")?, 121)
+    }
+}
+
+test "COMMIT and ROLLBACK go through even if messages have the last memory" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = open("app.db", Options { memory_mb: 16 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        must_do(mut c, "create table t (id int primary key, v text); insert into t select i, repeat('x', 100) from generate_series(1, 1000) i")
+        for ending in ["rollback", "commit"] {
+            must_do(mut c, "begin; update t set v = '$ending'; savepoint a; delete from t where id < 10; rollback to a")
+            std.test.assert_eq(ending, do_with_nothing(db, mut c, ending), "")
+            std.test.assert_eq(ending, c.state() is .Idle, true)
+        }
+        std.test.assert_eq("only the commit counts", count_of(mut c, "select count(*) from t where v = 'commit'")?, 1000)
+    }
+}
+
+test "a commit that can't keep the rest of a cursor's rows undoes everything and leaves the connection as it was" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = open("app.db", Options { memory_mb: 16 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        must_do(mut c, "create table t (id int primary key, v text); insert into t select i, repeat('x', 100) from generate_series(1, 5000) i")
+        for query in ["select id, v from t", "select id, v from t order by v, id desc"] {
+            must_do(mut c, "begin; declare x cursor with hold for $query; fetch 10 from x; insert into t values (9000, 'new'); delete from t where id = 1")
+            std.test.assert_eq("commit without memory", do_with_nothing(db, mut c, "commit"), "53200 out of memory")
+            std.test.assert_eq("it's over", c.state() is .Idle, true)
+            std.test.assert_eq("the cursor is gone", count_of(mut c, "select count(*) from pg_cursors")?, 0)
+            std.test.assert_eq("nothing was saved", count_of(mut c, "select count(*) from t where id between 1 and 5000")? == 5000 && count_of(mut c, "select count(*) from t")? == 5000, true)
+            must_do(mut c, "begin; declare x cursor with hold for $query; fetch 10 from x; commit")
+            std.test.assert_eq("with memory it keeps them", c.run("fetch all from x")?.len() > 0, true)
+            must_do(mut c, "close x")
+        }
+    }
+}

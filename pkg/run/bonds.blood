@@ -81,6 +81,7 @@ pub struct Bonds {
     most_memory: u64
     /// None or one. It belongs to the transaction, and not to the statement.
     late: Vec<Late>
+    is_urgent: bool
 }
 
 priv struct Ledger {
@@ -102,12 +103,38 @@ priv struct Ledger {
     sequels: Vec<Sequel>
     sequel: u64
     running: Vec<Run>
+    /// What's saved for each key, once the transaction ends.
+    saves: u64
 }
 
 /// What the whole transaction keeps to, if it does.
 priv struct Ground { kept: Option<store.Snapshot>, until: u64 }
 
-fn Bonds.new() -> Bonds { Bonds { ledger: [], paid: 0, most_memory: 0, late: [] } }
+fn Bonds.new() -> Bonds { Bonds { ledger: [], paid: 0, most_memory: 0, late: [], is_urgent: false } }
+
+/// The transaction only waits for its checks. They use what was paid for them, and may use the last memory there is.
+fn Bonds.end_soon(mut b: Bonds, s: store.Store) {
+    b.is_urgent = true
+    if b.late.is_empty() { return }
+    let size = ledger_size()
+    if b.ledger.is_empty() {
+        if b.paid < size && b.late[0].purse.saved >= size - b.paid {
+            b.late[0].purse.spend_saved(size - b.paid)
+            b.paid = size
+        }
+        if b.paid < size { return }
+        b.ledger.push(Ledger.new(b.most_memory))
+    }
+    b.ledger[0].purse.is_urgent = true
+    b.late[0].hand_over(s, mut b.ledger[0].purse)
+    // Locks are counted once they're there.
+    let locks = std.num.min(LAST_LOCKS, b.ledger[0].purse.saved)
+    b.ledger[0].purse.spend_saved(locks)
+    s.give_memory(locks)
+    b.ledger[0].saves = b.ledger[0].purse.saved
+}
+
+fn ledger_size() -> u64 { std.mem.size_of<Ledger>() }
 
 /// Before a statement that changes rows.
 fn Bonds.begin(mut b: Bonds, most_memory: u64) {
@@ -121,10 +148,11 @@ priv fn Bonds.open(mut b: Bonds, s: store.Store) fails { expr.Error } {
     if b.ledger.len() > 0 { return }
     if !b.pay(s, std.mem.size_of<Ledger>()) { fail expr.out_of_memory() }
     b.ledger.push(Ledger.new(b.most_memory))
+    b.ledger[0].purse.is_urgent = b.is_urgent
 }
 
 priv fn Bonds.pay(mut b: Bonds, s: store.Store, need: u64) -> bool {
-    if need > b.paid && !s.take_memory(need - b.paid, .Ordinary) { return false }
+    if need > b.paid && !s.take_memory(need - b.paid, if b.is_urgent { .Urgent } else { .Ordinary }) { return false }
     if need < b.paid { s.give_memory(b.paid - need) }
     b.paid = need
     true
@@ -162,6 +190,8 @@ fn Bonds.held(b: Bonds) -> u64 { b.paid + (if b.late.len() > 0 { b.late[0].purse
 fn Bonds.end(mut b: Bonds, s: store.Store) {
     if b.late.len() > 0 { b.late[0].close(s) }
     b.late = []
+    b.is_urgent = false
+    if b.ledger.len() > 0 { b.ledger[0].purse.is_urgent = false }
 }
 
 priv fn Bonds.open_late(mut b: Bonds, s: store.Store) fails { expr.Error } { if b.late.is_empty() { b.late.push(Late.new(s, b.most_memory)?) } }
@@ -192,10 +222,10 @@ fn Bonds.catch_up(mut b: Bonds, most_memory: u64, rules: Option<Vec<u32>>) {
 /// All that `catch_up` asked for is checked.
 fn Bonds.caught_up(mut b: Bonds, s: store.Store, has_savepoints: bool) fails { expr.Error } { if is_firing(b.late) { b.late[0].fired(s, has_savepoints)? } }
 
-priv fn Bonds.add_late(mut b: Bonds, s: store.Store, child: catalog.Table, rule: u64, row_key: [u8]) fails { store.Stop, expr.Error } {
+priv fn Bonds.add_late(mut b: Bonds, s: store.Store, child: catalog.Table, rule: u64, row_key: [u8], values: [types.Value]) fails { store.Stop, expr.Error } {
     b.open_late(s)?
     let id = child.rules[rule].id
-    b.late[0].add(s, child.id, id, head_of(.Referring, child.id, id, row_key), [])?
+    b.late[0].add(s, child.id, id, head_of(.Referring, child.id, id, row_key), values, child)?
 }
 
 // ---- while a statement changes rows ----
@@ -203,7 +233,7 @@ priv fn Bonds.add_late(mut b: Bonds, s: store.Store, child: catalog.Table, rule:
 /// Looks after a new row, or one whose columns of the constraint changed. If it stops, do it again with the same one.
 fn Bonds.refer(mut b: Bonds, s: store.Store, mut w: store.Worker, mut t: store.Txn, child: catalog.Table, rule: u64, values: [types.Value], row_key: [u8], sight: Sight, env: types.Env) fails { store.Stop, expr.Error } {
     if refers_to_none(child.rules[rule], values) { return }
-    if waits(b.late, child.rules[rule]) { return b.add_late(s, child, rule, row_key)? }
+    if waits(b.late, child.rules[rule]) { return b.add_late(s, child, rule, row_key, values)? }
     b.open(s)?
     b.ledger[0].refer(s, mut w, mut t, child, rule, values, row_key, sight, env)?
 }
@@ -211,7 +241,7 @@ fn Bonds.refer(mut b: Bonds, s: store.Store, mut w: store.Worker, mut t: store.T
 /// A row has another key now, and a queue may only know the old one.
 fn Bonds.follow(mut b: Bonds, s: store.Store, child: catalog.Table, rule: u64, row_key: [u8]) fails { store.Stop, expr.Error } {
     if waits(b.late, child.rules[rule]) {
-        if b.is_due(.Some([child.rules[rule].id])) { b.add_late(s, child, rule, row_key)? }
+        if b.is_due(.Some([child.rules[rule].id])) { b.add_late(s, child, rule, row_key, [])? }
         return
     }
     if b.ledger.len() > 0 && b.ledger[0].unsure > 0 { b.ledger[0].follow(s, child, rule, row_key)? }
@@ -276,14 +306,20 @@ priv fn Bonds.go_on(mut b: Bonds, s: store.Store, mut w: store.Worker, mut t: st
     let none = Batch.new()
     let out = run.step(s, mut w, mut t, sight, sequels[i].plan, numbers, mut b, mut none)
     b.ledger[0].sequels = sequels
-    if out is .Done { .. } { run.close(s) } else { b.ledger[0].running.push(run) }
+    if !(out is .Done { .. }) {
+        b.ledger[0].running.push(run)
+        return out
+    }
+    run.hand_back(mut b.ledger[0].purse)
+    run.close(s)
+    b.ledger[0].purse.save_again(s, b.ledger[0].saves)
     out
 }
 
 priv fn Ledger.new(most_memory: u64) -> Ledger {
     Ledger {
         purse: Purse.new(most_memory), kin: [], ties: [], glance: .None, keep: .None, queue: Rack.new(), place: Place.new(), unsure: 0, doing: .Next
-        event: Event { sort: .Referring, table: 0, rule: 0, key: [], values: [] }, fresh: .None, c: Current.new(), body: [], is_turned: false, sequels: [], sequel: 0, running: []
+        event: Event { sort: .Referring, table: 0, rule: 0, key: [], values: [] }, fresh: .None, c: Current.new(), body: [], is_turned: false, sequels: [], sequel: 0, running: [], saves: 0
     }
 }
 
@@ -301,6 +337,7 @@ fn Ledger.close(mut b: Ledger, s: store.Store) {
     b.purse = Purse.new(0)
     b.sequels.clear()
     b.unsure = 0
+    b.saves = 0
     b.doing = .Next
     b.c = Current.new()
     b.body = []
@@ -677,7 +714,7 @@ priv fn Ledger.mind(mut b: Ledger, s: store.Store, mut w: store.Worker, mut t: s
     let old = b.event.values[..f.view().columns.len()].to_vec()
     if how is .NoAction && !is_firing(late) && waits(late, child.rules[place]) {
         if late.is_empty() { late.push(Late.new(s, b.purse.most)?) }
-        late[0].add(s, b.event.table, rule, head_of(sort, b.event.table, rule, []), b.event.values)?
+        late[0].add(s, b.event.table, rule, head_of(sort, b.event.table, rule, []), b.event.values, child)?
         return false
     }
     // Another row may have the key now.
@@ -689,7 +726,15 @@ priv fn Ledger.mind(mut b: Ledger, s: store.Store, mut w: store.Worker, mut t: s
     b.sequel = i
     b.fresh = .Some(s.snapshot(g.until))
     let params = if b.sequels[i].takes_new { b.event.values.clone() } else { old }
-    b.running.push(Run.new(b.sequels[i].plan, With { params, env: child.env_with(env), most_memory: b.purse.most })?)
+    let room = b.purse.stake(s, b.sequels[i].plan.room(s.page_size()))?
+    let run = Run.new(b.sequels[i].plan, room, With { params, env: child.env_with(env), most_memory: b.purse.most }) catch {
+        e => {
+            s.give_started(room)
+            fail e
+        }
+    }
+    if b.purse.is_urgent { run.end_soon(mut b.purse) }
+    b.running.push(run)
     true
 }
 
