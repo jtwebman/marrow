@@ -20,6 +20,7 @@ END $$;
 
 **What works**
 - **Variables** of any type, also a domain, an enum, `t.column%TYPE`, `t%ROWTYPE` and `record`, with `CONSTANT`, `NOT NULL`, a default and `ALIAS FOR`. Assigning to a field of a row and to an element of an array.
+- **A variable declared with a table or composite type** has fields from the start. In `DECLARE r t;`, if `t` has a column `a`, reading `r.a` before assigning it gives null. Assignments to fields keep their types, including domain checks, length limits and numeric precision.
 - **`IF`, `CASE`, `LOOP`, `WHILE`, `FOR`** over numbers, a query or an `EXECUTE`, **`FOREACH`** over an array, also with `SLICE`, and `EXIT`, `CONTINUE` and `RETURN`, with labels.
 - **SQL:** every statement that you can send yourself, also `CREATE TABLE` and its like, with `INTO` and `INTO STRICT`, `PERFORM`, `EXECUTE .. USING`, `FOUND` and `GET DIAGNOSTICS`.
 - **Errors:** `EXCEPTION WHEN`, `RAISE` with all its options, `ASSERT`, `SQLSTATE`, `SQLERRM` and `GET STACKED DIAGNOSTICS`. What a block did before its error is undone, as in Postgres.
