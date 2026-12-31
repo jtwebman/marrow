@@ -1273,12 +1273,19 @@ Before step 5, because everything should work before we test connections and spe
 - done when: the steps "prisma migrate dev" and "made without migrations" of `compat/prisma` and `compat/efcore` give the same as stock.
 
 ### S6-14e `pg_stat_activity`
-- status: todo
+- status: doing
 - deps: S6-14
 - do: who is connected, since when, from where, as what application, in which state and with which query, seen by others as rights allow. What a session is doing is only known to the thread that serves it (`Seat` in `pkg/front/host.blood`), so it needs a list that all threads can read, kept without slowing down small queries, with the memory for query texts counted. Until then it's `0A000`: no rows that are made up.
 - why: **pgAdmin can't connect without it.** The fourth thing it asks is `pg_stat_gssapi`, one row for each session.
 - note: Laravel's `php artisan db:show` counts its rows and fails without it, with and without `--counts`.
 - done when: `compat/laravel` gives the same as stock, and with many clients on many threads each row is what that client is doing or just did.
+
+### S6-14k `pg_cancel_backend` and `pg_terminate_backend`
+- status: todo
+- deps: S6-14e
+- do: stop another session's query, or the session, by its number in `pg_stat_activity`. Superusers may stop anyone, others themselves and the roles that they're a member of. Both are `0A000` until then. The server has a way to reach a session's thread already (`Front.cancel`, `Posts.tell`), and the library has none.
+- why: whoever sees a query that hangs, or a forgotten transaction that holds a lock, wants to end it. Test runners do it to all others before they drop a database.
+- done when: both do in the server and in the library what they do in stock, for a session that's idle, runs, waits for a lock, sleeps or commits, and nobody can stop whom they mayn't.
 
 ### S6-14b `ltree`: paths in a tree
 - status: todo

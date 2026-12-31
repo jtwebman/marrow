@@ -22,8 +22,8 @@ OWN = """pg_class pg_attribute pg_namespace pg_index pg_constraint pg_attrdef pg
     pg_extension pg_foreign_table pg_foreign_server pg_foreign_data_wrapper pg_user_mapping pg_partitioned_table
     pg_statistic_ext pg_publication pg_publication_rel pg_publication_namespace pg_subscription pg_event_trigger
     pg_seclabel pg_shseclabel pg_default_acl pg_init_privs pg_db_role_setting""".split()
-# Views about the session itself, whose rows it makes when they're read.
-VIEWS = ["pg_prepared_statements", "pg_cursors"]
+# Views about the session itself or everyone's, whose rows it makes when they're read.
+VIEWS = ["pg_prepared_statements", "pg_cursors", "pg_stat_activity", "pg_stat_gssapi", "pg_stat_ssl"]
 CASTS = " and ".join(f"{end} in (select oid from pg_type where typname::text = any (array{TYPES}) and typnamespace = 11)" for end in ("castsource", "casttarget"))
 # Tables with the same rows in every database, and which of them.
 FIXED = {

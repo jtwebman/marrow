@@ -7,6 +7,7 @@ import datetime as dt
 import enum
 import sys
 import threading
+import time
 import uuid
 from decimal import Decimal
 
@@ -424,5 +425,47 @@ with psycopg.connect(where, autocommit=True) as conn:
             print(len(got), got[:3], got[-1])
 
     asyncio.run(worker())
+    step("who is connected")
+    everyone = """select state, wait_event_type, wait_event, usename, datid = (select oid from pg_database where datname = current_database()), usesysid::regrole, application_name, client_addr, client_hostname,
+        client_port > 0, backend_start < query_start, xact_start is not null, xact_start <= query_start, query_start <= state_change, backend_xid is not null, leader_pid, query, backend_type
+        from pg_stat_activity where application_name like 'who %' order by application_name"""
+    with psycopg.connect(where, application_name="who a") as a, psycopg.connect(where, application_name="who b", autocommit=True) as b:
+        def look(what):
+            time.sleep(0.2)
+            print(what, conn.execute(everyone).fetchall())
+
+        def runs(sql):
+            t = threading.Thread(target=lambda: failing(b.execute, sql))
+            t.start()
+            time.sleep(0.2)
+            return t
+
+        look("just came")
+        a.execute("select %s::int", [1])
+        look("in a transaction")
+        a.execute("update people set score = 1 where id = 1")
+        look("changed something")
+        t = runs("update people set score = 2 where id = 1")
+        look("waits for a row")
+        failing(a.execute, "select 1 / 0")
+        t.join()
+        look("failed")
+        a.rollback()
+        look("rolled back")
+        a.execute("select pg_advisory_xact_lock(5)")
+        a.execute("lock table people")
+        for sql in ("select pg_advisory_lock(5)", "select count(*) from people", "select pg_sleep(5)"):
+            t = runs(sql)
+            look(sql)
+            b.cancel()
+            t.join()
+        a.rollback()
+        with b.cursor().copy("copy people from stdin"):
+            look("copies")
+        a.execute("set application_name to 'who c'")
+        a.commit()
+        look("another name")
+        print(conn.execute("select count(*) = 2, bool_or(g.gss_authenticated), bool_or(g.encrypted), bool_or(s.ssl), min(s.version) from pg_stat_activity a join pg_stat_gssapi g using (pid) join pg_stat_ssl s using (pid) where application_name like 'who %'").fetchall())
+    look("gone")
     conn.execute("drop table people, every, pairs")
 print("done")
