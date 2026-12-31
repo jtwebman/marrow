@@ -86,6 +86,15 @@ if [ -r /proc/self/status ] && [ "${OS:-}" != Windows_NT ]; then
   rm -f build/membench
   blood build membench.main -o build/membench
   ./build/membench "$folder" 16
+  rm -f build/crowdbench
+  blood build --release crowdbench.main -o build/crowdbench
+  wide=$(python3 -c 'print("select id, " + ", ".join(f"id + {i}" for i in range(300)) + " from t")')
+  for mb in 13 16 64 256; do
+    for query in "select id, v from t" "$wide"; do
+      MALLOC_MMAP_THRESHOLD_=131072 MALLOC_TRIM_THRESHOLD_=131072 ./build/crowdbench "$folder" $mb "$query"
+      rm -f "$folder/crowd$mb.db"*
+    done
+  done
   rm -f build/deep
   blood build --release sql_diff.main -o build/deep
   python3 scripts/stack.py build/deep
