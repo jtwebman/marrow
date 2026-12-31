@@ -28,6 +28,8 @@ Use 1 to 63 lowercase ASCII letters, digits, underscores or hyphens. A leading h
 
 The two databases use `shop.db` and `shop_test.db`. Each has its own `-wal` and may create history or temporary files. Keep those names for Marrow. Copying a live `.db` file alone can lose commits. See [storage and recovery](storage.md). The server still serves a single file per listener.
 
+Marrow stores the name of a root database inside both copies of its header. Moving `shop.db` and `shop.db-wal` to `test.db` and `test.db-wal` by hand fails the name check before recovery writes. To use a different name, restore a portable backup under that name. Standalone databases opened with `marrow.open` keep their existing naming behavior. Use fresh roots for development builds.
+
 ## marrow schema
 What's in a database, for people and for an AI that has to learn it without asking the system tables one question after another. It changes nothing.
 

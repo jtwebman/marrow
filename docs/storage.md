@@ -27,6 +27,7 @@ How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this s
 
 - Two bitmaps, stored as pages with each checkpoint: slots in use and page numbers in use. They're small (16 MB for 1 TB) and stay in memory.
 - The first 64 KB hold the two header copies, 32 KB apart so one bad spot is unlikely to hit both. Slots start after that.
+- For a database in a root, each header stores the filename alongside the database ID. Byte 1200 is its length, followed by up to 66 bytes including `.db`. A zero length means standalone. Both valid copies must agree. The reader compares the stored bytes to the supplied name and never uses them to construct a path. A portable backup omits this name. Restore takes the new name from the destination when opening in a root.
 - A slot is in one of these states: free, used, or **waiting** (replaced, but a checkpoint on disk or a backup still points to it).
 
 ## Log (`app.db-wal`)
