@@ -1,0 +1,91 @@
+namespace store
+
+test "dividing automatic reserves limits growth without cutting into the minimum" {
+    let big: u64 = 1 << 30
+    for page in [MIN_PAGE_SIZE, DEFAULT_PAGE_SIZE, 16384, 32768, MAX_PAGE_SIZE] {
+        let block = history_block(page)
+        let single = Reserve.Share
+        for stores in [1u64, 2, 3, 8, 128, 4096] {
+            let part = Reserve.Divided { stores }
+            assert part.ahead(big) == (32 << 20) / stores
+            assert part.log_ahead(big) == (32 << 20) / stores
+            assert part.history_ahead(block) == (4 << 20) / block / stores
+            assert part.for_deletes(big, block) == std.num.max(2, (2 << 20) / block / stores)
+            assert part.to_keep(big, block) == std.num.max(3, HISTORY_FILE / block / stores)
+            assert part.spare_blocks(block) == part.to_keep(big, block)
+            for bytes in [0u64, 8 * block, 32 * block, big] {
+                assert part.for_deletes(bytes, block) >= 2
+                assert part.to_keep(bytes, block) > part.for_deletes(bytes, block)
+                assert part.to_keep(bytes, block) <= single.to_keep(bytes, block)
+                assert part.ahead(bytes) <= single.ahead(bytes)
+                if stores == 1 {
+                    assert part.for_deletes(bytes, block) == single.for_deletes(bytes, block)
+                    assert part.to_keep(bytes, block) == single.to_keep(bytes, block)
+                    assert part.ahead(bytes) == single.ahead(bytes)
+                }
+            }
+        }
+    }
+}
+
+test "a divided reserve makes only the missing history blocks and reuses them on a full disk" {
+    for reserve in [Reserve.Divided { stores: 4 }, .Share, .Bytes { bytes: 1 << 20 }] {
+        provide { faultdisk.Disk, std.sys.SimFs } { reuse_after_trim(reserve)? }
+    }
+}
+
+priv fn reuse_after_trim(reserve: Reserve) needs { std.sys.Fs, faultdisk.Control } fails { Error, std.sys.IoError } {
+    let block = history_block(DEFAULT_PAGE_SIZE)
+    let how = HistoryHow { page_size: DEFAULT_PAGE_SIZE, blocks: 4, first_file: 1, reserve }
+    let h = History.new(TREE_PATH, 99, how)
+    defer h.free()
+    h.fit(if reserve is .Share { 4 << 20 } else { 1 << 30 })
+    h.make_ready()?
+    // Eight blocks for deletes, one ordinary block.
+    assert h.list.with({ mut l => l.last.len() == 8 && l.ready.len() == 1 })
+    let bytes = 0u64
+    for file in history_files_of(TREE_PATH)? {
+        bytes += std.sys.Fs.read(history_path(TREE_PATH, file))?.len()
+    }
+    assert bytes == 9 * block
+    h.trim()
+    faultdisk.Control.fill(0)
+    h.make_ready()?
+    assert h.is_ready(.Ordinary) && h.is_ready(.Delete)
+    assert h.list.with({ mut l => l.last.len() == 8 && l.ready.len() == 1 })
+}
+
+test "a divided reserve still commits and undoes deletes on a full disk through power loss" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let reserve = Reserve.Divided { stores: 4096 }
+        {
+            let OpenStore { store: s, writer: pw } = with_tree(2 * MIN_FRAMES, reserve)?
+            defer s.close()
+            let h = Hands.new(move pw)
+            let added = Txn.new()
+            for k in 0u64..3 { assert h.put(s, mut added, k, .Insert { body: row_of(k, 80) })? }
+            h.commit(s, mut added)?
+            faultdisk.Control.fill(0)
+            let undone = Txn.new()
+            assert h.put(s, mut undone, 0, .Delete)?
+            h.roll_back(s, mut undone)?
+            let kept = Txn.new()
+            assert h.put(s, mut kept, 1, .Delete)?
+            h.commit(s, mut kept)?
+            let lost = Txn.new()
+            assert h.put(s, mut lost, 2, .Delete)?
+            s.flush()?
+        }
+        faultdisk.Control.power_off(7)
+        assert faultdisk.Control.is_full()
+        let OpenStore { store: s, writer: pw } = reopened(2 * MIN_FRAMES, 8, reserve)?
+        defer s.close()
+        assert look_at_count(s, mut pw)? == 2
+        let h = Hands.new(move pw)
+        let last = Txn.new()
+        for k in [0u64, 2] { assert h.put(s, mut last, k, .Delete)? }
+        h.commit(s, mut last)?
+        assert look_at_count(s, mut h.pw)? == 0
+        assert no_holes(reserve)
+    }
+}

@@ -390,6 +390,7 @@ Three things, and each has a least that one change needs, whatever the size of t
 | `Reserve` | For | What it does |
 |---|---|---|
 | `Share` | files on a disk, the default | as in the table above |
+| `Divided` | a fixed number of open databases in a root | divide the automatic growth limits by the number of places, keeping the minimum needed for a change in each open database |
 | `Bytes` | someone who wants more or less | roughly this much beyond the least: half of it for deletes' history, a quarter for the log, a quarter for slots, and an eighth for blocks of history ahead of need. Files don't grow ahead by more than that |
 | `Nothing` | databases in memory, and in a browser, where zeros would use up the site's quota | see below |
 
