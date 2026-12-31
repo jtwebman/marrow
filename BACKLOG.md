@@ -617,8 +617,9 @@ Before step 5, because everything should work before we test connections and spe
 - A named database rejects a WAL with a valid region header from another database before recovery writes. The same check applies when opening the full path. A torn header can still be recovered from the other copy.
 - Named history, redo and temporary files include the database ID. Opening and restoring reject stale names and links before cleanup. Interrupted restores verify both WAL and history. Development roots with the previous temporary filenames require fresh files. No format bump.
 - Automatic disk reserves can share growth limits across a fixed number of open databases. Each keeps its minimum for writes, deletes and rollback.
+- `pkg/session/databases.blood` opens `postgres` and a bounded set of other databases on demand. Selection requires a name and an expected database ID. The internal session tests cover `CONNECT`, identity, restart, shared limits, queued work, rollback and backups. The tests supply the IDs directly. The listener still serves one file.
 - EF Core matches PostgreSQL on 44 of 45 steps. The remaining step calls `EnsureDeleted()` and stops at `DROP DATABASE` with `0A000`.
-- next: durable create/drop, authorization and lifecycle management, login routing with shared resources, and SQL and system tables. The listener still serves one file.
+- Next, persist child IDs and ownership for the maintenance database and handle interrupted drops. Connect the server to that catalog before enabling root logins. Keep authentication and plan caches separate for each store. Bound directory scans and account for the disk space retained by idle stores. SQL database commands and a root-wide `pg_database` are still pending.
 - done when: cross-database isolation and recovery tests pass, and Prisma, EF Core, Django and Rails can create and remove test databases on one server.
 
 ### S6-14k `pg_cancel_backend` and `pg_terminate_backend`
