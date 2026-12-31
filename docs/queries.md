@@ -455,7 +455,7 @@ These get `0A000`:
 - `VIRTUAL` generated columns. **Write `STORED`:** Postgres 18 and later take a column without either word as virtual, so that's refused too.
 - Random numbers, UUIDs, the clock, sequences and `current_user` in `CHECK` (all work in `DEFAULT`), reading a sequence like a table (`SELECT last_value FROM s`), and temporary and unlogged ones.
 - `IGNORE NULLS` in window functions, and `OVER` with aggregates that have an order of their own (`percentile_cont`), which Postgres refuses too.
-- `EXPLAIN` and the like. What `SET` can change is in `docs/server.md`.
+- `EXPLAIN` with `ANALYZE` and some other options (`docs/explain.md`). What `SET` can change is in `docs/server.md`.
 
 ## How it's tested
 

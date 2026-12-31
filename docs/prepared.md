@@ -26,7 +26,7 @@ DEALLOCATE by_id;
 - After `VACUUM` its portal is gone, also within the pipeline. In Postgres it's still there, but can't be run again.
 - `FETCH` or `MOVE` in a portal of the protocol whose statement changes rows is `55000` until the protocol's own `Execute` has run it.
 - A parameter type that doesn't exist is told when the statement is prepared (`42704`), even if nothing uses that parameter.
-- `EXPLAIN EXECUTE` and `CREATE TABLE .. AS EXECUTE` don't work yet.
+- `EXPLAIN EXECUTE` always shows `$1`, never the values (`docs/explain.md`). `CREATE TABLE .. AS EXECUTE` doesn't work yet.
 
 ## How it works
 

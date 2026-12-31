@@ -36,6 +36,17 @@ def source(name, count, src, is_cast):
     return src.strip()
 
 
+def written(operators, functions):
+    """How SQL writes what a source does, where that's not the source's own name: an operator with two sides, or else a function,
+    or else a prefix operator. `operators` are (name, whether it has two sides, source) and `functions` (name, source)."""
+    best = {}
+    for name, both, src in operators:
+        best.setdefault(src, (0 if both else 3, name))
+    for name, src in functions:
+        best[src] = min(best.get(src, (9, "")), (2 if name == src else 1, name))
+    return [f"    {src} {name}" for src, (_, name) in sorted(best.items(), key=lambda x: x[0].encode()) if name != src]
+
+
 def main():
     sys.stdout.reconfigure(newline="\n")
     with psycopg.connect("host=127.0.0.1 user=postgres dbname=postgres") as conn:
@@ -104,6 +115,10 @@ def main():
     for name, flags, result, args, variadic, defaults, _, src, arg_names, is_cast in functions:
         shown = ",".join(str(code[a]) for a in args or []) or "-"
         out.append(f"    {name} {flags} {code[result]} {shown} {code[variadic] if variadic else '-'} {defaults} {','.join(arg_names) if arg_names and any(arg_names) else '-'} {source(name, len(args or []), src, is_cast)}")
+    out += ['    """', ""]
+    out += ["/// How SQL writes what a source does, where that's not its own name: an operator or a function. Sorted by source.", 'priv const WRITTEN: str = """']
+    out += written([(row[0], row[1] != 0, source(row[4], 2, row[5], False)) for row in operators],
+                   [(name, source(name, len(args or []), src, is_cast)) for name, flags, _, args, _, _, _, src, _, is_cast in functions if flags[0] == "f" and flags[3] == "-" and not is_cast])
     out += ['    """', ""]
     out += ["/// The defaults of the last arguments, for functions that have them.", 'priv const DEFAULTS: str = """']
     for name, _, _, args, _, defaults, text, *_ in functions:

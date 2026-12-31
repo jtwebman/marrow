@@ -1,0 +1,107 @@
+/// The statement EXPLAIN: its options, and how a client gets a plan as rows. `explain.blood` says what's in them.
+namespace run
+
+/// The options, checked as Postgres checks them. What would need rows to be counted, or the statement to run, is refused.
+fn manner_of(ast: sql.Ast, options: sql.List<sql.Setting>) -> Manner fails { expr.Error } {
+    let how = Manner { verbose: false, json: false, generic: false }
+    let (runs, needs_run): (bool, Vec<str>) = (false, [])
+    let refused_ones: Vec<str> = []
+    for i in 0..options.len {
+        let x = ast.setting(ast.item(options, i))
+        let name: str = ast.text(x.name).to_owned()
+        match name {
+            "verbose" => how.verbose = copy.truth_of(ast, name, x.value)?
+            "generic_plan" => how.generic = copy.truth_of(ast, name, x.value)?
+            "analyze" => runs = copy.truth_of(ast, name, x.value)?
+            "wal" | "timing" => if copy.truth_of(ast, name, x.value)? { needs_run.push(std.text.ascii_upper_str(name)) }
+            "costs" | "buffers" | "settings" | "summary" | "memory" => if copy.truth_of(ast, name, x.value)? { refused_ones.push(std.text.ascii_upper_str(name)) }
+            "serialize" => {
+                let word = if x.value is .None { "text" } else { copy.word_of(ast, name, x.value)? }
+                match word {
+                    "none" | "off" => ()
+                    "text" | "binary" => needs_run.push("SERIALIZE")
+                    _ => fail refused_at("22023", "unrecognized value for EXPLAIN option \"serialize\": \"$word\"", ast.position(x.at))
+                }
+            }
+            "format" => {
+                let word = copy.word_of(ast, name, x.value)?
+                match word {
+                    "text" => how.json = false
+                    "json" => how.json = true
+                    "xml" | "yaml" => refused_ones.push("FORMAT ${std.text.ascii_upper_str(word)}")
+                    _ => fail refused_at("22023", "unrecognized value for EXPLAIN option \"format\": \"$word\"", ast.position(x.at))
+                }
+            }
+            _ => fail refused_at("42601", "unrecognized EXPLAIN option \"$name\"", ast.position(x.at))
+        }
+    }
+    if runs && how.generic { fail refused("22023", "EXPLAIN options ANALYZE and GENERIC_PLAN cannot be used together") }
+    if !runs && !needs_run.is_empty() { fail refused("22023", "EXPLAIN option ${needs_run[0]} requires ANALYZE") }
+    if runs { fail unsupported("EXPLAIN with ANALYZE", 0) }
+    if !refused_ones.is_empty() { fail unsupported("EXPLAIN with ${refused_ones[0]}", 0) }
+    how
+}
+
+/// What the client gets, whatever the statement would give.
+priv fn Manner.promise(how: Manner, params: Vec<types.Type>, now: i64) -> Promise {
+    Promise { params: params.clone(), declared: params.clone(), outputs: how.outputs(), gives_rows: true, now, checked_at: 0 }
+}
+
+priv fn Manner.outputs(how: Manner) -> Vec<Output> { [Output { name: "QUERY PLAN", of: if how.json { .Json } else { .Text }, typmod: -1 }] }
+
+/// Looks at the statement as if it were to run, but it's planned anew, by a binder that notes what everything is called.
+fn Client.begin_explaining(mut c: Client, ast: sql.Ast, options: sql.List<sql.Setting>, of: sql.Id<sql.Stmt>) {
+    let found: Result<Manner, expr.Error> = try manner_of(ast, options)
+    let .Ok(how) = found else {
+        if found is .Err(e) { c.refuse(e.clone()) }
+        return
+    }
+    c.explains = .Some(how)
+    c.reuse(.None)
+    c.stmt = of
+    match ast.stmt(of) {
+        .Select { .. } | .Insert { .. } | .Update(_) | .Delete(_) | .Merge { .. } => {
+            if how.generic && c.known.is_none() { c.known = .Some([]) }
+            c.doing = .Look
+        }
+        .Execute { name, args } => {
+            c.begin_calling(ast, name, args)
+            if c.describes { c.outline = .Some(how.promise([], c.session.env.now)) }
+        }
+        _ => c.refuse(unsupported("EXPLAIN of this statement", 0))
+    }
+}
+
+/// The plan is there: tells what the statement takes, and that it gives a plan.
+fn Client.promise_plan(mut c: Client, how: Manner) {
+    let said = c.promised()
+    c.outline = .Some(Promise { outputs: how.outputs(), gives_rows: true, ..said })
+    c.planned = .None
+}
+
+/// How much a plan's text may take at first, and in the end.
+priv const TO_TELL: u64 = 256 << 10
+priv const MOST_TO_TELL: u64 = 64 << 20
+
+/// Has the plan told instead of running it. Nobody else can use one like that.
+fn Client.show_plan(mut c: Client, s: store.Store, how: Manner) fails { expr.Error } {
+    let .Some(planned) = std.mem.take(mut c.planned) else { return }
+    let p = planned.plan.view()
+    for message in p.warnings() { c.warn("22023", message) }
+    let env = c.session.env.clone()
+    env.shapes = p.rows().to_vec()
+    let most = TO_TELL
+    if !pay(s, mut c.paid, most) { fail expr.out_of_memory() }
+    loop {
+        match try explained(p, how, c.shelf_names, env, most) {
+            .Ok(nodes) => {
+                c.shown = .Some(Shown { columns: ["QUERY PLAN"], rows: shown_nodes(nodes, how).map { line => [line.clone()] }, of: if how.json { .Json } else { .Text }, tag: "EXPLAIN" })
+                break
+            }
+            .Err(e) => if e.code != "53200" || most >= MOST_TO_TELL { fail e }
+        }
+        if !pay(s, mut c.paid, 3 * most) { fail expr.out_of_memory() }
+        most *= 4
+    }
+    c.doing = .Show
+}

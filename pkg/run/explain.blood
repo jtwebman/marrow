@@ -1,0 +1,918 @@
+/// What a plan does, for EXPLAIN. It goes through the plan that would run, so it says nothing of what might have been: each
+/// step tells about itself, and its columns have the names that the steps below it gave them. Nobody counts rows before a
+/// statement runs, so there are no costs in it.
+namespace run
+
+/// What some steps say, and what the last of them hands on.
+struct Branch {
+    nodes: Vec<Said>
+    columns: Vec<str>
+    /// For a table: what all its columns are called here, and the table itself.
+    all: Vec<str> = []
+    alias: str = ""
+}
+
+/// What programs find in one of the tables of their row.
+struct Called { table: u32, all: Vec<str>, alias: str = "" }
+
+/// The same for all that they find.
+struct Row { sides: Vec<Called>, totals: Vec<(u32, str)> = [] }
+
+/// A query that programs ask.
+struct Posed {
+    question: expr.Question
+    name: str
+    /// It's given nothing of the row.
+    is_fixed: bool
+    given: Vec<str> = []
+    is_told: bool = false
+}
+
+/// What's shared by all programs of one query.
+struct Heard { params: Vec<str>, posed: Vec<Posed> = [] }
+
+struct Teller {
+    env: types.Env
+    how: Manner
+    /// What the queries of the WITHs are called, by their numbers.
+    shelf_names: Vec<str>
+    /// Whether columns are named with their tables, as they are once there are several.
+    qualifies: bool
+    /// The names that tables have, each with the last number that was tried after it.
+    taken: std.BTreeMap<str, u64>
+    tables: u64
+    queries: u64
+    /// The shelves where a recursive query finds its last round.
+    rounds: Vec<u32>
+    /// How many bytes it may still say.
+    left: u64
+}
+
+/// One value's text gets no longer. A column that's used twice at each level would double at each.
+priv const MOST_IN_ONE: u64 = 16_384
+
+priv fn node(kind: str) -> Said { Said { kind: kind.clone() } }
+
+priv fn row_of(all: Vec<str>) -> Row { Row { sides: [Called { table: 0, all: all.clone() }] } }
+
+priv fn Row.name(r: Row, x: expr.Input, posed: Vec<Posed>) -> str {
+    match x {
+        .Column(place) => {
+            for side in r.sides {
+                if side.table != place.table { continue }
+                if place.column == expr.PRESENT { return "${sql.quoted(side.alias)}.*" }
+                if place.column == ROW_NUMBER { return "${sql.quoted(side.alias)}.ctid" }
+                if place.column.to_u64() < side.all.len() { return side.all[place.column].clone() }
+            }
+            "?"
+        }
+        .Aggregate(at) => {
+            for (number, text) in r.totals { if number == at { return text.clone() } }
+            "?"
+        }
+        .Query(q) => {
+            for x in posed { if x.question == q.whole() { return shown_answer(q, x.name) } }
+            "?"
+        }
+        _ => "?"
+    }
+}
+
+priv fn shown_answer(q: expr.Question, name: str) -> str {
+    match q.gives {
+        .Exists => "EXISTS($name)"
+        .Value => "($name)"
+        .List => "ARRAY($name)"
+        .Part { column, .. } | .Lists { column, .. } => "($name).col${column + 1}"
+    }
+}
+
+/// What a query has for parameters, by the names that those have around it.
+priv fn handed(params: Vec<str>, given: Handed) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..std.num.min(given.count, params.len()) { out.push(params[i].clone()) }
+    for i in given.more { out.push(if i.to_u64() < params.len() { params[i].clone() } else { "?" }) }
+    out
+}
+
+/// Says what the plan does. `most` is how many bytes that may take. A table that's changed is called `alias`.
+fn explained(p: Plan, how: Manner, shelf_names: Vec<str>, env: types.Env, most: u64) -> Vec<Said> fails { expr.Error } {
+    let params: Vec<str> = []
+    for i in 0..p.params().len { params.push("$$${i + 1}") }
+    let k = Teller { env: env.clone(), how, shelf_names: shelf_names.clone(), qualifies: true, taken: std.BTreeMap.new(), tables: 0, queries: 0, rounds: [], left: most }
+    let out = k.plan(p, p.shelves(), params)?
+    if how.verbose || k.tables > 1 { return out.nodes }
+    let again = Teller { env: env.clone(), how, shelf_names: shelf_names.clone(), qualifies: false, taken: std.BTreeMap.new(), tables: 0, queries: 0, rounds: [], left: most }
+    again.plan(p, p.shelves(), params)?.nodes
+}
+
+/// The rows that a client gets for them.
+fn shown_nodes(all: [Said], how: Manner) -> Vec<str> { if how.json { [json_of(all, how)] } else { text_of(all, how) } }
+
+priv fn Teller.spend(mut k: Teller, bytes: u64) fails { expr.Error } {
+    if bytes > k.left { fail expr.out_of_memory() }
+    k.left -= bytes
+}
+
+/// A name that no other table of the statement has.
+priv fn Teller.alias(mut k: Teller, name: str) -> str {
+    k.tables += 1
+    let out: str = name.clone()
+    let n: u64 = k.taken.get_cloned(name) ?? 0
+    while k.taken.contains(out) {
+        n += 1
+        out = "${name}_$n"
+    }
+    k.taken.insert(name.clone(), n)
+    k.taken.insert(out.clone(), 0)
+    out
+}
+
+priv fn Teller.named(mut k: Teller, alias: str, columns: [str]) -> Vec<str> fails { expr.Error } {
+    let out: Vec<str> = []
+    let before: str = if k.qualifies { "${sql.quoted(alias)}." } else { "" }
+    for c in columns {
+        let name = "$before${sql.quoted(c)}"
+        k.spend(24 + name.len())?
+        out.push(name)
+    }
+    out
+}
+
+/// The text of a program that reads such a row.
+priv fn Teller.text(mut k: Teller, mut l: Heard, p: expr.Program, r: Row) -> str fails { expr.Error } {
+    k.meet(mut l, p.mentions())
+    let out = p.text(k.env, { x => r.name(x, l.posed) }, { n => param_of(l.params, n) })
+    l.hear(p.asked(k.env, { x => r.name(x, l.posed) }, { n => param_of(l.params, n) }))
+    k.cut(out)?
+}
+
+/// The same for one of a group's aggregates.
+priv fn Teller.total(mut k: Teller, mut l: Heard, t: expr.Totals, at: u32, r: Row) -> str fails { expr.Error } {
+    k.meet(mut l, t.mentions())
+    let out = t.text(at, k.env, { x => r.name(x, l.posed) }, { n => param_of(l.params, n) })
+    l.hear(t.asked(k.env, { x => r.name(x, l.posed) }, { n => param_of(l.params, n) }))
+    k.cut(out)?
+}
+
+priv fn param_of(params: Vec<str>, n: u32) -> str { if n.to_u64() < params.len() { params[n].clone() } else { "?" } }
+
+/// Gives those queries names that have none yet.
+priv fn Teller.meet(mut k: Teller, mut l: Heard, all: [(expr.Question, bool)]) {
+    for (q, is_fixed) in all {
+        let is_known = false
+        for x in l.posed { is_known = is_known || x.question == q.whole() }
+        if is_known { continue }
+        k.queries += 1
+        l.posed.push(Posed { question: q.whole(), name: "${if is_fixed { "InitPlan" } else { "SubPlan" }} ${k.queries}", is_fixed })
+    }
+}
+
+priv fn Heard.hear(mut l: Heard, all: [(expr.Question, Vec<str>)]) {
+    for (q, given) in all { for i in 0..l.posed.len() { if l.posed[i].question == q.whole() && l.posed[i].given.is_empty() { l.posed[i].given = given.clone() } } }
+}
+
+priv fn Teller.cut(mut k: Teller, text: str) -> str fails { expr.Error } {
+    let out: str = if text.len() > MOST_IN_ONE { "${text[..text.floor_char_boundary(MOST_IN_ONE)]}.." } else { text.clone() }
+    k.spend(24 + out.len())?
+    out
+}
+
+/// Puts a node on top of the others.
+priv fn Branch.top(mut p: Branch, move x: Said, relation: str) {
+    let all: Vec<Said> = [x]
+    all.append_move(p.below(relation, ""))
+    p.nodes = all
+}
+
+/// Its nodes for one that's above them.
+priv fn Branch.below(mut p: Branch, relation: str, name: str) -> Vec<Said> {
+    let out = std.mem.take(mut p.nodes)
+    for i in 0..out.len() { out[i].depth += 1 }
+    if !out.is_empty() {
+        out[0].relation = relation.clone()
+        out[0].name = name.clone()
+    }
+    out
+}
+
+/// Puts others below its first node: before those that it reads from, or after them.
+priv fn Branch.add(mut p: Branch, move more: Vec<Said>, is_first: bool) {
+    if !is_first {
+        p.nodes.append_move(move more)
+        return
+    }
+    let all: Vec<Said> = []
+    let old = std.mem.take(mut p.nodes)
+    for x in move old {
+        let is_top = all.is_empty()
+        all.push(x)
+        if is_top { all.append_move(std.mem.take(mut more)) }
+    }
+    p.nodes = all
+}
+
+// ---- queries ----
+
+priv fn Teller.query(mut k: Teller, q: Query, all: [Shelved], params: Vec<str>) -> Branch fails { expr.Error } {
+    let l = Heard { params: params.clone() }
+    let out = if q.source is .Steps { steps } { k.steps(steps, all, mut l)? } else { k.simple(q, mut l)? }
+    k.end_query(mut out, q, mut l)?
+    k.answer(mut out, q.asks, all, mut l)?
+    k.shelves_of(mut out, q.own, all, params)?
+    out
+}
+
+/// Tells of the queries that were met since, if they're among these.
+priv fn Teller.answer(mut k: Teller, mut to: Branch, asks: [Ask], all: [Shelved], mut l: Heard) fails { expr.Error } {
+    for i in 0..l.posed.len() {
+        if l.posed[i].is_told { continue }
+        for a in 0..asks.len {
+            if asks[a].question != l.posed[i].question { continue }
+            l.posed[i].is_told = true
+            k.answer_one(mut to, asks[a], all, l.params, l.posed[i])?
+            break
+        }
+    }
+}
+
+priv fn Teller.answer_one(mut k: Teller, mut to: Branch, a: Ask, all: [Shelved], params: Vec<str>, x: Posed) fails { expr.Error } {
+    let own = handed(params, a.given)
+    for g in x.given { own.push(g.clone()) }
+    let part = k.query(a.query, all, own)?
+    to.add(part.below(if x.is_fixed { "InitPlan" } else { "SubPlan" }, x.name), x.is_fixed)
+}
+
+priv fn Teller.shelves_of(mut k: Teller, mut to: Branch, own: [(u32, Handed)], all: [Shelved], params: Vec<str>) fails { expr.Error } {
+    let more: Vec<Said> = []
+    for (number, given) in own { if number.to_u64() < all.len { more.append_move(k.shelf(all[number], all, handed(params, given))?) } }
+    if !more.is_empty() { to.add(move more, true) }
+}
+
+priv fn Teller.shelf(mut k: Teller, x: Shelved, all: [Shelved], params: Vec<str>) -> Vec<Said> fails { expr.Error } {
+    let part = if x.change is .Some(change) { k.plan(change.view(), all, params)? } else { k.query(x.query, all, params)? }
+    part.below("InitPlan", "CTE ${k.shelf_name(x.number)}")
+}
+
+priv fn Teller.shelf_name(k: Teller, number: u32) -> str { if number.to_u64() < k.shelf_names.len() { sql.quoted(k.shelf_names[number]) } else { "?" } }
+
+/// The one table that a query reads, or its lists.
+@inline(never)
+priv fn Teller.simple(mut k: Teller, q: Query, mut l: Heard) -> Branch fails { expr.Error } {
+    match q.source {
+        .Table { shape } => k.table(shape, q.path, q.filter, q.labels, mut l)?
+        .Lists { rows } => k.lists(rows, mut l)?
+        _ => {
+            let x = node("Result")
+            if q.filter is .Some(f) { x.facts.push(("One-Time Filter", .Text(k.text(mut l, f, row_of([]))?))) }
+            Branch { nodes: [x], columns: [] }
+        }
+    }
+}
+
+priv fn Teller.lists(mut k: Teller, rows: [Vec<expr.Program>], mut l: Heard) -> Branch fails { expr.Error } {
+    let columns: Vec<str> = []
+    if rows.len == 1 {
+        for p in rows[0] { columns.push(k.text(mut l, p, row_of([]))?) }
+        return Branch { nodes: [Said { output: columns.clone(), ..node("Result") }], columns }
+    }
+    for row in rows { for p in row { k.meet(mut l, p.mentions()) } }
+    if rows.len > 0 { for i in 0..rows[0].len() { columns.push("${if k.qualifies { "\"*VALUES*\"." } else { "" }}column${i + 1}") } }
+    k.tables += 1
+    Branch { nodes: [Said { alias: "*VALUES*", output: columns.clone(), ..node("Values Scan") }], all: columns.clone(), columns }
+}
+
+/// A table on its own, whose columns programs find by their numbers.
+priv fn Teller.table(mut k: Teller, shape: Shape, path: Path, filter: Option<expr.Program>, labels: [expr.Label], mut l: Heard) -> Branch fails { expr.Error } {
+    let names = k.names_of(shape, labels)?
+    let x = k.scan(mut l, shape, path, filter, names, row_of([]))?
+    Branch { nodes: [x], columns: names.all.clone(), all: names.all, alias: names.alias }
+}
+
+priv fn Teller.names_of(mut k: Teller, shape: Shape, labels: [expr.Label]) -> Called fails { expr.Error } {
+    let alias = k.alias(if labels.len > 0 { labels[0].name } else { shape.table.name })
+    // By their own names, whatever the query or the view that's over the table calls them.
+    let columns: Vec<str> = []
+    for c in shape.table.columns { columns.push(c.name.clone()) }
+    Called { table: 0, all: k.named(alias, columns)?, alias }
+}
+
+/// What a query does with the rows that it reads: outputs, order and all that.
+@inline(never)
+priv fn Teller.end_query(mut k: Teller, mut to: Branch, q: Query, mut l: Heard) fails { expr.Error } {
+    let r = Row { sides: [Called { table: 0, all: to.columns.clone(), alias: to.alias.clone() }] }
+    if q.totals is .Some(t) { k.add_up(mut to, t, q.having, mut r, mut l)? }
+    let columns: Vec<str> = []
+    for i in 0..q.values.len() { columns.push(if is_late(q, i) { "" } else { k.text(mut l, q.values[i], r)? }) }
+    let is_list = q.source is .Lists { .. } && q.values.is_empty()
+    if is_list { columns = to.columns.clone() }
+    to.nodes[0].output = columns.filter { x => !x.is_empty() }
+    let unlike: Vec<str> = []
+    if !q.sort.is_empty() && !q.sorts_if_told {
+        let keys: Vec<str> = []
+        let seen = to.nodes[0].output.clone()
+        for s in q.sort {
+            let by = match s.by { .Output { at } => if at < columns.len() { columns[at].clone() } else { "?" }, .Value { program } => k.text(mut l, program, r)? }
+            if !seen.contains(by) { seen.push(by.clone()) }
+            unlike.push(by.clone())
+            keys.push("$by${expr.order_shown(s.order)}")
+        }
+        to.nodes[0].output = seen.clone()
+        to.top(Said { output: seen, facts: [("Sort Key", .List(keys))], ..node("Sort") }, "Outer")
+    }
+    let shown = if q.outputs.is_empty() { columns.len() } else { q.outputs.len() }
+    let whole = row_of(columns)
+    let late: Vec<(u64, str)> = []
+    for (at, p) in q.late { late.push((at, k.text(mut l, p, whole)?)) }
+    if q.locking.is_some() {
+        columns = []
+        for (_, text) in late { columns.push(text.clone()) }
+        to.top(Said { output: columns.clone(), ..node("LockRows") }, "Outer")
+    } else {
+        for (at, text) in late { columns[at] = text.clone() }
+        columns.truncate(shown)
+        if !late.is_empty() { to.nodes[0].output = columns.clone() }
+    }
+    if q.shared > 0 {
+        unlike.truncate(q.shared)
+        let x = Said { output: columns.clone(), ..node("Unique") }
+        if unlike.any({ by => !columns.contains(by) }) || columns.any({ c => !unlike.contains(c) }) { x.facts.push(("Unique Key", .List(unlike))) }
+        to.top(move x, "Outer")
+    }
+    if q.limit.is_some() || q.offset.is_some() {
+        // What they say may ask a query too.
+        if q.limit is .Some(p) { let _ = k.text(mut l, p, row_of([]))? }
+        if q.offset is .Some(p) { let _ = k.text(mut l, p, row_of([]))? }
+        to.top(Said { output: columns.clone(), ..node("Limit") }, "Outer")
+    }
+    to.columns = columns
+}
+
+priv fn is_late(q: Query, i: u64) -> bool {
+    for (at, _) in q.late { if at == i && q.locking.is_none() { return true } }
+    false
+}
+
+/// All rows into one.
+priv fn Teller.add_up(mut k: Teller, mut to: Branch, t: expr.Totals, having: Option<expr.Program>, mut r: Row, mut l: Heard) fails { expr.Error } {
+    let read: Vec<expr.Place> = []
+    t.add_columns(mut read)
+    let names: Vec<str> = []
+    for x in read { names.push(r.name(.Column(x), l.posed)) }
+    to.nodes[0].output = names
+    let totals: Vec<(u32, str)> = []
+    for at in t.used() { totals.push((at, k.total(mut l, t, at, r)?)) }
+    r = Row { sides: [], totals }
+    let x = Said { strategy: "Plain", ..node("Aggregate") }
+    if having is .Some(p) { x.facts.push(("Filter", .Text(k.text(mut l, p, r)?))) }
+    to.top(move x, "Outer")
+}
+
+// ---- tables ----
+
+/// The names of a path's keys.
+priv fn keys_shown(shape: Shape, path: Path, all: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(through) = path.index else {
+        for column in shape.key { out.push(all[column].clone()) }
+        return out
+    }
+    for ix in shape.table.indexes {
+        if ix.name != through.name { continue }
+        for key in ix.keys { out.push(match key.of { .Column(column) => all[column].clone(), .Expr(w) => "(${w.text})" }) }
+        return out
+    }
+    for r in shape.table.rules { if r.name == through.name { for column in r.columns { out.push(all[column].clone()) } } }
+    out
+}
+
+/// How it goes through a table. `beside` has what the values that the keys are compared with come from.
+priv fn Teller.scan(mut k: Teller, mut l: Heard, shape: Shape, path: Path, filter: Option<expr.Program>, names: Called, beside: Row) -> Said fails { expr.Error } {
+    let is_by_key = path.index is .Some(_) || !path.tests.is_empty() || path.order is .Down && !shape.key.is_empty()
+    let x = node(if is_by_key { "Index Scan" } else { "Seq Scan" })
+    x.schema = shape.table.schema.clone()
+    x.table = shape.table.name.clone()
+    x.alias = names.alias.clone()
+    x.output = names.all.clone()
+    if is_by_key {
+        x.is_backward = path.order is .Down
+        if path.index is .Some(through) { x.index = through.name.clone() } else { for r in shape.table.rules { if r.kind is .PrimaryKey { x.index = r.name.clone() } } }
+        if !path.tests.is_empty() { x.facts.push(("Index Cond", .Text(k.tests(mut l, path.tests, keys_shown(shape, path, names.all), beside)?))) }
+    }
+    if filter is .Some(f) { x.facts.push(("Filter", .Text(k.text(mut l, f, Row { sides: [names.clone()] })?))) }
+    x
+}
+
+priv fn Teller.tests(mut k: Teller, mut l: Heard, all: [expr.Test], keys: Vec<str>, beside: Row) -> str fails { expr.Error } {
+    let out: Vec<str> = []
+    // Where the keys before may differ, what follows needn't hold.
+    let unless: Vec<str> = []
+    for t in all {
+        let key: str = if t.key.to_u64() < keys.len() { keys[t.key].clone() } else { "?" }
+        let value: str = if t.program() is .Some(p) { k.text(mut l, p, beside)? } else { "" }
+        let one: str = match t.how { .Is { op, .. } => "($key ${expr.symbol_of(op)} $value)", .Among { .. } => "($key = ANY ($value))", .Null => "($key IS NULL)", .NotNull => "($key IS NOT NULL)" }
+        if !t.follows { unless.clear() }
+        out.push(if unless.is_empty() { one } else { "(${std.text.join(unless, " OR ")} OR $one)" })
+        unless.push("($key <> $value)")
+    }
+    if out.len() == 1 { out[0].clone() } else { "(${std.text.join(out, " AND ")})" }
+}
+
+// ---- steps ----
+
+priv fn nothing_yet() -> Branch { Branch { nodes: [], columns: [] } }
+
+priv fn Teller.steps(mut k: Teller, steps: Steps, all: [Shelved], mut l: Heard) -> Branch fails { expr.Error } {
+    for x in steps.all { if x is .Rounds { rounds } { k.rounds.push(rounds.round) } }
+    let done: Vec<Branch> = []
+    for i in 0..steps.all.len() {
+        let part = if steps.all[i] is .Derived { derived } { k.derived(derived, label_at(steps, i), all, mut l)? } else { k.step(steps, i, mut done, mut l)? }
+        k.answer(mut part, steps.asks, all, mut l)?
+        done.push(part)
+        k.give(steps, i, done[i].columns, mut l)?
+    }
+    (try done.pop()).ok() ?? nothing_yet()
+}
+
+priv fn label_at(steps: Steps, i: u64) -> Vec<expr.Label> {
+    for (at, x) in steps.labels { if at.to_u64() == i { return [x.clone()] } }
+    []
+}
+
+/// What a LATERAL query is given of a row has to be known before it's told about, and that's as soon as the row is.
+@inline(never)
+priv fn Teller.give(mut k: Teller, steps: Steps, i: u64, columns: Vec<str>, mut l: Heard) fails { expr.Error } {
+    for x in steps.all[i + 1..] {
+        let .Beside { beside } = x else { continue }
+        if beside.left != i { continue }
+        for (number, p) in beside.gives {
+            let text = k.text(mut l, p, row_of(columns))?
+            while l.params.len() <= number.to_u64() { l.params.push("?") }
+            l.params[number] = text
+        }
+    }
+}
+
+/// Reads a query, a shelf or a system table.
+priv fn Teller.derived(mut k: Teller, d: Derived, labels: Vec<expr.Label>, all: [Shelved], mut l: Heard) -> Branch fails { expr.Error } {
+    let alias: str = if labels.is_empty() { "" } else { k.alias(labels[0].name) }
+    let part = nothing_yet()
+    if d.from is .Query { query, .. } { part = k.query(query.view(), all, if d.given.more.is_empty() { l.params.clone() } else { handed(l.params, d.given) })? }
+    if !labels.is_empty() { k.call_it(mut part, d, labels[0], alias, mut l)? }
+    part
+}
+
+/// A query in a FROM without a name is only there for the steps above it, and its rows go to them as they are.
+@inline(never)
+priv fn Teller.call_it(mut k: Teller, mut to: Branch, d: Derived, label: expr.Label, alias: str, mut l: Heard) fails { expr.Error } {
+    let columns: Vec<str> = []
+    for i in d.columns { columns.push(if i.to_u64() < label.columns.len() { label.columns[i].clone() } else { "?" }) }
+    let names = k.named(alias, columns)?
+    let x = Said { alias: alias.clone(), ..node("Subquery Scan") }
+    match d.from {
+        .Query { .. } => ()
+        .Shelf { number } => {
+            x.kind = if k.rounds.contains(number) { "WorkTable Scan" } else { "CTE Scan" }
+            x.cte = if number.to_u64() < k.shelf_names.len() { k.shelf_names[number].clone() } else { "?" }
+        }
+        .System { .. } => {
+            x.kind = "Seq Scan"
+            x.schema = label.schema.clone()
+            x.table = label.table.clone()
+        }
+    }
+    let r = Row { sides: [Called { table: 0, all: names.clone(), alias: alias.clone() }] }
+    if d.filter is .Some(f) { x.facts.push(("Filter", .Text(k.text(mut l, f, r)?))) }
+    let columns_out: Vec<str> = []
+    if d.out is .Some(out) { for i in out { columns_out.push(r.name(.Column(expr.Place { table: 0, column: i }), l.posed)) } } else { columns_out = names }
+    x.output = columns_out.clone()
+    let is_bare = to.nodes.len() > 0 && to.nodes[0].kind is "Function Scan" | "Values Scan" && !to.all.is_empty() && !to.columns.any({ c => !to.all.contains(c) })
+    if is_bare {
+        // It has no name of its own yet.
+        let own = to.nodes[0].clone()
+        own.facts.append_move(std.mem.take(mut x.facts))
+        to.nodes[0] = Said { alias: alias.clone(), output: x.output, ..own }
+        k.tables -= 1
+    } else if to.nodes.is_empty() { to.nodes = [x] } else { to.top(move x, "Subquery") }
+    to.all = []
+    to.alias = ""
+    to.columns = columns_out
+}
+
+priv fn taken_from(mut done: Vec<Branch>, i: u64) -> Branch { std.mem.replace(mut done[i], nothing_yet()) }
+
+priv fn picked(all: Vec<str>, which: [u32]) -> Vec<str> { which.to_vec().map { i => if i.to_u64() < all.len() { all[i].clone() } else { "?" } } }
+
+/// One that reads others, which are in `done`.
+@inline(never)
+priv fn Teller.step(mut k: Teller, steps: Steps, i: u64, mut done: Vec<Branch>, mut l: Heard) -> Branch fails { expr.Error } {
+    match steps.all[i] {
+        .Nothing => {
+            let labels = label_at(steps, i)
+            let columns: Vec<str> = if labels.is_empty() { [] } else { labels[0].columns.clone() }
+            Branch { nodes: [Said { output: columns.clone(), facts: [("One-Time Filter", .Text("false"))], ..node("Result") }], columns }
+        }
+        .One { filter } => {
+            let x = node("Result")
+            if filter is .Some(f) { x.facts.push(("One-Time Filter", .Text(k.text(mut l, f, row_of([]))?))) }
+            Branch { nodes: [x], columns: [] }
+        }
+        .Table { pick } => k.pick(pick, label_at(steps, i), mut l)?
+        .Join { join } => k.join(steps, join, mut done, mut l)?
+        .Sift { sift } => {
+            // It's one more filter for the rows of the step below.
+            let part = taken_from(mut done, sift.from)
+            part.nodes[0].also("Filter", k.text(mut l, sift.filter, row_of(part.columns))?)
+            part.columns = picked(part.columns, sift.out)
+            part.nodes[0].output = part.columns.clone()
+            part
+        }
+        .Beside { beside } => k.beside(beside, mut done, mut l)?
+        .Group { group } => k.group(group, taken_from(mut done, group.from), mut l)?
+        .Spread { spread } => k.spread(spread, if spread.from is .Some(from) { taken_from(mut done, from) } else { nothing_yet() }, mut l)?
+        .Window { window } => k.window(window, taken_from(mut done, window.from), mut l)?
+        .Merge { merge } => k.merge(merge, mut done, mut l)?
+        .Rounds { rounds } => k.rounds(rounds, mut done, mut l)?
+        .Derived { .. } => nothing_yet()
+    }
+}
+
+priv fn Teller.pick(mut k: Teller, pick: Pick, labels: Vec<expr.Label>, mut l: Heard) -> Branch fails { expr.Error } {
+    let part = k.table(pick.shape, pick.path, pick.filter, labels, mut l)?
+    let columns = picked(part.all, pick.columns)
+    for i in 0..columns.len() { if pick.columns[i] == expr.PRESENT { columns[i] = "${sql.quoted(part.alias)}.*" } }
+    if pick.number_at is .Some(at) { let _ = try columns.insert(at, "${if k.qualifies { "${sql.quoted(part.alias)}." } else { "" }}ctid") }
+    part.nodes[0].output = columns.clone()
+    part.columns = columns
+    part
+}
+
+priv fn shown_kind(kind: JoinKind) -> str { match kind { .Inner => "Inner", .Left => "Left", .Full => "Full", .Semi => "Semi", .Anti | .NotIn => "Anti" } }
+
+priv fn Teller.join(mut k: Teller, steps: Steps, j: Join, mut done: Vec<Branch>, mut l: Heard) -> Branch fails { expr.Error } {
+    let (left, right) = (taken_from(mut done, j.left), taken_from(mut done, j.right))
+    let both = Row { sides: [Called { table: 0, all: left.columns.clone() }, Called { table: 1, all: right.columns.clone() }] }
+    let keys: Vec<str> = []
+    for e in j.keys {
+        // `ROW(..) = ROW(..)` would look at the fields.
+        let whole = if e.left.gives() is .Some(.Record(_)) { "::record" } else { "" }
+        keys.push("(${k.text(mut l, e.left, both)?}$whole = ${k.text(mut l, e.right, both)?}$whole)")
+    }
+    let on = if keys.len() == 1 { keys[0].clone() } else { "(${std.text.join(keys, " AND ")})" }
+    let x = Said { join: shown_kind(j.kind), ..node(if j.reach.is_some() || keys.is_empty() { "Nested Loop" } else { "Hash Join" }) }
+    if j.reach is .Some(r) {
+        if steps.all[j.right] is .Table { pick } {
+            let again = k.scan(mut l, pick.shape, r.path, pick.filter, Called { table: 0, all: right.all.clone(), alias: right.alias.clone() }, both)?
+            again.output = right.columns.clone()
+            right.nodes[0] = again
+        }
+        if r.filter is .Some(f) { x.facts.push(("Join Filter", .Text(k.text(mut l, f, both)?))) }
+        // It holds the right side instead once there are too many left rows to look each up.
+        if !keys.is_empty() { x.facts.push(("Alternative", .Text("Hash Join on $on"))) }
+    } else {
+        if !keys.is_empty() { x.facts.push(("Hash Cond", .Text(on))) }
+        if j.filter is .Some(f) { x.facts.push(("Join Filter", .Text(k.text(mut l, f, both)?))) }
+    }
+    if j.kind is .NotIn { x.facts.push(("Null Aware", .Text("true"))) }
+    if j.back is .Some(path) && steps.all[j.left] is .Table { pick } {
+        let seen = k.scan(mut l, pick.shape, path.view(), .None, Called { table: 0, all: left.all.clone(), alias: left.alias.clone() }, both)?
+        let cond: str = ""
+        for (_, fact) in seen.facts { if fact is .Text(s) { cond = s.clone() } }
+        x.facts.push(("Alternative", .Text("${seen.headline(k.how)} for each row of the inner side, by $cond")))
+    }
+    if j.after is .Some(f) { x.facts.push(("Filter", .Text(k.text(mut l, f, both)?))) }
+    let columns: Vec<str> = []
+    for place in j.out { columns.push(both.name(.Column(place), l.posed)) }
+    x.output = columns.clone()
+    paired(move x, move left, move right, columns)
+}
+
+/// A node over two others.
+priv fn paired(move x: Said, move left: Branch, move right: Branch, columns: Vec<str>) -> Branch {
+    let (l, r) = (left, right)
+    let nodes: Vec<Said> = [x]
+    nodes.append_move(l.below("Outer", ""))
+    nodes.append_move(r.below("Inner", ""))
+    Branch { nodes, columns: columns.clone() }
+}
+
+/// Its right side is worked out anew for each left row.
+priv fn Teller.beside(mut k: Teller, b: Beside, mut done: Vec<Branch>, mut l: Heard) -> Branch fails { expr.Error } {
+    let (left, right) = (taken_from(mut done, b.left), taken_from(mut done, b.right))
+    let all = left.columns.clone()
+    all.append_cloned(right.columns)
+    let both = Row { sides: [Called { table: 0, all: left.columns.clone() }, Called { table: 1, all: all.clone() }] }
+    let columns = picked(all, b.out)
+    let x = Said { join: shown_kind(b.kind), output: columns.clone(), ..node("Nested Loop") }
+    if b.filter is .Some(f) { x.facts.push(("Join Filter", .Text(k.text(mut l, f, both)?))) }
+    if b.after is .Some(f) { x.facts.push(("Filter", .Text(k.text(mut l, f, both)?))) }
+    paired(move x, move left, move right, columns)
+}
+
+/// It sorts the rows by their keys itself.
+priv fn Teller.group(mut k: Teller, g: Group, move from: Branch, mut l: Heard) -> Branch fails { expr.Error } {
+    let part = from
+    let below = row_of(part.columns)
+    let columns: Vec<str> = []
+    for key in g.by { columns.push(k.text(mut l, key.value, below)?) }
+    let by = columns.clone()
+    for ask in g.asks { columns.push("GROUPING(${std.text.join(picked(by, ask), ", ")})") }
+    for at in g.carried { columns.push(part.columns[at].clone()) }
+    let read = columns.clone()
+    for at in g.read { read.push(part.columns[at].clone()) }
+    let inside = row_of(read)
+    let (count, used) = (g.totals.count(), g.totals.used())
+    for at in 0..count { columns.push(if used.contains(at.to_u32()) { k.total(mut l, g.totals, at.to_u32(), inside)? } else { "" }) }
+    let x = Said { strategy: "Sorted", output: columns.filter { c => !c.is_empty() }, ..node("Aggregate") }
+    if g.sets.is_empty() { x.facts.push(("Group Key", .List(by))) } else { x.facts.push(("Grouping Sets", .List(g.sets.map { set => "(${std.text.join(picked(by, set), ", ")})" }))) }
+    if g.having is .Some(f) { x.facts.push(("Filter", .Text(k.text(mut l, f, row_of(columns))?))) }
+    part.top(move x, "Outer")
+    part.columns = columns
+    part.all = []
+    part
+}
+
+priv fn Teller.call(mut k: Teller, c: SpreadCall, below: Row, mut l: Heard) -> str fails { expr.Error } {
+    let args: Vec<str> = []
+    for p in c.args { args.push(k.text(mut l, p, below)?) }
+    let is_jsonb = c.args.len() > 0 && c.args[0].gives() is .Some(.Jsonb)
+    let name = c.does.name(is_jsonb)
+    if name.is_empty() && args.len() == 1 { args[0].clone() } else { "$name(${std.text.join(args, ", ")})" }
+}
+
+priv fn Teller.spread(mut k: Teller, s: Spread, move from: Branch, mut l: Heard) -> Branch fails { expr.Error } {
+    let part = from
+    let below = row_of(part.columns)
+    let (calls, given): (Vec<str>, Vec<str>) = ([], [])
+    for c in s.all {
+        let text = k.call(c, below, mut l)?
+        if c.width == 1 { given.push(text.clone()) } else { for i in 0..c.width { given.push("($text).col${i + 1}") } }
+        calls.push(text)
+    }
+    let ordinality = given.len()
+    given.push("ordinality")
+    let columns = picked(part.columns, s.kept)
+    columns.append_move(picked(given, s.columns))
+    if s.from.is_some() {
+        // Their rows count, even if nobody wants what's in them.
+        let unseen = calls.filter { x => !columns.any { c => c.contains(x) } }
+        part.top(Said { output: columns.clone(), facts: if unseen.is_empty() { [] } else { [("Function Call", .List(unseen))] }, ..node("ProjectSet") }, "Outer")
+        part.columns = columns
+        part.all = []
+        return part
+    }
+    if s.columns.any({ at => at.to_u64() == ordinality }) { calls[calls.len() - 1].push(" WITH ORDINALITY") }
+    Branch { nodes: [Said { output: columns.clone(), facts: [("Function Call", .List(calls))], ..node("Function Scan") }], all: columns.clone(), columns }
+}
+
+priv fn window_name(f: expr.WindowFunction) -> str {
+    match f {
+        .RowNumber => "row_number", .Rank => "rank", .DenseRank => "dense_rank", .PercentRank => "percent_rank", .CumeDist => "cume_dist", .Ntile => "ntile"
+        .Lag => "lag", .Lead => "lead", .First => "first_value", .Last => "last_value", .Nth => "nth_value", .Total(_) => ""
+    }
+}
+
+priv fn Teller.window(mut k: Teller, w: Windowing, move from: Branch, mut l: Heard) -> Branch fails { expr.Error } {
+    let part = from
+    let below = row_of(part.columns)
+    let columns = picked(part.columns, w.kept)
+    let offsets: Vec<str> = []
+    for o in w.offsets { offsets.push(k.text(mut l, o.value, row_of([]))?) }
+    let by = picked(part.columns, w.partition.map { x => x.column })
+    let order: Vec<str> = []
+    for x in w.order { order.push("${part.columns[x.column]}${expr.order_shown(x.order)}") }
+    for c in w.calls {
+        let call: str = ""
+        if c.does is .Total(at) { call = k.total(mut l, w.frames[c.frame].totals, at, below)? } else {
+            let args: Vec<str> = []
+            for p in c.args { args.push(k.text(mut l, p, below)?) }
+            call = "${window_name(c.does)}(${std.text.join(args, ", ")})"
+        }
+        let over: Vec<str> = []
+        if !by.is_empty() { over.push("PARTITION BY ${std.text.join(by, ", ")}") }
+        let count = std.num.min(w.peers[c.peers], order.len())
+        if count > 0 { over.push("ORDER BY ${std.text.join(order.slice(0, count), ", ")}") }
+        if c.does.has_frame() && !w.frames[c.frame].is_usual() { over.push(shown_frame(w.frames[c.frame], offsets)) }
+        columns.push("$call OVER (${std.text.join(over, " ")})")
+    }
+    part.top(Said { output: columns.clone(), ..node("WindowAgg") }, "Outer")
+    part.columns = columns
+    part.all = []
+    part
+}
+
+priv fn FramePlan.is_usual(f: FramePlan) -> bool { f.unit is .Range && f.start is .First && f.end is .Current && f.without is .Nothing }
+
+priv fn shown_frame(f: FramePlan, offsets: Vec<str>) -> str {
+    let without = match f.without { .Nothing => "", .Current => " EXCLUDE CURRENT ROW", .Group => " EXCLUDE GROUP", .Ties => " EXCLUDE TIES" }
+    "${match f.unit { .Range => "RANGE", .Rows => "ROWS", .Groups => "GROUPS" }} BETWEEN ${shown_end(f.start, offsets)} AND ${shown_end(f.end, offsets)}$without"
+}
+
+priv fn shown_end(x: EndPlan, offsets: Vec<str>) -> str {
+    match x { .First => "UNBOUNDED PRECEDING", .Before(i) => "${offsets[i]} PRECEDING", .Current => "CURRENT ROW", .After(i) => "${offsets[i]} FOLLOWING", .Last => "UNBOUNDED FOLLOWING" }
+}
+
+/// The rows of one side, as they are for the others.
+priv fn Teller.side(mut k: Teller, s: MergeSide, mut done: Vec<Branch>, relation: str, mut l: Heard) -> Branch fails { expr.Error } {
+    let part = taken_from(mut done, s.from)
+    if !s.values.is_empty() {
+        let below = row_of(part.columns)
+        let columns: Vec<str> = []
+        for p in s.values { columns.push(k.text(mut l, p, below)?) }
+        part.columns = columns.clone()
+        part.nodes[0].output = columns
+    }
+    part.nodes = part.below(relation, "")
+    part
+}
+
+priv fn Teller.merge(mut k: Teller, m: Merge, mut done: Vec<Branch>, mut l: Heard) -> Branch fails { expr.Error } {
+    let x = node(if m.appends() { "Append" } else { "SetOp" })
+    if !m.appends() {
+        x.strategy = "Sorted"
+        x.operation = "${match m.op { .Union => "Union", .Intersect => "Intersect", .Except => "Except" }}${if m.all { " All" } else { "" }}"
+    }
+    let nodes: Vec<Said> = []
+    let columns: Vec<str> = []
+    for i in 0..m.sides.len() {
+        let part = k.side(m.sides[i], mut done, "Member", mut l)?
+        if i == 0 { columns = part.columns.clone() }
+        nodes.append_move(std.mem.take(mut part.nodes))
+    }
+    x.output = columns.clone()
+    let all: Vec<Said> = [x]
+    all.append_move(nodes)
+    Branch { nodes: all, columns }
+}
+
+priv fn Teller.rounds(mut k: Teller, r: Recur, mut done: Vec<Branch>, mut l: Heard) -> Branch fails { expr.Error } {
+    let first = k.side(r.first, mut done, "Outer", mut l)?
+    let again = k.side(r.again, mut done, "Inner", mut l)?
+    let nodes: Vec<Said> = [Said { output: first.columns.clone(), ..node("Recursive Union") }]
+    nodes.append_move(std.mem.take(mut first.nodes))
+    nodes.append_move(std.mem.take(mut again.nodes))
+    Branch { nodes, columns: first.columns.clone() }
+}
+
+// ---- changes ----
+
+priv fn Teller.plan(mut k: Teller, p: Plan, all: [Shelved], params: Vec<str>) -> Branch fails { expr.Error } {
+    let out = match p {
+        .Query(q) => k.query(q, all, params)?
+        .Insert(i) => k.insert(i, all, params)?
+        .Edit(e) => k.edit(e, all, params)?
+        .Combine(c) => k.combine(c, all, params)?
+    }
+    if p.shelves().len == 0 { return out }
+    // Those that a part of the WITH may want before the statement begins aren't the statement's own any more.
+    let own: Vec<(u32, Handed)> = []
+    for x in all { if x.given is .Some(given) { own.push((x.number, Handed { count: given.count, more: given.more.clone() })) } }
+    k.shelves_of(mut out, own, all, params)?
+    out
+}
+
+priv fn change_of(operation: str, t: Target, alias: str) -> Said {
+    Said { operation: operation.clone(), schema: t.shape.table.schema.clone(), table: t.shape.table.name.clone(), alias: alias.clone(), ..node("ModifyTable") }
+}
+
+priv fn columns_of_target(t: Target) -> Vec<str> { t.shape.table.columns.map { c => c.name.clone() } }
+
+/// What RETURNING sees of the changed row, beside `more`.
+priv fn Teller.returned(mut k: Teller, r: Returned, t: Target, alias: str, move more: Vec<Called>, mut l: Heard) -> Vec<str> fails { expr.Error } {
+    let row = Row { sides: more }
+    let plain = columns_of_target(t)
+    row.sides.push(Called { table: r.base, all: k.named(alias, plain)?, alias: alias.clone() })
+    for (at, name) in [(1u32, "old"), (2u32, "new")] { row.sides.push(Called { table: r.base + at, all: plain.map { c => "$name.${sql.quoted(c)}" }, alias: name.clone() }) }
+    let out: Vec<str> = []
+    for p in r.values { out.push(k.text(mut l, p, row)?) }
+    out
+}
+
+priv fn Teller.insert(mut k: Teller, i: Insert, all: [Shelved], params: Vec<str>) -> Branch fails { expr.Error } {
+    let part = k.query(i.source, all, params)?
+    let l = Heard { params: params.clone() }
+    k.end_insert(mut part, i, mut l)?
+    if i.returned is .Some(r) { k.answer(mut part, r.asks, all, mut l)? }
+    if i.conflict is .Some(c) && c.view().edit is .Some(e) { k.answer(mut part, e.asks, all, mut l)? }
+    part
+}
+
+@inline(never)
+priv fn Teller.end_insert(mut k: Teller, mut to: Branch, i: Insert, mut l: Heard) fails { expr.Error } {
+    let t = i.target.shape.table
+    if i.source.source is .Lists { rows } && rows.len() == 1 {
+        // A column's default was read long ago, and only its text says what it does.
+        for at in 0..std.num.min(rows[0].len(), i.columns.len()) {
+            let column = i.columns[at].to_u64()
+            if column < t.columns.len() && at < to.nodes[0].output.len() { to.nodes[0].output[at] = set_or_preset(to.nodes[0].output[at], t, column) }
+        }
+    }
+    let alias = k.alias(t.name)
+    let x = change_of("Insert", i.target, alias)
+    if i.returned is .Some(r) { x.output = k.returned(r, i.target, alias, [], mut l)? }
+    if i.conflict is .Some(c) { k.conflict(mut x, c.view(), i.target, alias, mut l)? }
+    to.top(move x, "Outer")
+    to.columns = to.nodes[0].output.clone()
+}
+
+priv fn Teller.conflict(mut k: Teller, mut x: Said, c: Conflict, t: Target, alias: str, mut l: Heard) fails { expr.Error } {
+    let does = if c.edit is .Some(e) { if e.errand is .Selects { "SELECT" } else { "UPDATE" } } else { "NOTHING" }
+    x.facts.push(("Conflict Resolution", .Text(does.clone())))
+    let names: Vec<str> = []
+    for at in c.arbiters { names.push(t.indexes[at].name.clone()) }
+    if !names.is_empty() { x.facts.push(("Conflict Arbiter Indexes", .List(names))) }
+    let .Some(e) = c.edit else { return }
+    let plain = columns_of_target(t)
+    let r = Row { sides: [Called { table: 0, all: k.named(alias, plain)?, alias: alias.clone() }, Called { table: OTHERS, all: plain.map { c => "excluded.${sql.quoted(c)}" }, alias: "excluded" }] }
+    k.sets(mut x, e, r, mut l)?
+    if e.filter is .Some(f) { x.facts.push(("Conflict Filter", .Text(k.text(mut l, f, r)?))) }
+}
+
+priv fn set_or_preset(value: str, t: catalog.Table, column: u64) -> str {
+    match value { "?" => preset_of(t, column), "NULL::unknown" => "NULL", _ => value.clone() }
+}
+
+/// What a column gets that no expression says anything of.
+priv fn preset_of(t: catalog.Table, column: u64) -> str {
+    let c = t.columns[column]
+    if c.identity.is_some() { return "nextval(pg_get_serial_sequence(${expr.as_literal("${sql.quoted(t.schema)}.${sql.quoted(t.name)}")}, ${expr.as_literal(c.name)}))" }
+    if c.usual_default(t.domains) is .Some(w) { w.text } else { "NULL" }
+}
+
+/// What the columns get.
+priv fn Teller.sets(mut k: Teller, mut x: Said, e: Edit, r: Row, mut l: Heard) fails { expr.Error } {
+    let t = e.target.shape.table
+    let out: Vec<str> = []
+    for (column, p) in e.set {
+        let value = k.text(mut l, p, r)?
+        out.push("${sql.quoted(t.columns[column].name)} = ${set_or_preset(value, t, column.to_u64())}")
+    }
+    if !out.is_empty() { x.facts.push(("Set", .List(out))) }
+}
+
+priv fn Teller.edit(mut k: Teller, e: Edit, all: [Shelved], params: Vec<str>) -> Branch fails { expr.Error } {
+    let l = Heard { params: params.clone() }
+    let part = if e.joined is .Some(j) { k.steps(j.steps, all, mut l)? } else { k.table(e.target.shape, e.path, e.filter, e.labels, mut l)? }
+    k.end_edit(mut part, e, mut l)?
+    k.answer(mut part, e.asks, all, mut l)?
+    k.shelves_of(mut part, e.own, all, params)?
+    part
+}
+
+@inline(never)
+priv fn Teller.end_edit(mut k: Teller, mut to: Branch, e: Edit, mut l: Heard) fails { expr.Error } {
+    let (alias, more): (str, Vec<Called>) = (to.alias.clone(), [])
+    if e.joined is .Some(j) {
+        alias = if e.labels.is_empty() { e.target.shape.table.name.clone() } else { e.labels[0].name.clone() }
+        more.push(Called { table: OTHERS, all: to.columns.slice(j.key, to.columns.len()) })
+    }
+    let row = Row { sides: more.clone() }
+    row.sides.push(Called { table: 0, all: k.named(alias, columns_of_target(e.target))?, alias: alias.clone() })
+    let x = change_of(if e.deletes { "Delete" } else { "Update" }, e.target, alias)
+    k.sets(mut x, e, row, mut l)?
+    if e.returned is .Some(r) { x.output = k.returned(r, e.target, alias, row.sides, mut l)? }
+    to.top(move x, "Outer")
+    to.columns = to.nodes[0].output.clone()
+}
+
+priv fn Teller.combine(mut k: Teller, c: Combine, all: [Shelved], params: Vec<str>) -> Branch fails { expr.Error } {
+    let l = Heard { params: params.clone() }
+    let part = k.steps(c.joined.steps, all, mut l)?
+    k.end_combine(mut part, c, mut l)?
+    k.answer(mut part, c.asks, all, mut l)?
+    k.shelves_of(mut part, c.own, all, params)?
+    part
+}
+
+@inline(never)
+priv fn Teller.end_combine(mut k: Teller, mut to: Branch, c: Combine, mut l: Heard) fails { expr.Error } {
+    let alias: str = if c.labels.is_empty() { c.target.shape.table.name.clone() } else { c.labels[0].name.clone() }
+    // The source's values come after the name of what's done.
+    let others: Vec<str> = ["merge_action()"]
+    others.append_move(to.columns.slice(c.joined.key, to.columns.len()))
+    let own = k.named(alias, columns_of_target(c.target))?
+    let beside = Row { sides: [Called { table: 0, all: own.clone(), alias: alias.clone() }, Called { table: OTHERS, all: others.clone() }] }
+    let x = change_of("Merge", c.target, alias)
+    let actions: Vec<str> = []
+    for w in c.whens {
+        let when: str = match w.kind { .Matched => "WHEN MATCHED", .ByTarget => "WHEN NOT MATCHED", .BySource => "WHEN NOT MATCHED BY SOURCE" }
+        if w.condition is .Some(p) { when.push(" AND ${k.text(mut l, p, if w.kind is .ByTarget { row_of(others) } else { beside })?}") }
+        when.push(match w.does { .Nothing => " THEN DO NOTHING", .Add { .. } => " THEN INSERT", .Edit { at } => if c.edits[at].deletes { " THEN DELETE" } else { " THEN UPDATE" } })
+        actions.push(when)
+    }
+    x.facts.push(("Actions", .List(actions)))
+    for e in c.edits {
+        for (_, p) in e.set { let _ = k.text(mut l, p, beside)? }
+        if e.returned is .Some(r) && x.output.is_empty() { x.output = k.returned(r, c.target, alias, beside.sides.clone(), mut l)? }
+    }
+    for a in c.adds {
+        for p in a.values { let _ = k.text(mut l, p, row_of(others))? }
+        let .Some(r) = a.insert.returned else { continue }
+        // The new row's values have the source's after them.
+        let after = own.clone()
+        after.append_cloned(others)
+        if x.output.is_empty() { x.output = k.returned(r, c.target, alias, [Called { table: 0, all: after }], mut l)? }
+    }
+    to.top(move x, "Outer")
+    to.columns = to.nodes[0].output.clone()
+}
