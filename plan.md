@@ -19,7 +19,7 @@
 - **Never a wrong answer:** unsupported SQL gets a clear Postgres-style error. No unsafe code in Marrow itself.
 - **One file is one database,** named like the file. A client that names no database asks for one named after its user, and is let in too, so that `psql` works without options. Any other name is refused, so nobody ends up in the wrong database.
 - **Safe defaults:** listens only on this computer until someone has a password, and `--listen` says where else. TLS is off until someone gives a certificate, and says that it's Blood's own and unaudited; whoever needs an audited one puts a proxy in front (see below).
-- **Text sorts as people expect** (the user's call, 2026-12-27): Unicode's own order by default, languages that differ from it on top, and `COLLATE "C"` for whoever wants bytes. It's built in, so an order never changes with the operating system. Until S6-8c is done, text sorts by its bytes.
+- **Text sorts as people expect** (the user's call, 2026-12-27): Unicode's own order by default, languages that differ from it on top, and `COLLATE "C"` for whoever wants bytes. It's built in, so an order never changes with the operating system (`docs/collations.md`).
 - **Changing case knows every letter** (decided 2026-12-27), as Postgres's built-in `C.UTF-8` does: `lower('É')` is `é` and `ILIKE` finds it. Blood's Unicode is 18 and Postgres 19's is 17, which only differ in letters that are new.
 - **Big sorts may use 10 GB of temporary files** (`temp_mb`, decided 2026-12-27). Postgres has no limit, but one bad query that fills the disk would stop everyone's commits.
 
@@ -66,7 +66,7 @@ The user wants to hear of each of these when it's made, and can change any of th
   - A plan is kept with what it asked of the session, such as `current_setting('app.tenant')`, and made again when that's another. So the setting is a plain value in the plan and finds an index.
   - A row that a `MERGE` waited for, and that a rule hides by then, is left alone. Postgres goes on with it as one without a source row, so it can fail with `42501` or be changed, which tells of a row that isn't there for the user.
   - A `MERGE` or `UPDATE` that names no column of its table goes by the rules for `UPDATE` and `DELETE` alone, as in Postgres: it reads nothing, so what a `SELECT` shows doesn't count.
-  - A query in a rule, a sequence, and `'name'::regclass` are refused in rules for now. The first comes with views, which keep a query's tables by number: by name, somebody could put another table in its place.
+  - A query in a rule, a sequence, and `'name'::regclass` are refused in rules for now. The first needs the tables kept by number, as views do (S6-13b): by name, somebody could put another table in its place.
   - `marrow dump` writes the rules with the names of their roles, warns which users must be there first, and has them after the rows. A rule for the database's owner is written as `current_user`.
 - **TLS is Blood's own** (2026-12-30, S6-13e), off until someone gives a certificate. Before, the plan was a proxy in front only.
   - Most people run a database without setting up a second program, and without TLS a password's hash and all data cross the network in the open. Blood's TLS is meant to prevent that, but nobody independent has checked that it does. The server's start, `docs/server.md` and the notes say so.
@@ -84,9 +84,8 @@ The user wants to hear of each of these when it's made, and can change any of th
 - **The library starts no threads.**
 - **`time with time zone` is left out for now.** Postgres's own manual advises against it, and hardly any app uses it. It's `0A000`, and so is `CURRENT_TIME`, which gives one; `LOCALTIME` works.
 - **How much disk is set aside** grows with the database, and belongs to the kind of storage. The user asked for a small start.
-- **0.0.1 goes out without ordinary indexes, the memory limit for computed values, small new databases and regular expressions.** The user asked for a release once the bugs are fixed, and those four would hold it up. They come in the next one.
 - **`main` is the dev branch** (the user's call, 2026-12-29): we're brand new and want to move fast, so work is merged and pushed several times a day and bugs may go in. Releases are cut to a branch of their own and tested there. This changes when the project is older.
-- **The next release is 0.2.0,** with everything built so far, once all tests pass (the user's call, 2026-12-28). **Right after it all work pauses for a speed test** beside Postgres on a quiet machine, and `README.md` says where we are, with the numbers (their call, 2026-12-29). Then TLS.
+- **All features first, then testing, then the next release** (the user's order, 2026-12-30). 0.0.1 and 0.2.0 are out. 0.2.1 is finished and stays unpublished; its fixes are on `main`. One feature at a time, with only the few tests around it (`AGENTS.md`), and the order is in `BACKLOG.md`.
 - **After 0.2.0 we follow Blood's `dev` branch,** not its releases (the user's idea, 2026-12-28): it moves by hundreds of commits a day and its tests nearly always pass. About once a day we take a commit whose tests passed, put our fixes on it and pin exactly that. While Marrow is being released the pin stays.
 - **`WITH RECURSIVE` with `UNION` tells repeated rows apart by 128 bits of a secret hash** instead of the rows themselves, so it needs 16 bytes a row however long the rows are. Among a billion rows, the odds of taking a new row for an old one are less than one in 10^20. It must fit in memory until S6-3f.
 - **New tables for how languages sort need a dump and load,** as a new file format does, until there's a way to rebuild indexes.
@@ -97,7 +96,7 @@ The user wants to hear of each of these when it's made, and can change any of th
 - **System tables are never stored** (S4-3c). Each row of `pg_class` and its like is made from our own catalog when it's read, so they can't disagree. Nobody can change them by hand, not even a superuser: that only breaks databases in Postgres. `adbin` and its like hold SQL, not Postgres's inner form, because no program outside Postgres can read that.
 - **Foreign keys** (S6-7). Needed keys are kept in memory with a limit: a transaction that refers to more than 16,384 different rows keeps every row of that table until it ends. That's rare, and without a limit one client could fill the memory. Nobody makes an index on the referring columns by itself, as in Postgres.
 - **Checks that wait** (`DEFERRABLE`, S6-7) are kept in the temporary file when there are many, where Postgres keeps them in memory. If the file is full, that transaction can't commit any more (`53400`), because a check would be missing. `DEFERRABLE` for `UNIQUE` and `PRIMARY KEY` stays `0A000`: ORMs don't make them, and they need an index that can hold a key twice for a while.
-- **The catalog has format 6.** Older files need a dump and load.
+- **The catalog has format 8.** Older files need a dump and load.
 - **`ALTER TABLE` doesn't wait for those who only read,** as `DROP` doesn't: they go on seeing the table as it was. Postgres waits for them, and everyone who comes later queues behind it, which is how a small change stops a busy site.
 - **`SET NOT NULL` at repeatable read gives `40001`** if a row that the transaction still sees has a null, though somebody has filled it since. Postgres lets it through, but queries leave out `IS NULL` for such a column, so they'd miss that row.
 - **A row that gets another key is checked against foreign keys that aren't valid yet**, which Postgres doesn't do. `VALIDATE CONSTRAINT` lets others write while it reads, so a bad row could otherwise move past it, and the constraint would count as valid with a row that breaks it.
@@ -126,7 +125,7 @@ The user wants to hear of each of these when it's made, and can change any of th
   - **What comes later is harder:** for triggers and functions in queries a statement must stop halfway, let another run, and go on. Foreign keys that cascade do that already after a row has changed (`pkg/run/bonds.blood`). Functions and triggers have to be stored, so the catalog's format goes up with the second part, which means a dump and load.
 - **Views** (S6-9, `docs/views.md`). A view keeps the words it was written with, and beside them the number of every table and type it reads. Postgres keeps only a tree of numbers and prints it back in its own layout, so authors lose their comments and formatting.
   - An object's name as a constant in a view, such as `'people'::regclass`, is refused until S6-9c. The name would silently mean another object after a rename.
-  - Changing rows through a view is a task of its own (S6-9b) and gets an error until then.
+  - Rows can be changed through simple views, as in Postgres. A check option on a view whose condition has a query is refused until S6-9d.
 
 ## To decide
 Written on 2026-12-30 for S6-14f, which waits for the user (`## Questions` in `BACKLOG.md`). Nothing of it is built. Where it says "seen", it's from our own runs; the rest is what we know of these tools and haven't run.
@@ -216,12 +215,14 @@ Each step starts before the next is needed, and ends by itself once there's room
 - **Joins:** Qiao and others, [Robust Predicate Transfer](https://www.vldb.org/pvldb/vol19/p1278-qiao.pdf) (VLDB 2026).
 
 ## Steps
-1. **Speed ceiling:** time a bare Blood server on Linux against stock Postgres 19 with `pgbench`. This decides between one thread and many. Done: many, see above.
-2. **Storage:** pages, B+tree, WAL, recovery, history and cleanup, tested against a simple in-memory model. Include a read left open until its time limit and a transaction bigger than memory. Start fuzzing here, not at the end. Checksums, the disk reserve, the memory budget and full backups belong here too, because they're hard to add later. Simulate a crash or failed flush at every write: every confirmed commit must survive, and no half-finished one may appear. Model-check the checkpoint and WAL rules with Blood's `verify`.
-3. **First SQL:** create and drop table, primary keys, insert, select, update, delete; many open write transactions, with read committed and repeatable read; int, bool, text, float, numeric, timestamp and uuid.
-4. **Server:** simple and prepared queries, `COPY`, error codes, and text and binary values. Test with `psql`, `pgbench`, psycopg and node-postgres, and kill the server mid-write over and over to check ACID for real. Run many writers at once and check the results against the isolation rules.
+Steps 1 to 3 are done. Of 4, what's left is the behaviour when things run low (S4-4) and the long proofs (S4-5, S4-6). We're in step 6.
+
+1. **Speed ceiling** (done): a bare Blood server on Linux against stock Postgres 19 with `pgbench`. It decided for many threads, see above.
+2. **Storage** (done): pages, B+tree, WAL, recovery, history and cleanup, tested against a simple in-memory model. Include a read left open until its time limit and a transaction bigger than memory. Start fuzzing here, not at the end. Checksums, the disk reserve, the memory budget and full backups belong here too, because they're hard to add later. Simulate a crash or failed flush at every write: every confirmed commit must survive, and no half-finished one may appear. Model-check the checkpoint and WAL rules with Blood's `verify`.
+3. **First SQL** (done): create and drop table, primary keys, insert, select, update, delete; many open write transactions, with read committed and repeatable read; int, bool, text, float, numeric, timestamp and uuid.
+4. **Server** (works): simple and prepared queries, `COPY`, error codes, and text and binary values. Test with `psql`, `pgbench`, psycopg and node-postgres, and kill the server mid-write over and over to check ACID for real. Run many writers at once and check the results against the isolation rules.
 5. **Go/no-go, after step 6** (the user's call, 2026-12-27: everything works first, then we test connections and speed): pass every ACID test, stay up when flooded with connections, starved of memory or out of disk, lose no confirmed commit when killed at random over and over, and beat stock Postgres on simple `pgbench` lookups at 1, 8 and 32 clients with full durability on. If it can't after tuning, stop and rethink. Until then we don't benchmark, but new code still has to have a design that can be fast: no work per row or per connection that we already know we'd have to throw away.
-6. **Wider SQL:** serializable transactions, joins, grouping, subqueries, secondary indexes, foreign keys, `ON CONFLICT`, JSONB, arrays, dates, and the system tables that ORMs and `\d` read. This comes before step 5.
+6. **Wider SQL** (now, before step 5). Done: joins, grouping, subqueries, window functions, secondary indexes, foreign keys, `ON CONFLICT`, `MERGE`, views, JSONB, arrays, dates, enums, domains, users and rights, rules about rows, and the system tables that ORMs and `\d` read. Left: functions and triggers, composite types and ranges, serializable transactions, and what follows here.
    **System tables are only a way to read our own catalog** (the user's idea, 2026-12-27). `pg_class`, `information_schema` and the like aren't stored anywhere: their rows are made while a query reads them, from the format we keep anyway, in the query's own snapshot. So nothing has to be kept the same twice, and our format stays free to change. A condition such as `attrelid = 'users'::regclass` goes straight to that table. They're read-only, and we only make those that tools ask for.
    **UUIDs:** Postgres 19's own functions, `uuidv7()`, `uuidv4()` and `gen_random_uuid()` (the user's call, 2026-12-27). Our docs and examples use version 7: it sorts by time, so new rows go to the end of the tree instead of all over it.
    **Search is built in** (the user's wish, 2026-12-27), so nobody needs an extension or a second server:
@@ -242,7 +243,7 @@ Each step starts before the next is needed, and ends by itself once there's room
    **Rules for rows and columns** (the user's idea, 2026-12-27): who sees and changes which rows and columns, checked by the database itself, in Postgres's own syntax and off unless a table asks for it.
    **Request context** (the user's wish, 2026-12-27): programs share a few connections and one database user between all their own users. So a transaction can say which user and which trace it's for, in ways that today's drivers and OpenTelemetry already have. It shows in logs and lists of running queries, and rules for rows can use it.
 7. **Moving in:** `marrow import postgres://...` copies tables and data from a running Postgres.
-8. **Open it to testers:** downloads, a "what works" page, a one-command bug report, and long random runs compared with stock Postgres.
+8. **Open it to testers:** downloads (there since 0.0.1), a "what works" page, a one-command bug report, and long random runs compared with stock Postgres.
 
 ## Not in the first version
 Automatic restart, crash reports, blocking queries that crash it, and keeping one crash to one query (waiting on [Blood issue 3113](https://github.com/anomalyco/blood/issues/3113)).

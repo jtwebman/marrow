@@ -5,7 +5,7 @@ A new database written in [Blood](https://github.com/anomalyco/blood). It aims t
 > [!WARNING]
 > **Start building apps with it, but don't run them in production yet.** With 0.2.0, Marrow does most of what an ordinary app asks of Postgres. It's good for prototypes, side projects, local development and tests, not for data that you can't lose. [Is it ready for my app?](docs/releases/0.2.0.md#is-it-ready-for-my-app)
 >
-> **0.2.0 has a bug that can lose data** if tables are changed while a `REPEATABLE READ` transaction runs. The default, `READ COMMITTED`, is safe. [When it happens and how to check](docs/releases/0.2.0.md#known-bug-repeatable-read-and-changes-to-tables-can-lose-data). 0.2.1 will fix it.
+> **0.2.0 has a bug that can lose data** if tables are changed while a `REPEATABLE READ` transaction runs. The default, `READ COMMITTED`, is safe. [When it happens and how to check](docs/releases/0.2.0.md#known-bug-repeatable-read-and-changes-to-tables-can-lose-data). It's fixed on `main`, and the next release will have the fix.
 >
 > **Anything may change until version 1.0, the file format too.** We don't promise that a newer Marrow opens a database made by an older one. If it can't, it says so and leaves the file alone. To move your data, run `marrow dump` with the old version and `marrow load` with the new one ([how](docs/library.md#moving-a-database-to-another-version)).
 >
@@ -66,6 +66,8 @@ Only programs on the same computer can connect until someone has a password. [Ho
 
 ## What works today
 
+This is what's on `main`. The installers bring 0.2.0, which has all of it but what's under [New since 0.2.0](#new-since-020).
+
 - **Tables** with primary keys, foreign keys (every `ON DELETE` and `ON UPDATE` action), unique and check rules, defaults, numbers that count up (`serial`, identity, sequences) and generated columns.
 - **Changing tables:** `ALTER TABLE` adds, drops and renames columns, changes their types, defaults and `NOT NULL`, adds, validates and drops foreign keys, check and unique rules, and moves tables between schemas. Others go on reading meanwhile. `COMMENT ON` works too.
 - **[Views](docs/views.md)** that go on meaning the same when tables and columns are renamed or added. `INSERT`, `UPDATE`, `DELETE` and `MERGE` work through simple ones, also with `WITH CHECK OPTION`.
@@ -80,10 +82,22 @@ Only programs on the same computer can connect until someone has a password. [Ho
 - **Prepared statements,** as drivers make them and with `PREPARE` and `EXECUTE` ([how they work](docs/prepared.md)), and **cursors** for results that are too big to hold: `DECLARE`, `FETCH`, `MOVE` and `CLOSE`, also `SCROLL` and `WITH HOLD` ([more](docs/cursors.md)).
 - **`COPY`** in and out, `SET`, time limits, cancelling. `marrow dump` writes a database as SQL, which stock Postgres can load too.
 - **Users, passwords and rights:** `CREATE USER .. PASSWORD ..` with SCRAM, `GRANT` and `REVOKE` for tables, columns, sequences, schemas and types, and roles in roles, as in Postgres ([Rights](docs/server.md#rights)). Rules about rows (`CREATE POLICY`) let each customer of an app see only their own ([how](docs/server.md#rules-about-rows)).
-- **[TLS](docs/server.md#tls)** from a certificate that you give it. Other computers must then use it. It's Blood's own and nobody independent has checked it. `psql`, psycopg, node-postgres and Npgsql connect with `verify-full`. Only TLS 1.3 so far, which leaves out Npgsql on Macs and older Windows.
 - **Drivers and ORMs:** we ran the same small apps with 15 setups beside Postgres 19, and 581 of 608 steps came out the same. Drizzle, GORM, Kysely, lib/pq, PHP PDO and postgres.js do everything the same. With Diesel, pgx, Laravel, Npgsql with Dapper, Prisma, tokio-postgres and sqlx nearly everything works, and Entity Framework Core works without its migrations. psycopg and node-postgres are tested too. Rails, Django, Hibernate, SQLAlchemy, TypeORM and a dozen more [can start too](docs/compat.md#what-else-can-start), some of them only with what's on `main`, not with 0.2.0. [What works with which](docs/compat.md)
 
-**Not yet:** triggers, functions of your own and `DO`, materialized views, extensions, serializable transactions, composite types and ranges, `IGNORE NULLS` in window functions, and some of what tools ask the system tables. You get a clear error for those, never a wrong answer. **It's also slower than Postgres** ([how much](#how-fast-is-it)). [The backlog](BACKLOG.md) has the order they're coming in.
+### New since 0.2.0
+
+On `main`, and in the next release. We're finishing the features first and test them all together after that, so expect rough edges.
+
+- **[TLS](docs/server.md#tls)** from a certificate that you give it. Other computers must then use it. It's Blood's own and nobody independent has checked it. `psql`, psycopg, node-postgres and Npgsql connect with `verify-full`. Only TLS 1.3 so far, which leaves out Npgsql on Macs and older Windows.
+- **[`EXPLAIN`](docs/explain.md)** shows how a query runs, as text or JSON, without costs and without `ANALYZE`.
+- **[`pg_stat_activity`](docs/activity.md)** shows who is connected, what they're doing and what they wait for.
+- **Clients that vanished** are noticed after two minutes and let go of their locks, with Postgres's `tcp_keepalives` settings.
+- **Fewer deadlocks:** an update finds out that a unique key is held before it changes the row, as in Postgres.
+- **Rails, Hibernate, Liquibase and SQLAlchemy with asyncpg** can connect.
+
+### Not yet
+
+Triggers, functions of your own and `DO`, materialized views, extensions, serializable transactions, composite types and ranges, `CREATE DATABASE`, `CREATE TABLE .. AS`, `EXPLAIN ANALYZE`, `IGNORE NULLS` in window functions, and some of what tools ask the system tables. You get a clear error for those, never a wrong answer. **It's also slower than Postgres** ([how much](#how-fast-is-it)). [The backlog](BACKLOG.md) has the order they're coming in.
 
 ## How fast is it?
 
@@ -129,10 +143,13 @@ It isn't a port of Postgres or SQLite, and it uses its own file format. Tables a
 
 ## What's next
 
-1. **TLS 1.2,** so that Npgsql on Macs and older Windows can use TLS too
-2. **What the libraries still miss:** `DO` for Entity Framework Core's migrations, and `CREATE DATABASE`, so that `prisma migrate dev` needs no second server
-3. **Speed,** now that the features are there
-4. **Search** that's built in, by words and by meaning
+All the features first, then a long round of testing, then the next release:
+
+1. **Begun:** TLS 1.2, so that Npgsql on Macs and older Windows can use TLS too, `DO` for Entity Framework Core's migrations, and composite types
+2. **Functions of your own and triggers** in PL/pgSQL, ranges, and serializable transactions
+3. **Search** that's built in, by words and by meaning
+4. **Tables made for time series,** databases in memory, and `marrow lint`
+5. **Speed,** once the features are there
 
 ## Read more
 
