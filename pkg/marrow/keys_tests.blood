@@ -1,0 +1,130 @@
+/// A row with several unique keys, some of which others refer to or hold, while everything about it changes.
+namespace marrow
+
+const KEYS_ONLY: str = "create table homes (id int primary key, code int unique, slug int unique, pad text); create table people (id int primary key, home int references homes); create table cars (id int primary key, code int references homes (code)); create table pets (id int primary key, slug int references homes (slug))"
+
+const KEYS_CASCADE: str = "create table homes (id int primary key, code int unique, slug int unique, pad text); create table people (id int primary key, home int references homes on delete cascade on update cascade); create table cars (id int primary key, code int references homes (code) on delete cascade on update cascade); create table pets (id int primary key, slug int references homes (slug) on delete set null on update cascade)"
+
+const KEYS_LATE: str = "create table homes (id int primary key, code int unique, slug int unique, pad text); create table people (id int primary key, home int references homes deferrable initially deferred); create table cars (id int primary key, code int references homes (code) deferrable initially deferred); create table pets (id int primary key, slug int references homes (slug) on delete cascade deferrable initially deferred)"
+
+/// One statement, so it sees one moment. The second half counts keys that two rows have.
+const LOST_KEYS: str = "select (select count(*) from people x where home is not null and not exists (select from homes h where h.id = x.home)) + (select count(*) from cars x where code is not null and not exists (select from homes h where h.code = x.code)) + (select count(*) from pets x where slug is not null and not exists (select from homes h where h.slug = x.slug)) + (select count(code) - count(distinct code) + count(slug) - count(distinct slug) from homes)"
+
+priv fn give_and_take(mut r: std.rand.Rng, is_block: bool) -> str {
+    let (a, b, c, d) = (r.below(4), r.below(4), r.below(4), r.below(4))
+    match r.below(if is_block { 22 } else { 17 }) {
+        0 | 1 => "insert into homes values ($a, $b, $c, 'x')"
+        2 => "insert into people values (${r.below(20)}, $a) on conflict (id) do update set home = excluded.home"
+        3 | 4 => "insert into cars values (${r.below(20)}, $a) on conflict (id) do update set code = excluded.code"
+        5 | 6 => "insert into pets values (${r.below(20)}, $a) on conflict (id) do update set slug = excluded.slug"
+        7 => "update homes set code = $a where id = $b"
+        8 => "update homes set slug = $a where code = $b"
+        9 => "update homes set id = $a where slug = $b"
+        10 => "update homes set id = id, code = code, slug = slug, pad = pad || 'y' where id = $a"
+        11 => "insert into homes values ($a, $b, $c, 'x') on conflict (code) do update set slug = excluded.slug, pad = 'c'"
+        12 => "delete from homes where code = $a"
+        13 => "delete from ${["people", "cars", "pets"][r.below(3)]} where id % 4 = $a"
+        14 => "merge into homes h using (values ($a, $b, $c)) v (a, b, c) on h.id = v.a when matched then update set code = v.b when not matched then insert values (v.a, v.b, v.c, 'm')"
+        15 => if r.below(3) == 0 { "create unique index if not exists more on homes (code, slug)" } else { "update homes set code = $a, slug = $b where id = $c" }
+        16 => if r.below(3) == 0 { "drop index if exists more" } else { "update homes set code = code + 4 - 8 * (code / 4) where id = $c" }
+        // Another row gets the key at once.
+        17 | 18 => "delete from homes where code = $a; insert into homes values ($b, $a, $c, 'x')"
+        19 => "update homes set code = null where code = $a; update homes set code = $a where id = $b"
+        20 => "savepoint x"
+        _ => "rollback to x"
+    }
+}
+
+/// Its keys stay as long as they're held.
+priv fn holds_keys(mut c: Connection, id: u64, how: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    match try c.query("select id, code, slug from homes where id = $id for $how", []) { .Ok(x) => .Ok(shown(x)), .Err(e) => .Err(e.code.clone()) }
+}
+
+priv fn trade_on(db: Db, seed: u64, is_late: bool, broken: std.sync.Atomic<bool>) -> (Result<u64, str>, Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
+    let notes: Vec<str> = []
+    let r = std.rand.seeded(std.hash.mix64(seed))
+    let c = match try db.connect() { .Ok(x) => move x, .Err(e) => return (.Err(e.message.clone()), notes) }
+    defer c.close()
+    let good: u64 = 0
+    // Each waits at most two seconds for a lock, so one that takes this long goes round in circles.
+    let _ = try c.run("set statement_timeout = '30s'")
+    for _ in 0u64..80 {
+        if broken.load(.Acquire) { break }
+        let is_block = r.below(3) > 0
+        let is_kept = is_block && r.below(3) == 0
+        if is_block { let _ = try c.run(if is_kept { "begin isolation level repeatable read" } else { "begin" }) }
+        let held: Option<(str, str)> = .None
+        if is_block && r.below(3) == 0 {
+            let id = r.below(4)
+            match holds_keys(mut c, id, "key share") {
+                .Ok(keys) => if keys != "" { held = .Some(("select id, code, slug from homes where id = $id", keys)) }
+                .Err(code) => {
+                    if !is_usual(code) { broken.store(true, .Release); return (.Err("can't hold: $code"), notes) }
+                    let _ = try c.run("rollback")
+                    continue
+                }
+            }
+        }
+        for _ in 0..if is_block { 1 + r.below(4) } else { 1 } {
+            // Its own changes may give the row other keys.
+            let line = if held.is_some() || !is_kept && r.below(6) == 0 { LOST_KEYS } else { give_and_take(mut r, is_block) }
+            match try c.run(line) {
+                .Ok(_) => { good += 1; notes.push("${seed % 100} ${if line == LOST_KEYS { "LOST_KEYS" } else { line }}") }
+                .Err(e) => {
+                    notes.push("${seed % 100} $line: ${e.code}")
+                    if !is_usual(e.code) && e.code != "3B001" && e.code != "55006" { broken.store(true, .Release); return (.Err("$line: ${e.code} ${e.message}"), notes) }
+                    break
+                }
+            }
+            if line == LOST_KEYS && !is_kept {
+                let lost = asked(mut c, LOST_KEYS)
+                // Deferred checks of its own may still wait.
+                if lost != "0" && !(is_block && is_late) { broken.store(true, .Release); return (.Err("lost $lost"), notes) }
+            }
+        }
+        if held is .Some(h) {
+            let now = asked(mut c, h.0.clone())
+            if now != h.1 { broken.store(true, .Release); return (.Err("held ${h.1}, and now it's $now"), notes) }
+        }
+        if is_block {
+            let last = if r.below(5) == 0 { "rollback" } else { "commit" }
+            if (try c.run(last)) is .Err(e) {
+                notes.push("${seed % 100} $last: ${e.code}")
+                if !is_usual(e.code) { return (.Err("no end: ${e.code} ${e.message}"), notes) }
+            } else { notes.push("${seed % 100} $last") }
+        }
+    }
+    (.Ok(good), notes)
+}
+
+test "keys that move from row to row are never lost to those who refer to them or hold them, and no two rows have the same" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let db = open("app.db", Options { memory_mb: 32, most_connections: THREADS + 1, lock_wait_ms: 2000 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run(match seed % 3 { 0 => KEYS_ONLY, 1 => KEYS_CASCADE, _ => KEYS_LATE })?
+        let all = crew.Crew.new(THREADS)
+        let broken = std.sync.Atomic.new<bool>(false)
+        let went = std.tasks.for_n_bounded(THREADS, THREADS, { who =>
+            all.gather()
+            trade_on(db, seed * 100 + who, seed % 3 == 2, broken)
+        })
+        let (why, tale, good): (str, str, u64) = ("", "", 0)
+        for (got, notes) in went {
+            match got { .Err(e) => why.push("$e\n"), .Ok(n) => good += n }
+            for i in notes.len().saturating_sub(30)..notes.len() { tale.push("${notes[i]}\n") }
+        }
+        let last = asked(mut c, LOST_KEYS)
+        if why != "" || last != "0" { std.test.fail_msg("FOUND seed $seed: $why at the end $last\n$tale") }
+        assert good > 50
+        // The indexes have what the rows have.
+        for column in ["code", "slug"] {
+            for n in 0..8 {
+                let (by_index, by_rows) = (asked(mut c, "select id from homes where $column = $n"), asked(mut c, "select id from homes where $column + 0 = $n"))
+                std.test.assert_eq("$column $n: $by_index, $by_rows", by_index == by_rows, true)
+            }
+        }
+        std.test.assert_eq("blocks and calls", db.house.store.temp_used(), (0u64, 0u64))
+    }
+}
