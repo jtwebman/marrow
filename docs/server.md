@@ -61,7 +61,7 @@ psql "host=db.example.com dbname=app user=ann sslmode=verify-full sslrootcert=sy
 
 The files are PEM, as OpenSSL and Let's Encrypt make them: the certificate first and then those that lead to its authority, and a key without a password.
 
-- **It's new on `main`, and real clients haven't been tried with this version yet.** Our own tests pass on Windows. An earlier state of it let in `psql`, psycopg and node-postgres with TLS 1.3, to a server on Windows and from the same computer only. Still to come: binding logins to the connection with real clients, clients on another computer, Npgsql, and servers on Linux and Macs.
+- **It's new.** Marrow on Linux let in `psql` 19, psycopg 3, node-postgres and Npgsql with `verify-full`, from the same computer and from another, and refused them where it should. On a Mac we tried it with `psql`, on Windows only with our own tests and OpenSSL's client.
 - **Know what you get.** The TLS is Blood's own. Nobody independent has checked it or the cryptography below it, and TLS code is easy to get wrong. It should keep others from reading and changing what's sent, and our tests found nothing that breaks it, but tests aren't an audit. If you need audited TLS, put a proxy that does it in front, or a tunnel such as WireGuard.
 - **It's off until you give both files.** From then on **other computers must use it:** without TLS they get `28000`, `connections from other computers must use TLS`. Programs on the same computer may do without. That's stricter than Postgres, because most drivers try TLS and quietly go on without it if that fails (`sslmode=prefer`), and nobody would notice. `--allow-plain` lets them.
 - **In Docker,** a program on the host that connects through a mapped port counts as another computer.
@@ -74,9 +74,9 @@ The files are PEM, as OpenSSL and Let's Encrypt make them: the certificate first
   - **`psql`, psycopg and whatever else uses OpenSSL** before 1.1.1, which is from 2018.
 
   We took that from what the makers of these write and haven't tried each of them.
-- **A login is bound to its TLS connection** (`SCRAM-SHA-256-PLUS`), as in Postgres. `psql` and psycopg should do that by themselves, and node-postgres with `enableChannelBinding: true`. Someone in between with a certificate of their own then can't pass the login on, even with `sslmode=require`. `channel_binding=require` makes sure of it. It can't work through a proxy that ends TLS, nor with a certificate signed with Ed25519.
+- **A login is bound to its TLS connection** (`SCRAM-SHA-256-PLUS`), as in Postgres. `psql`, psycopg and Npgsql do that by themselves, and node-postgres with `enableChannelBinding: true`. Someone in between with a certificate of their own then can't pass the login on, even with `sslmode=require`. `channel_binding=require` makes sure of it. It can't work through a proxy that ends TLS, nor with a certificate signed with Ed25519.
 - **A new certificate** needs no restart: the server looks at the files every 10 seconds, and new connections get what's there. If the two don't belong together or can't be read, the log says so and the old ones stay.
-- **ECDSA keys are much faster than RSA.** On our test PC a login costs the server 0.06 ms with a P-256 key, 1.8 with RSA-2048 and 13 with RSA-4096. Two threads do nothing else, so a crowd that logs in doesn't hold up those who are in.
+- **ECDSA keys are much faster than RSA.** On our test PC a login costs the server 0.06 ms with a P-256 key, 1.8 with RSA-2048 and 13 with RSA-4096. Two threads do nothing else, so a crowd that logs in hardly holds up those who are in: while 1,000 logins came with an RSA key, 50 at a time, 99% of someone's small queries were answered within 1 ms instead of 0.4, and the slowest took 24.
 - **Strangers can't take all memory:** all handshakes together get an eighth of what sessions share, and one that isn't done within a minute is ended.
 - **A connection that began with TLS,** without asking first (`sslnegotiation=direct`, since Postgres 17), works too.
 - **`scripts/tls-check.sh`** is what we try real clients with: it connects `psql`, psycopg, node-postgres and Npgsql with `verify-full`, from the same computer and from another, and also in ways that must fail.
@@ -107,7 +107,7 @@ key = /etc/marrow/server.key
 - **Without TLS nobody gets in:** the proxy closes the connection.
 - **Not through the proxy:** channel binding (`channel_binding=require`) and TLS without asking first (`sslnegotiation=direct`).
 
-We tried this configuration with `psql` and stock Postgres 19 behind it, not yet with Marrow. `scripts/tls-check.sh proxy` does that.
+We tried this configuration with `psql`, with TLS 1.3 and 1.2 (`scripts/tls-check.sh proxy`).
 
 ## Rights
 
@@ -219,8 +219,20 @@ Forgetting a check should be a refusal and not a hole, so there are few places t
 - **A transaction has 10 minutes** unless the client says otherwise, busy or idle. `set transaction_timeout to 0` takes the limit away. Loads and changes to tables get 10 more minutes whenever they get further.
 - **No limit is forgotten.** Stock drops them all after an error, also when the transaction goes on from a savepoint, and doesn't look while a `COPY` waits for its client or a client doesn't read its answer. Here time is up when it's up. A client that doesn't read is cut off without a word.
 - **A limit set in a transaction** replaces the usual one from then on, but not one that the client chose earlier. As in Postgres, that one stays until the transaction ends, or until it's set to 0. A snapshot that was already taken keeps its own 10 minutes, and then reading with it fails with `72000`.
-- **A client that vanished isn't noticed yet,** because there's no TCP keepalive. Its transaction ends at `transaction_timeout`. Outside a transaction it keeps its connection until the server stops, or until `idle_session_timeout`, which is off unless you set it: `ALTER ROLE ALL SET idle_session_timeout = '1h'`. That also ends idle connections of a pool.
 - **The error doesn't say what it waited for,** where stock adds a `CONTEXT` for locks.
+
+### Clients that vanish
+
+If a client's computer or network goes away without closing the connection, the server notices **after two minutes** of silence, closes the connection and frees its locks. It asks a client that's idle for a minute whether it's still there, and again every 10 seconds. After 6 questions without an answer it's gone. That also keeps routers and load balancers from forgetting a connection that's only idle.
+
+`tcp_keepalives_idle`, `tcp_keepalives_interval`, `tcp_keepalives_count` and `tcp_user_timeout` change this as in Postgres, for a session or with `ALTER ROLE ALL SET tcp_keepalives_idle = '10min'` for all. 0 is the system's own value. What's different:
+
+- **The usual values are 60 seconds, 10 seconds and 6,** which is much shorter than Postgres. It takes the system's own, about two hours on Linux. So a laptop or phone that sleeps for three minutes loses its connection, and an open transaction with it. If that's a problem for you, set `tcp_keepalives_idle` higher as above, or to 0 for all three to have it as Postgres does.
+- **`SHOW` gives what was set,** so 0 stays 0. Postgres shows what the system makes of it.
+- **More than 32,767 seconds or 127 questions** is an error. Postgres takes it, and the system then ignores it.
+- **If the client vanishes while an answer is on its way,** the system decides how long it tries, on Linux about 15 minutes. A transaction still ends at `transaction_timeout`. `tcp_user_timeout` makes that shorter. It's off, because on Linux it would also end a client that takes a long time over what it has got before it reads on.
+- **In the library** there's no connection, so only 0 can be set.
+- **Not tried yet with a whole server:** so far we've cut the network only in a test of the part of Blood that this uses. In Marrow we've tested that the settings reach the connection.
 
 ### COPY
 

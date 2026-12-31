@@ -9,6 +9,11 @@ pub struct Ends {
     pub there: Option<std.sys.SocketAddr> = .None
 }
 
+/// How a client that vanished is noticed: with nothing heard for `idle_s`, it's asked every `every_s`, and gone after
+/// `most` without an answer. What's sent may stay unconfirmed for `unanswered_ms`. 0 is the system's own value.
+@derive(Copy, Eq, Show)
+pub struct Probing { pub idle_s: u32 = 0, pub every_s: u32 = 0, pub most: u32 = 0, pub unanswered_ms: u32 = 0 }
+
 /// What the loops ask of the database. Each loop has its own, so nothing in it needs a lock. All share `w`.
 pub trait Engine<W: ?Discard> {
     /// A client connected at `now`, by the clock that never goes back. If `is_extra`, there are too many: tell it so and close.
@@ -16,6 +21,9 @@ pub trait Engine<W: ?Discard> {
     /// Handles what it can of `input` and adds answers to `out`. What it doesn't use, it gets again next time. It may be
     /// called when nothing has changed. `at` is the time now.
     fn take(mut e: Self, w: W, id: ConnId, at: Moment, input: [u8], mut out: std.bytes.Bytes) -> Took
+    /// Asked after each `take`: how to notice that this client vanished, if that has changed. At first it's as the system
+    /// does it.
+    fn new_probing(mut e: Self, id: ConnId) -> Option<Probing>
     /// The connection is gone, whoever ended it.
     fn closed(mut e: Self, w: W, id: ConnId)
     /// Someone rang for a connection that's gone, so what it left unfinished may go on.
@@ -148,6 +156,8 @@ pub struct Loop {
     /// When it closes whoever is left, once the server stops.
     priv ends: Option<u64>
     priv again: Vec<ConnId>
+    /// The system's own values, once there was a connection to read them from.
+    priv usual: std.sys.Keepalive
     priv ready: Vec<std.sys.PollEvent>
     priv input: std.bytes.Bytes
     priv out: std.bytes.Bytes
@@ -162,7 +172,7 @@ pub fn Loop.new(posts: Posts, me: u64, listener: Option<i32>) -> Loop needs { st
     if listener is .Some(fd) { std.sys.Poll.register(mut poll, fd, token(LISTENER), reading())? }
     posts.listen(me, std.sys.Poller.waker(mut poll, token(MAIL))?)
     Loop {
-        me, poll, listener, alarm: .None, is_full: false, conns: [], free: [], open: 0, gone: 0, is_new: true, ends: .None, again: []
+        me, poll, listener, alarm: .None, is_full: false, conns: [], free: [], open: 0, gone: 0, is_new: true, ends: .None, again: [], usual: std.sys.Keepalive {}
         ready: Vec.with_capacity<std.sys.PollEvent>(std.sys.Poll.batch_capacity())
         input: std.bytes.Bytes.with_capacity(CHUNK), out: std.bytes.Bytes.with_capacity(CHUNK), plain: std.bytes.Bytes.new(), wire: std.bytes.Bytes.new()
     }
@@ -331,7 +341,7 @@ priv fn Loop.look_again(mut l: Loop) needs { std.sys.Poll } fails { std.sys.IoEr
     if l.listener is .Some(fd) { std.sys.Poll.register(mut l.poll, fd, token(LISTENER), reading())? }
 }
 
-priv fn Loop.adopt<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, fd: i32, is_extra: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Loop.adopt<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, fd: i32, is_extra: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let at = l.free.pop() ?? l.conns.len().to_u32()
     if at.to_u64() == l.conns.len() { l.conns.push(Conn.new()) }
     let id = ConnId { at, turn: l.conns[at.to_u64()].turn }
@@ -344,7 +354,28 @@ priv fn Loop.adopt<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, fd: i
     l.conns[at.to_u64()].fd = fd
     l.conns[at.to_u64()].is_open = true
     l.open += 1
+    l.begin_probing(fd)
     e.opened(w, id, is_extra, ends_of(fd), std.sys.Clock.now())
+}
+
+/// Where that can't be set, as in the simulated network, the connection does without it.
+priv fn Loop.begin_probing(mut l: Loop, raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.set_keepalive(fd, .Some(std.sys.Keepalive {})) ?? ()
+    if l.usual.idle is .None && (try std.sys.Net.keepalive(fd)) is .Ok(.Some(k)) { l.usual = k }
+    let _ = std.os.into_raw(move fd)
+}
+
+priv fn Loop.probe(l: Loop, raw: i32, p: Probing) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let how = std.sys.Keepalive {
+        idle: if p.idle_s > 0 { .Some(std.time.seconds(p.idle_s.to_i64())) } else { l.usual.idle }
+        interval: if p.every_s > 0 { .Some(std.time.seconds(p.every_s.to_i64())) } else { l.usual.interval }
+        probes: if p.most > 0 { .Some(p.most) } else { l.usual.probes }
+    }
+    std.sys.Net.set_keepalive(fd, .Some(how)) ?? ()
+    std.sys.Net.set_user_timeout(fd, if p.unanswered_ms > 0 { .Some(std.time.millis(p.unanswered_ms.to_i64())) } else { .None }) ?? ()
+    let _ = std.os.into_raw(move fd)
 }
 
 priv fn ends_of(raw: i32) -> Ends needs { std.sys.Net } {
@@ -545,6 +576,7 @@ priv fn Loop.answer<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, id: 
             next = t.next
             if !(next is .More) || l.out.len() >= CHUNK { break }
         }
+        if e.new_probing(id) is .Some(p) { l.probe(l.conns[at].fd, p) }
     }
     l.conns[at].need = 0
     let need: u64 = if next is .Read { need } { need } else { 0 }

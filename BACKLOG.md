@@ -77,11 +77,12 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 - note: tested with real threads and 40 seeds of the data race check, and through the server on the simulated network. If replaying the log needs a damaged page, opening still refuses: the log then has the only copy of confirmed changes (`docs/storage.md`).
 
 ### S4-1o Notice clients that vanished
-- status: todo
+- status: doing
 - deps: S4-1
 - found (2026-12-29): the server never turns on TCP keepalive, as Postgres always does. A client whose computer or network goes away in a transaction keeps its locks until `transaction_timeout` ends it, 10 minutes unless set otherwise; that works, also with a client that's really gone (measured with a limit of 4 s: free after 4.1 s at most). Outside a transaction nothing ends its connection, so it takes one of the `--connections` until the server stops, unless `idle_session_timeout` is set. macOS also loses the news of some ordinary leaves: 21 of 400 in plain Python without Marrow, when a client closed with data still on its way. Linux lost none of 400.
 - do: `SO_KEEPALIVE` on each connection, and `tcp_keepalives_idle`, `_interval`, `_count` and `tcp_user_timeout` as in Postgres. Blood's `std.sys.Net` can't set these, so that comes first, in Blood.
 - done when: a client whose packets are dropped (a firewall rule in the Linux box) is gone after the time that was set, and its locks with it.
+- state (2026-12-30): written: keepalive on every connection, the four settings, `docs/server.md`, and `scripts/vanish.sh`, which cuts a client's network. The network was only cut in a test of Blood's part so far. Left: run that script, and `scripts/system-tables.sh`, because stock's descriptions of the four settings in `pkg/settings/about.blood` were written by hand.
 
 ### S4-3k The right error for a parameter that nobody gave
 - status: todo
@@ -343,7 +344,7 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 - done when: a small query works beside greedy connections in one process, tested as in `pkg/store/tab_tests.blood`.
 
 ### S4-1p Statements pay before they start
-- status: doing (branch `pay-first`)
+- status: built (what's below under "not tested or measured" is left)
 - deps: S0-I
 - why: `memory_mb` and `--memory` count rows, values, sorts, locks and messages, but not what running a statement takes itself: its steps, its machines for expressions and its rows on the way. `docs/server.md` and `docs/library.md` say how far that goes, with the numbers from `apps/crowdbench`.
 - how: a statement already pays for its plan just before it starts, and gives that back at its end, or its cursor's. `Plan.room` (`pkg/run/working.blood`) says how many bytes running the plan takes, by its steps and the types of its columns, and goes into the same payment. Without the memory it's `53200` at once. Nobody waits, so there's nothing to hold while waiting, no circle and no one passed over.
@@ -354,6 +355,14 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
   - **What it costs:** an idle connection costs exactly what it did (100,000 of them is a goal), every way out gives everything back, a join or deep view pays by its scans, and the instructions of `select 1`, a lookup, a change and a join are measured before and after.
   - **After a refusal** the connection works.
 - done when: those hold, `crowdbench 13`, `16`, `64` and `256` pass and run in `scripts/check.sh` (the process stays within the limit, and no connection takes more than it pays for, also with a query over 300 columns), and the docs say again that the limit is for everything. An early version took 70 KB for each connection with 256 MB and paid 46. Averaging another way is only right if you can say what those 24 KB are.
+- built (2026-12-30): a statement pays for its plan and its room in one go, out of a 32nd of the limit that's set aside for that and comes out of the page cache, or out of ordinary memory. Batches between steps start at 4 KB, and a deferred check is paid when the row changes. `pkg/marrow/paying_tests.blood` has a test for each point above but the instructions, and `apps/sql_diff/room_tests.blood` limits what running 17 queries may cost. Tests that measure a query's memory leave that room out. On Windows all tests passed with main up to bd3111ec, and none was refused.
+- not tested or measured, because all testing waits until the features are finished (the user's call, 2026-12-30):
+  - **`crowdbench` hasn't run once with this,** so whether the process stays within the limit isn't known, nor whether as many connections get in as with 0.2.1. The docs still say to leave a quarter more. Its step in `scripts/check.sh` has never run. The 24 KB for each connection aren't explained.
+  - **Instructions:** `select 1` takes 29,839 instead of 28,108, 6% more, measured once. Find out why. A lookup, a change, rows, an insert and a join weren't counted, and what an idle connection of the server costs wasn't measured.
+  - **Linux and the Mac:** no tests at all with this. `membench` and `stack.py` neither.
+  - **With TLS and keepalive** (7903a3e0) it's only been through `blood check`.
+  - **The sizes of the page cache** in `docs/server.md` are worked out, not measured.
+  - **Not counted, as far as reading the code shows:** the list of changed tables in `pkg/store/changing.blood` (up to 4,096 entries), and the key and index entry that a foreign key check holds while it goes from an index to the row (`Keep.follow` in `pkg/run/bonds.blood`, about 2 KB at most).
 
 ### S4-1q Memory of an event loop that isn't counted
 - status: todo
@@ -1164,10 +1173,11 @@ Before step 5, because everything should work before we test connections and spe
 - decided (2026-12-30): Blood's own, off until there's a certificate (`plan.md`, "Decided without asking"), and with TLS 1.2, which we add to it.
 - parts, in this order:
   1. done: Blood reads the certificate and key files that OpenSSL writes (anomalyco/blood#13084 and #12953, branch `tls-certs` of our fork).
-  2. on `main` (2026-12-30), but not done: TLS 1.3 in the event loop, after `SSLRequest`, and direct as in Postgres 17. Handshakes run in threads of their own. Files loaded again without a restart. Other computers must use it, unless `--allow-plain`. The nearest tests pass on Windows. Real clients haven't been tried with this version, nor has Linux: that's `scripts/tls-check.sh`, which needs Docker. An earlier state let in `psql`, psycopg and node-postgres.
-  3. TLS 1.2 for servers in Blood (anomalyco/blood#4160), branch `tls12` of our fork, read by a helper that didn't write it. To do: all of `pkg/tls` and the http tests, Linux, and the comparisons with OpenSSL and BoringSSL on 870f52a8a. Then the pin after 360ab5062 takes it, and Marrow turns it on (written, with `--tls-min 1.3` to turn it off).
-  4. on `main` (2026-12-30), but not done: channel binding (`SCRAM-SHA-256-PLUS`), not tried with real clients either. The docs show stunnel in front, tried with stock Postgres behind it so far, not with Marrow.
-  5. .NET on the Mac, which only knows TLS 1.2 by itself, and 1,000 logins with an RSA key while others work.
+  2. done (2026-12-30): TLS 1.3 in the event loop, after `SSLRequest`, and direct as in Postgres 17. Handshakes run in threads of their own. Files loaded again without a restart. Other computers must use it, unless `--allow-plain`. `scripts/tls-check.sh` on Linux: `psql`, psycopg, node-postgres and Npgsql with `verify-full`, from the same computer and another, with an ECDSA and an RSA key, and what must fail does. The nearest tests pass on Windows, Linux and the Mac, where `psql` was tried too.
+  3. TLS 1.2 for servers in Blood (anomalyco/blood#4160), branch `tls12` of our fork, read by a helper that didn't write it. To do: all of `pkg/tls` and the http tests, Linux, and the comparisons with OpenSSL and BoringSSL on 292de37a5. Then the pin after 360ab5062 takes it, and Marrow turns it on (written, with `--tls-min 1.3` to turn it off).
+  4. done (2026-12-30): channel binding (`SCRAM-SHA-256-PLUS`), tried with all four, and with psycopg it stops someone in between who has a certificate that the client accepts. The docs show stunnel in front, tried with Marrow behind it.
+  5. .NET on the Mac, which only knows TLS 1.2 by itself.
+  6. done (2026-12-30): 1,000 logins with an RSA key, 50 at once, while someone else runs `select 1` all the time, on Linux: half within 0.1 ms as before, 99% within 0.7 to 1.0 ms instead of 0.35, the slowest 24 ms, no login failed. Two runs with nothing else in Docker.
 - done when: `psql`, psycopg, node-postgres and Npgsql connect with `sslmode=verify-full`, also with TLS 1.2, and a client that can't is told why. 1,000 logins at once with an RSA key don't hold up others.
 
 ### S6-13g TLS keys leave no copies in memory
