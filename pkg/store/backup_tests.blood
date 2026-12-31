@@ -2,6 +2,132 @@ namespace store
 
 priv const COPY_PATH: str = "copy.db"
 
+/// The moment the first backup closes its only descriptor, a second writer takes the temporary
+/// name and starts writing. Neither writer has published the backup yet.
+priv layer NextBackup: std.sim.Disk {
+    let state: Shared<Mutex<std.sim.SimFs>> = Shared.new_mutex<std.sim.SimFs>(std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0, space: 0 }))
+
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        state.with_mutex<std.sim.SimFs, std.sim.SimOut> { mut fs =>
+            let reply = std.sim.sim_fs_run(mut fs, op)?
+            if op is .Close { .. } {
+                let _ = std.sim.sim_fs_run(mut fs, .Write { path: new_path(COPY_PATH), bytes: [7, 8] })?
+            }
+            reply
+        }
+    }
+    fn crash(seed: u64) { assert false }
+    fn crash_from(mut t: std.Tape) { assert false }
+    fn faults(f: std.sim.SimFsFaults) { assert false }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) { assert false }
+}
+
+test "giving up a backup leaves the next writer's temporary file alone" {
+    provide { NextBackup, std.sys.SimFs } {
+        let first = create_backup_file(COPY_PATH)?
+        first.give_up()
+        assert !std.sys.Fs.exists(COPY_PATH)?
+        assert std.sys.Fs.exists(new_path(COPY_PATH))?
+        assert std.sys.Fs.read(new_path(COPY_PATH))? == [7u8, 8]
+    }
+}
+
+test "finishing a backup leaves a destination that appeared during the copy alone" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let f = create_backup_file(COPY_PATH)?
+        let added = try f.add([7, 8])
+        let changed = try std.sys.Fs.write(COPY_PATH, [1, 2, 3])
+        let got = try f.finish()
+        added?
+        changed?
+        assert std.sys.Fs.read(COPY_PATH)? == [1u8, 2, 3]
+        assert got is .Err(.AlreadyExists)
+        assert std.sys.Fs.read(new_path(COPY_PATH))? == [7u8, 8]
+    }
+}
+
+test "a backup cannot remove or publish a replacement for its temporary file" {
+    for finish in [false, true] {
+        provide { faultdisk.Disk, std.sys.SimFs } {
+            let f = create_backup_file(COPY_PATH)?
+            let added = try f.add([7, 8])
+            let changed = try {
+                std.sys.Fs.rename(new_path(COPY_PATH), "moved")?
+                std.sys.Fs.write(new_path(COPY_PATH), [1, 2, 3])?
+            }
+            faultdisk.Control.trace(true)
+            if finish { assert (try f.finish()) is .Err(.InUse) } else { f.give_up() }
+            added?
+            changed?
+            assert std.sys.Fs.exists(new_path(COPY_PATH))? && !std.sys.Fs.exists(COPY_PATH)?
+            assert std.sys.Fs.read(new_path(COPY_PATH))? == [1u8, 2, 3]
+            assert std.sys.Fs.read("moved")? == [7u8, 8]
+            assert faultdisk.Control.ops().is_empty()
+        }
+    }
+}
+
+test "a backup refuses linked temporary files before truncating them" {
+    for hard in [true, false] {
+        provide { faultdisk.Disk, std.sys.SimFs } {
+            std.sys.Fs.write("kept", [1, 2, 3])?
+            let file = new_path(COPY_PATH)
+            if hard { let _ = std.sim.Disk.run(.Link { from: "kept", to: file.clone() })? }
+            else { let _ = std.sim.Disk.run(.Symlink { target: "kept", link: file.clone() })? }
+            faultdisk.Control.trace(true)
+            let got = try write_backup(COPY_PATH, [7, 8])
+            assert std.sys.Fs.read("kept")? == [1u8, 2, 3]
+            assert got.is_err() && faultdisk.Control.ops().is_empty()
+            assert std.sys.Fs.exists(file)? && !std.sys.Fs.exists(COPY_PATH)?
+        }
+    }
+}
+
+test "a backup stops if a log with changes appears before publication" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let file = log_path(COPY_PATH)
+        let f = create_backup_file(COPY_PATH)?
+        let added = try f.add([7, 8])
+        let changed = try std.sys.Fs.write(file, [1, 2, 3])
+        faultdisk.Control.trace(true)
+        let got = try f.finish()
+        added?
+        changed?
+        assert got.is_err() && faultdisk.Control.ops().is_empty()
+        assert !std.sys.Fs.exists(COPY_PATH)? && std.sys.Fs.read(file)? == [1u8, 2, 3]
+        assert std.sys.Fs.read(new_path(COPY_PATH))? == [7u8, 8]
+    }
+}
+
+test "a failed backup flush leaves the destination free for a durable retry" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let f = create_backup_file(COPY_PATH)?
+        let added = try f.add([7, 8])
+        faultdisk.Control.arm(.Error, 1, 1)
+        let got = try f.finish()
+        added?
+        faultdisk.Control.disarm()
+        assert got is .Err(.Io { .. }) && !std.sys.Fs.exists(COPY_PATH)?
+        write_backup(COPY_PATH, [1, 2, 3])?
+        faultdisk.Control.power_off(3)
+        assert std.sys.Fs.read(COPY_PATH)? == [1u8, 2, 3]
+        assert !std.sys.Fs.exists(new_path(COPY_PATH))?
+    }
+}
+
+test "a failed removal of a partial backup lets the next writer publish a file that survives a power cut" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let first = create_backup_file(COPY_PATH)?
+        faultdisk.Control.arm(.Error, 1, 1)
+        first.give_up()
+        faultdisk.Control.disarm()
+        assert std.sys.Fs.exists(new_path(COPY_PATH))? && !std.sys.Fs.exists(COPY_PATH)?
+        write_backup(COPY_PATH, [3, 4])?
+        faultdisk.Control.power_off(7)
+        assert std.sys.Fs.read(COPY_PATH)? == [3u8, 4]
+    }
+}
+
 // ---- helpers ----
 
 /// The rest of a backup, all at once.

@@ -13,6 +13,85 @@ priv fn count_rows(s: Store, mut pw: PageWriter, t: Tree) -> u64 needs { std.sys
     rows.len()
 }
 
+test "a competing creator leaves the first creator's log alone before the data file gets its name" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-creators")?
+        defer dir.close_quiet()
+        let path = dir.join("app.db")?
+        let wal = log_path(path)
+        let held = start_file(path)?
+        defer std.sys.close_quiet(move held)
+        let OpenLog { log, writer: _, replay: _ } = create_log(wal, LogOf { database: 5, page_size: 4096, bare: true }, 5)?
+        defer log.close()
+        // Pause the first creator with its log flushed and its data file still locked under the temporary name.
+        let before = std.sys.Fs.read(wal)?
+        let means = Means { memory: .Frames { frames: MIN_FRAMES }, reserve: .Nothing }
+        let got = try { create_store_with(path, NEW_FILE, means, 7)?.store_only().close() }
+        assert got is .Err(.InUse)
+        assert std.sys.Fs.read(wal)? == before
+    }
+}
+
+test "creating a database never overwrites another file through an empty log link" {
+    for hard in [true, false] {
+        provide { faultdisk.Disk, std.sys.SimFs } {
+            let wal = log_path(TREE_PATH)
+            std.sys.Fs.write("kept", [0, 0, 0])?
+            if hard { let _ = std.sim.Disk.run(.Link { from: "kept", to: wal.clone() })? }
+            else { let _ = std.sim.Disk.run(.Symlink { target: "kept", link: wal.clone() })? }
+            let means = Means { memory: .Frames { frames: MIN_FRAMES }, reserve: .Nothing }
+            faultdisk.Control.trace(true)
+            let got = try { create_store_with(TREE_PATH, NEW_FILE, means, 1)?.store_only().close() }
+            assert std.sys.Fs.read("kept")? == [0u8, 0, 0]
+            assert got.is_err() && !std.sys.Fs.exists(TREE_PATH)?
+            assert faultdisk.Control.ops().is_empty()
+        }
+    }
+}
+
+test "creating a log rechecks the actual file before truncating it" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let wal = log_path(TREE_PATH)
+        let of = LogOf { database: 5, page_size: 4096, bare: true }
+        let OpenLog { log, writer: _, replay: _ } = create_log(wal, of, 2)?
+        log.close()
+        assert !holds_data(wal)?
+        // Between the check and opening the log for writing.
+        std.sys.Fs.write(wal, [1, 2, 3])?
+        faultdisk.Control.trace(true)
+        assert (try { let OpenLog { log: other, .. } = create_log(wal, of, 3)?; other.close() }) is .Err(.LogWithoutDatabase)
+        assert std.sys.Fs.read(wal)? == [1u8, 2, 3] && faultdisk.Control.ops().is_empty()
+    }
+}
+
+test "a failed first log flush lets another creator retry and keep its rows through a power cut" {
+    let means = Means { memory: .Frames { frames: MIN_FRAMES }, reserve: .Nothing }
+    let at: u64 = 0
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        faultdisk.Control.trace(true)
+        create_store_with(TREE_PATH, NEW_FILE, means, 1)?.store_only().close()
+        let ops = faultdisk.Control.ops()
+        for i in 0..ops.len() {
+            if ops[i].path == log_path(TREE_PATH) && ops[i].what is .Flush { at = i + 1; break }
+        }
+        assert at > 0
+    }
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        faultdisk.Control.arm(.Error, at, 1)
+        let got = try { create_store_with(TREE_PATH, NEW_FILE, means, 1)?.store_only().close() }
+        assert got is .Err(.Io { .. })
+        assert !std.sys.Fs.exists(TREE_PATH)?
+        assert std.sys.Fs.exists(new_path(TREE_PATH))?
+        // No restart to clear a leaked lock.
+        faultdisk.Control.disarm()
+        let t = open_and_fill(means)?
+        faultdisk.Control.power_off(5)
+        let OpenStore { store: s, writer: pw } = open_store_with(TREE_PATH, means, 3)?
+        defer s.close()
+        assert count_rows(s, mut pw, t)? == 10
+    }
+}
+
 test "a new database never takes over a log with changes in it, but a crash halfway can be repeated" {
     provide { std.sys.MemFs } {
         let OpenLog { log, writer: _, replay: _ } = create_log(log_path(TREE_PATH), LogOf { database: 5, page_size: 4096 }, 5)?
