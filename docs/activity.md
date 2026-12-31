@@ -10,7 +10,7 @@ FROM pg_stat_activity WHERE state <> 'idle' ORDER BY query_start;
 - **`state`** is `active`, `idle`, `idle in transaction`, or `idle in transaction (aborted)` when only a rollback helps.
 - **`query`** is what runs, or ran last, up to 1,023 bytes. A transaction that was left open holds locks and old versions of rows, and this shows by whom.
 - **Rights:** superusers see everything. Everyone else sees themselves and the roles that they're a member of. Of the others they only see that they're there, with `<insufficient privilege>` as the query. Postgres's role `pg_read_all_stats` doesn't exist yet.
-- **`pg_stat_ssl` and `pg_stat_gssapi`** have a row for each session too. They always say no, because Marrow has neither.
+- **`pg_stat_ssl`** says who uses [TLS](server.md#tls) and how it's encrypted, for those whose queries you may see. `pg_stat_gssapi` always says no.
 - **In the library,** the connections of the program are in it as well, without an address and with -1 as their port, as Postgres shows those that come through a Unix socket.
 
 ## What a session waits for
