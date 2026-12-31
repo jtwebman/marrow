@@ -239,3 +239,221 @@ priv fn copies(mut c: Connection) -> str needs { std.sys.Fs, std.sys.Clock } {
     }
     match how { .Ok(_) => "ok", .Err(e) => e.code.clone() }
 }
+
+// ---- at the same time ----
+
+const CHURN: [str; 13] = [
+    "create index if not exists more_# on # (v)"
+    "drop index if exists more_#"
+    "create unique index if not exists both_# on # (v, u)"
+    "drop index if exists both_#"
+    "alter table # alter column v type bigint"
+    "alter table # alter column v type int"
+    "alter table # add column if not exists w int not null default 5"
+    "alter table # drop column if exists w"
+    "alter table # add constraint small_# check (v < 1000)"
+    "alter table # drop constraint if exists small_#"
+    "alter table # alter column v set default 4"
+    "begin; lock table # in share row exclusive mode; create index if not exists more_# on # (v); insert into # (id, v) values (99, 9) on conflict do nothing; commit"
+    "truncate # cascade"
+]
+
+const LOST_PARENTS: str = "select (select count(*) from r x where t is not null and not exists (select from t where t.id = x.t)) + (select count(*) from s x where t is not null and not exists (select from t where t.id = x.t))"
+
+/// What may go wrong when several change the same tables.
+priv fn is_clash(code: str) -> bool {
+    for x in ["40001", "40P01", "55P03", "55006", "23505", "23503", "23514", "42P07", "42701", "42710"] { if x == code { return true } }
+    false
+}
+
+priv fn churn(db: Db, seed: u64, truncates: bool) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Clock } {
+    let r = std.rand.seeded(std.hash.mix64(seed))
+    let c = match try db.connect() { .Ok(x) => move x, .Err(e) => return .Err(e.message.clone()) }
+    defer c.close()
+    for _ in 0u64..120 {
+        let one = CHURN[r.below(if truncates { 13 } else { 12 })].replace("#", ["t", "r", "s"][r.below(3)])
+        if (try c.run(one)) is .Err(e) {
+            if !is_clash(e.code) { return .Err("$one: ${e.code} ${e.message}") }
+            let _ = try c.run("rollback")
+        }
+    }
+    .Ok([])
+}
+
+/// Gives each row that was committed, as "table id".
+priv fn write_beside(db: Db, who: u64, seed: u64, truncates: bool) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Clock } {
+    let r = std.rand.seeded(std.hash.mix64(seed * 100 + who))
+    let c = match try db.connect() { .Ok(x) => move x, .Err(e) => return .Err(e.message.clone()) }
+    defer c.close()
+    let _ = try c.run("set statement_timeout = '30s'")
+    let kept: Vec<str> = []
+    for n in 0u64..60 {
+        let (x, way) = WAYS_TO_HOLD[r.below(if truncates { 23 } else { 22 })]
+        let id = who * 1000 + n
+        let level = if r.below(4) == 0 { "read committed" } else { "repeatable read" }
+        let steps = ["begin isolation level $level; select count(*) from t; select count(*) from $x", way.clone(), "update $x set v = ${r.below(9)} where id = ${r.below(5)}", "insert into $x (id, v, u) values ($id, 500, $id)", "update $x set v = v + 1 where id = $id", "commit"]
+        let is_done = true
+        for step in steps {
+            if (try c.run(step)) is .Err(e) {
+                if !is_clash(e.code) { return .Err("$level; $way; $step: ${e.code} ${e.message}") }
+                let _ = try c.run("rollback")
+                is_done = false
+                break
+            }
+        }
+        if is_done { kept.push("$x $id") }
+    }
+    .Ok(kept)
+}
+
+test "tables that change while others write to them keep every row and every index" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let db = open("app.db", Options { memory_mb: 32, most_connections: 5, lock_wait_ms: 2000 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        for q in HELD { let _ = c.run(q)? }
+        let truncates = seed % 2 == 1
+        let all = crew.Crew.new(4)
+        let ends = std.tasks.for_n_bounded(4, 4, { who =>
+            all.gather()
+            if who == 0 { churn(db, seed, truncates) } else { write_beside(db, who, seed, truncates) }
+        })
+        let kept: u64 = 0
+        for end in ends {
+            match end {
+                .Err(why) => std.test.fail_msg("seed $seed: $why")
+                .Ok(rows) => {
+                    kept += rows.len()
+                    // Whoever empties a table takes them along.
+                    if truncates { continue }
+                    for row in rows {
+                        let (x, id) = (row[0..1].clone(), row[2..].clone())
+                        std.test.assert_eq("seed $seed: $row", asked(mut c, "select (select v from $x where id = $id), (select v from $x where id + 0 = $id)"), "501|501")
+                    }
+                }
+            }
+        }
+        std.test.assert_eq("seed $seed: the indexes", differs(mut c), "")
+        std.test.assert_eq("seed $seed: no parent", asked(mut c, LOST_PARENTS), "0")
+        assert kept > 5
+    }
+}
+
+// ---- crashes ----
+
+priv const PAIRS: u64 = 5
+
+/// One changes a table while the block of the other has a snapshot, and then the block writes. Both say in `steps` how far
+/// they are.
+priv layer Altering: faultdisk.Scenario needs { std.sys.Fs, std.sys.Clock, std.sys.Random, faultdisk.Ledger } {
+    fn setup() fails { faultdisk.Stopped } {}
+    fn run(script: u64) fails { faultdisk.Stopped } { if (try alter_and_write(script)) is .Err(e) { fail faultdisk.Stopped { why: "${e.code} ${e.message}" } } }
+    fn reopen(script: u64) -> faultdisk.Found { match try check_altered(script) { .Ok(found) => found, .Err(e) => .Refused { why: "${e.code} ${e.message}" } } }
+}
+
+priv struct AlterTurn { x: str, way: str, change: str, write: str, level: str }
+
+priv fn turn_of(script: u64, k: u64) -> AlterTurn {
+    let r = std.rand.seeded(std.hash.mix64(script ^ k << 40))
+    let (x, way) = WAYS_TO_HOLD[r.below(23)]
+    // Without the prepared one.
+    AlterTurn { x: x.clone(), way: way.clone(), change: MEANWHILE[r.below(22)].replace("#", x), write: WRITES[r.below(8)].replace("#", x), level: if r.below(4) == 0 { "read committed" } else { "repeatable read" } }
+}
+
+/// The first of these that isn't refused. A disk that fails is another matter.
+priv fn first_of(mut c: Connection, all: [str]) needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    for one in all {
+        match try c.run(one) {
+            .Ok(_) => return
+            .Err(e) => {
+                if !(e.code.starts_with("23") || e.code.starts_with("42") || e.code == "40001") { fail e.clone() }
+                let _ = c.run("rollback")?
+            }
+        }
+    }
+    fail session.refused("XX000", "not even the last one went through")
+}
+
+priv fn make_tables(mut a: Connection) needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    let _ = a.run("${std.text.join(HELD.to_vec(), "; ")}; create table steps (who int primary key, n int); insert into steps values (1, 0), (2, 0)")?
+}
+
+priv fn take_snapshot(mut b: Connection, turn: AlterTurn) needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    let _ = b.run("begin isolation level ${turn.level}; select * from t; select * from ${turn.x}")?
+}
+
+priv fn alter(mut a: Connection, turn: AlterTurn, k: u64) needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    first_of(mut a, ["${turn.change}; update steps set n = $k where who = 1", "update steps set n = $k where who = 1"])?
+}
+
+priv fn write_after(mut b: Connection, turn: AlterTurn, k: u64) needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    let rest = "${turn.way}; ${turn.write}; update steps set n = $k where who = 2; commit"
+    first_of(mut b, [rest, "begin; $rest", "update steps set n = $k where who = 2"])?
+}
+
+priv fn alter_and_write(script: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, faultdisk.Ledger } fails { expr.Error } {
+    let db = open("app.db", Options { memory_mb: 13 })?
+    defer db.close()
+    let (a, b) = (db.connect()?, db.connect()?)
+    defer a.close()
+    defer b.close()
+    faultdisk.Ledger.started(1)
+    make_tables(mut a)?
+    faultdisk.Ledger.confirmed(1)
+    for k in 1..=PAIRS {
+        let turn = turn_of(script, k)
+        take_snapshot(mut b, turn)?
+        faultdisk.Ledger.started(2 * k)
+        alter(mut a, turn, k)?
+        faultdisk.Ledger.confirmed(2 * k)
+        faultdisk.Ledger.started(2 * k + 1)
+        write_after(mut b, turn, k)?
+        faultdisk.Ledger.confirmed(2 * k + 1)
+    }
+}
+
+priv fn check_altered(script: u64) -> faultdisk.Found needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { expr.Error } {
+    let is_there = (try std.sys.Fs.exists("app.db")).ok() ?? false
+    if !is_there { return .Shows { commits: [] } }
+    let db = open("app.db", Options { create: false, memory_mb: 13 })?
+    defer db.close()
+    let c = db.connect()?
+    defer c.close()
+    let steps = match try c.query("select sum(n) from steps", []) {
+        .Ok(r) => shown(r)
+        .Err(e) => {
+            if e.code == "42P01" { return .Shows { commits: [] } }
+            fail e.clone()
+        }
+    }
+    let last = 1 + (std.num.parse_u64(steps) ?? { return .Broken { why: "the count is $steps" } })
+    let (has, wrong, lost) = (whole(mut c), differs(mut c), asked(mut c, LOST_PARENTS))
+    if wrong != "" { return .Broken { why: "after $last commits:\n$wrong" } }
+    // A table that was dropped took the foreign keys with it.
+    provide { std.sys.MemFs } {
+        let other = open("app.db", Options { memory_mb: 13 })?
+        defer other.close()
+        let (d, e) = (other.connect()?, other.connect()?)
+        defer d.close()
+        defer e.close()
+        make_tables(mut d)?
+        for k in 1..=PAIRS {
+            if 2 * k > last { break }
+            let turn = turn_of(script, k)
+            take_snapshot(mut e, turn)?
+            alter(mut d, turn, k)?
+            if 2 * k + 1 > last { break }
+            write_after(mut e, turn, k)?
+        }
+        let (right, there) = (whole(mut d), asked(mut d, LOST_PARENTS))
+        if right != has || there != lost { return .Broken { why: "after $last commits it has\n$has\n$lost without a parent, and not\n$right\n$there" } }
+    }
+    let commits: Vec<u64> = []
+    for n in 1..=last { commits.push(n) }
+    .Shows { commits }
+}
+
+test "a crash between a table's change, the writes of a block and its commit leaves exactly the commits, and every index right" (seed: u64) {
+    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Live, Altering } { faultdisk.random(seed, 1, 12).expect_passed() }
+}
