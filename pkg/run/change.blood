@@ -82,7 +82,14 @@ enum Errand {
 }
 
 /// A column that a statement names, and where.
-struct Named { column: u32, at: u32 }
+@derive(Copy)
+struct Named {
+    column: u32
+    at: u32
+    steps: sql.List<sql.Step> = sql.List {}
+    /// Where a previous assignment to another part of this column went in the fitted row.
+    earlier: Option<u64> = .None
+}
 
 fn no_such_column(t: catalog.Table, name: str, position: u32) -> expr.Error {
     refused_at("42703", "column \"$name\" of relation \"${t.name}\" does not exist", position)
@@ -99,9 +106,17 @@ fn insert_columns(ast: sql.Ast, columns: sql.List<sql.Place>, t: catalog.Table) 
         let sql.Place.Column { name: text, steps, at } = ast.place(ast.item(columns, k)) else { fail unsupported("this INSERT", 0) }
         let name: str = ast.text(text).to_owned()
         let .Some(column) = t.column(name) else { fail no_such_column(t, name, ast.position(at)) }
-        if steps.len > 0 { fail unsupported("INSERT into a part of a value", ast.position(at)) }
-        for n in out { if n.column == column { fail refused_at("42701", "column \"$name\" specified more than once", ast.position(at)) } }
-        out.push(Named { column, at })
+        let earlier: Option<u64> = .None
+        let j: u64 = 0
+        for n in out {
+            if n.column == column {
+                if steps.len == 0 || n.steps.len == 0 { fail refused_at("42701", "column \"$name\" specified more than once", ast.position(at)) }
+                earlier = .Some(j)
+                break
+            }
+            if n.earlier.is_none() { j += 1 }
+        }
+        out.push(Named { column, at, steps, earlier })
     }
     out
 }
@@ -186,21 +201,22 @@ fn check_insert(mut b: expr.Binder, ast: sql.Ast, i: sql.Insert, move aim: Aim) 
     let conflict: Option<AskedConflict> = if i.conflict is .Some(id) { .Some(AskedConflict { id, into: i.into }) } else { .None }
     let into = Into { table: expr.Table { hidden: true, ..aim.named() }, columns: insert_columns(ast, i.columns, aim.table())?, is_named: i.columns.len > 0, sees: returning_tables(ast, i.into, aim, i.returning)?, conflict }
     b.now.scope.returning = into.sees.clone()
-    let rows: CheckedRows = if i.source is .Some(from) { check_source(mut b, ast, from, aim.table(), into, i.overriding)? } else { .Defaults }
+    let rows: CheckedRows = if i.source is .Some(from) { check_source(mut b, ast, from, aim.table(), mut into, i.overriding)? } else { .Defaults }
     let conflict = check_conflict(mut b, ast, into, aim)?
     let returned = check_returning(mut b, ast, i.returning)?
     CheckedInsert { aim, into, rows, conflict, returned, base: b.now.scope.tables.len() }
 }
 
-priv fn check_source(mut b: expr.Binder, ast: sql.Ast, from: sql.Id<sql.Select>, t: catalog.Table, into: Into, how: Option<sql.Overriding>) -> CheckedRows fails { expr.Error } {
+priv fn check_source(mut b: expr.Binder, ast: sql.Ast, from: sql.Id<sql.Select>, t: catalog.Table, mut into: Into, how: Option<sql.Overriding>) -> CheckedRows fails { expr.Error } {
     let s = ast.select(from)
     if s.body is .Values { rows } && s.with.len == 0 && s.order_by.len == 0 && s.limit.is_none() && s.offset.is_none() && s.locks.len == 0 {
         b.now.scope.tables = [into.table.clone()]
-        return check_values(mut b, ast, rows, t, into, how)?
+        return check_values(mut b, ast, rows, t, mut into, how)?
     }
     b.add_hidden(into.table.clone())
     let query = b.source_query(from)?
     fit_into(mut query, mut b, ast, into)?
+    into.columns.retain { n => n.earlier.is_none() }
     .Query { query, overriding: how }
 }
 
@@ -312,22 +328,40 @@ fn bind_row(mut b: expr.Binder, ast: sql.Ast, items: sql.List<sql.Expr>, part: e
     (bound, list)
 }
 
-/// The same values in the types of the columns that they're for.
-fn fit_row(mut b: expr.Binder, list: [Option<expr.Bound>], into: Into, t: catalog.Table) -> Vec<Option<expr.Bound>> fails { expr.Error } {
+fn no_partial_default(ast: sql.Ast, steps: sql.List<sql.Step>, at: u32) -> expr.Error {
+    let field = ast.step(ast.item(steps, 0)) is .Field(_)
+    refused_at("0A000", if field { "cannot set a subfield to DEFAULT" } else { "cannot set an array element to DEFAULT" }, ast.position(at))
+}
+
+/// One value per destination column, even for INSERT INTO t (p.x, id, p.y).
+fn fit_row(mut b: expr.Binder, ast: sql.Ast, list: [Option<expr.Bound>], into: Into) -> Vec<Option<expr.Bound>> fails { expr.Error } {
     let out: Vec<Option<expr.Bound>> = []
-    for j in 0..list.len { out.push(if list[j] is .Some(x) { .Some(b.fit(x, t.columns[into.columns[j].column].named(), .Values)?) } else { .None }) }
+    for j in 0..list.len {
+        let n = into.columns[j]
+        let c = into.table.columns[n.column]
+        if n.steps.len == 0 {
+            out.push(if list[j] is .Some(x) { .Some(b.fit(x, c, .Values)?) } else { .None })
+            continue
+        }
+        let .Some(value) = list[j] else { fail no_partial_default(ast, n.steps, n.at) }
+        let before: Option<expr.Bound> = if n.earlier is .Some(i) { out[i] } else { .None }
+        let made = b.put_part(before, c, .None, n.steps, n.at, value)?
+        if n.earlier is .Some(i) { out[i] = .Some(made) } else { out.push(.Some(made)) }
+    }
     out
 }
 
-priv fn check_values(mut b: expr.Binder, ast: sql.Ast, rows: sql.List<sql.Row>, t: catalog.Table, into: Into, how: Option<sql.Overriding>) -> CheckedRows fails { expr.Error } {
+priv fn check_values(mut b: expr.Binder, ast: sql.Ast, rows: sql.List<sql.Row>, t: catalog.Table, mut into: Into, how: Option<sql.Overriding>) -> CheckedRows fails { expr.Error } {
     let lists: Vec<Vec<Option<expr.Bound>>> = []
+    let width = ast.row(ast.item(rows, 0)).items.len
     for i in 0..rows.len {
         let items = ast.row(ast.item(rows, i)).items
         let (bound, list) = bind_row(mut b, ast, items, if rows.len == 1 { .ValuesRow } else { .Values })?
-        if i > 0 && list.len() != lists[0].len() { fail refused_at("42601", "VALUES lists must all be the same length", ast.position(ast.start(ast.item(items, 0)))) }
+        if items.len != width { fail refused_at("42601", "VALUES lists must all be the same length", ast.position(ast.start(ast.item(items, 0)))) }
         check_count(b, ast, bound, into)?
-        lists.push(fit_row(mut b, list, into, t)?)
+        lists.push(fit_row(mut b, ast, list, into)?)
     }
+    into.columns.retain { n => n.earlier.is_none() }
     let is_default: Vec<bool> = Vec.filled(lists[0].len(), true)
     for l in lists { for j in 0..l.len() { is_default[j] = is_default[j] && l[j].is_none() } }
     let is_ignored = overridden(t, into.columns, is_default, how)?
@@ -540,15 +574,12 @@ fn place_sets(mut b: expr.Binder, ast: sql.Ast, sets: Vec<Set>, t: catalog.Table
             all.push(Given { column, value: if x.value is .Some(v) { .Some(b.fit(v, c, .Set)?) } else { .None }, partly: false })
             continue
         }
-        let .Some(value) = x.value else {
-            let field = ast.step(ast.item(x.steps, 0)) is .Field(_)
-            fail refused_at("0A000", if field { "cannot set a subfield to DEFAULT" } else { "cannot set an array element to DEFAULT" }, ast.position(x.at))
-        }
+        let .Some(value) = x.value else { fail no_partial_default(ast, x.steps, x.at) }
         // Another part of the same column goes on from there.
         let same = all.len()
         for i in 0..all.len() { if all[i].column == column && all[i].partly { same = i } }
         let before: Option<expr.Bound> = if same < all.len() { all[same].value } else { .None }
-        let now = Given { column, value: .Some(b.put_part(before, c, expr.Place { table: place, column }, x.steps, x.at, value)?), partly: true }
+        let now = Given { column, value: .Some(b.put_part(before, c, .Some(expr.Place { table: place, column }), x.steps, x.at, value)?), partly: true }
         if same < all.len() { all[same] = now } else { all.push(now) }
     }
     all

@@ -112,3 +112,89 @@ test "composite field types survive reopening, including domains and dropped pla
         says(mut c, "select typarray = 'pair[]'::regtype from pg_type where typname='pair'", "t")
     }
 }
+
+test "composite field targets in INSERT share a column and start with nulls" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("insert.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        says(mut c, "create type pair as (x int, y text)", "CREATE TYPE")
+        says(mut c, "create table parcels (n int primary key, p pair default row(77,'hey')::pair, a pair[])", "CREATE TABLE")
+        says(mut c, "insert into parcels (p.x, n, p.y, a[1].x) values (1, 1, 'hi', 9), (2, 2, 'ho', 10)", "INSERT 0 2")
+        says(mut c, "select n,p,a[1] from parcels order by n", "1|(1,hi)|(9,)/2|(2,ho)|(10,)")
+        says(mut c, "insert into parcels (n, p.x) values (3, 3) returning p", "(3,)")
+        says(mut c, "insert into parcels (n, p.x, a[2].x, p.y, a[2].y) values (4,3,7,'y','z') returning n,p,a[2]", "4|(3,y)|(7,z)")
+        says(mut c, "insert into parcels (n, p.x, p.x) values (5, 2, 4) returning p", "(4,)")
+        says(mut c, "insert into parcels (n, p.x, p.y) select n+10, n+10, (p).y from parcels where n <= 2 order by n", "INSERT 0 2")
+        says(mut c, "select n,p from parcels where n >= 10 order by n", "11|(11,hi)/12|(12,ho)")
+        says(mut c, "insert into parcels (n, p.x, p.y) values (1, 100, 'new') on conflict (n) do update set p.x = (excluded.p).x, p.y = (parcels.p).x::text returning p", "(100,1)")
+        says(mut c, "insert into parcels (n,p,p.y) values (6, null, 'x')", "42701 column \"p\" specified more than once")
+        says(mut c, "insert into parcels (n,p.x,p) values (6, 4, null)", "42701 column \"p\" specified more than once")
+        says(mut c, "insert into parcels (n,p.x) values (6, default)", "0A000 cannot set a subfield to DEFAULT")
+        says(mut c, "insert into parcels (n,p.x,p.y) values (6,1,'ok'),(7,1)", "42601 VALUES lists must all be the same length")
+        says(mut c, "select count(*) from parcels where n in (6,7)", "0")
+    }
+}
+
+/// The marker changes in the same transaction as the type, the dependent column and its values.
+priv layer CompositeChanges: faultdisk.Scenario needs { std.sys.Fs, std.sys.Clock, std.sys.Random, faultdisk.Ledger } {
+    fn setup() fails { faultdisk.Stopped } {
+        if (try start_composites()) is .Err(e) { fail faultdisk.Stopped { why: "${e.code} ${e.message}" } }
+    }
+    fn run(script: u64) fails { faultdisk.Stopped } {
+        if (try change_composites()) is .Err(e) { fail faultdisk.Stopped { why: "${e.code} ${e.message}" } }
+    }
+    fn reopen(script: u64) -> faultdisk.Found {
+        match try recovered_composites() { .Ok(found) => found, .Err(e) => .Refused { why: "${e.code} ${e.message}" } }
+    }
+}
+
+priv fn start_composites() needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { expr.Error } {
+    let db = open("change.db", FEW)?
+    defer db.close()
+    let c = db.connect()?
+    defer c.close()
+    let _ = c.run("create table stages (n int); insert into stages values (0)")?
+}
+
+priv fn change_composites() needs { std.sys.Fs, std.sys.Clock, std.sys.Random, faultdisk.Ledger } fails { expr.Error } {
+    let db = open("change.db", Options { create: false, ..FEW })?
+    defer db.close()
+    let c = db.connect()?
+    defer c.close()
+    let steps: Vec<str> = [
+        "create type pair as (x int, y text); create table points (id int primary key, p pair); insert into points values (7, row(3,'old')::pair)"
+        "alter type pair add attribute z int; update points set p.y = 'new', p.z = 9"
+        "drop type pair cascade"
+    ]
+    for i in 0..steps.len() {
+        faultdisk.Ledger.started(i + 1)
+        let _ = c.run("${steps[i]}; update stages set n = ${i + 1}")?
+        faultdisk.Ledger.confirmed(i + 1)
+    }
+}
+
+priv fn recovered_composites() -> faultdisk.Found needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { expr.Error } {
+    let db = open("change.db", Options { create: false, ..FEW })?
+    defer db.close()
+    let c = db.connect()?
+    defer c.close()
+    let stage = shown(c.query("select n from stages", [])?)
+    let types_left = shown(c.query("select count(*) from pg_type where typname in ('pair', '_pair')", [])?)
+    let rows = if stage == "0" { shown(c.query("select count(*) from pg_class where relname = 'points'", [])?) } else { told(mut c, "select * from points", []) }
+    let state = "$stage|$types_left|$rows"
+    match state {
+        "0|0|0" => .Shows { commits: [] }
+        "1|2|7|(3,old)" => .Shows { commits: [1] }
+        "2|2|7|(3,new,9)" => .Shows { commits: [1, 2] }
+        "3|0|7" => .Shows { commits: [1, 2, 3] }
+        _ => .Broken { why: "unexpected composite state $state" }
+    }
+}
+
+test "composite DDL and its dependent writes recover together after a crash or disk error" {
+    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Live, CompositeChanges } {
+        faultdisk.sweep(faultdisk.Plan { faults: [.CutBefore, .Error], seeds: 1 }).expect_passed()
+    }
+}
