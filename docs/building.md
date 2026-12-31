@@ -21,6 +21,8 @@ blood build marrow_app.main -o marrow      # marrow.exe on Windows
 
 ## During development
 
+Use a fresh database when switching between builds with incompatible layouts. Before 1.0.0 the same format number can cover different development layouts. If you need the data, dump it with the original build and load into a fresh database.
+
 With the pinned compiler on your path, check the files you changed and run the test that covers them. Confirm that Blood ran the intended tests and they all passed.
 
 ```sh

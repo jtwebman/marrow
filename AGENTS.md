@@ -5,6 +5,8 @@ Marrow is a new database written in **Blood** (anomalyco/blood). It runs like SQ
 - `plan.md`: goals and decisions. Don't change a decision the user made without asking them.
 - `BACKLOG.md`: the source of truth for what's done, in progress and next.
 
+Before 1.0.0, use fresh databases for incompatible development changes. Record changes to the on-disk layout in `BACKLOG.md`. Review and bump format numbers only when preparing a requested release.
+
 Fix Blood bugs in our fork, never work around them in Marrow. Add a regression test to Blood, put the fix on a branch of the fork and make another branch with the same fix on the latest Blood release. Write up the issue with a reproducer and a link to the diff. No PRs. Check for updates hourly. Prepare upgrades separately with our fixes, dropping each patch when its regression test passes with the upstream fix. Keep the compiler pin and package revisions together.
 
 Work on one feature at a time. Keep commits small. Read `.claude/skills/blood/SKILL.md` before writing Blood. Use the pinned compiler.

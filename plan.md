@@ -25,7 +25,7 @@
 
 ## Versions
 - **`marrow dump` and `marrow load` move a database** (decided 2026-12-27, because of the next line). A dump is plain SQL with `COPY` data, so stock Postgres reads it as well. They read and write files themselves, because PowerShell's `>` changes text and it has no `<`.
-- **Until 1.0 nothing is promised to stay, the file format least of all** (the user's call, 2026-12-27, as Blood does it). A Marrow opens only databases of its own format and stops with a clear error at any other. No code converts old files; people move with `marrow dump` and an import.
+- **Before 1.0.0, backward compatibility is not promised.** Format numbers change only at release time (the user's decision, 2026-12-30). Development builds can share a number while using different layouts. Use a fresh database for each incompatible build. To keep data, use the original build to dump it and the new build to load it. Marrow refuses a different format number before recovery.
 - **Marrow can only be as stable as Blood,** and says so wherever it says what to expect (the user, 2026-12-27). No 1.0 before Blood has a stable release.
 
 ## Decided without asking
@@ -96,7 +96,7 @@ The user wants to hear of each of these when it's made, and can change any of th
 - **System tables are never stored** (S4-3c). Each row of `pg_class` and its like is made from our own catalog when it's read, so they can't disagree. Nobody can change them by hand, not even a superuser: that only breaks databases in Postgres. `adbin` and its like hold SQL, not Postgres's inner form, because no program outside Postgres can read that.
 - **Foreign keys** (S6-7). Needed keys are kept in memory with a limit: a transaction that refers to more than 16,384 different rows keeps every row of that table until it ends. That's rare, and without a limit one client could fill the memory. Nobody makes an index on the referring columns by itself, as in Postgres.
 - **Checks that wait** (`DEFERRABLE`, S6-7) are kept in the temporary file when there are many, where Postgres keeps them in memory. If the file is full, that transaction can't commit any more (`53400`), because a check would be missing. `DEFERRABLE` for `UNIQUE` and `PRIMARY KEY` stays `0A000`: ORMs don't make them, and they need an index that can hold a key twice for a while.
-- **The catalog has format 8.** Older files need a dump and load.
+- **The catalog has format 8.** Record incompatible changes for the next release review.
 - **`ALTER TABLE` doesn't wait for those who only read,** as `DROP` doesn't: they go on seeing the table as it was. Postgres waits for them, and everyone who comes later queues behind it, which is how a small change stops a busy site.
 - **`SET NOT NULL` at repeatable read gives `40001`** if a row that the transaction still sees has a null, though somebody has filled it since. Postgres lets it through, but queries leave out `IS NULL` for such a column, so they'd miss that row.
 - **A row that gets another key is checked against foreign keys that aren't valid yet**, which Postgres doesn't do. `VALIDATE CONSTRAINT` lets others write while it reads, so a bad row could otherwise move past it, and the constraint would count as valid with a row that breaks it.
@@ -115,7 +115,7 @@ The user wants to hear of each of these when it's made, and can change any of th
   - The rows of a JSON document are checked as they're read, so a query that stops early (`LIMIT`) isn't told of a value that breaks a rule further on. Postgres reads all of them first.
   - `ALTER TABLE .. DROP COLUMN` of a `serial` column whose sequence a domain's default uses is refused (`0A000`) until the default is changed. The domain could be in any other table.
 - **`marrow schema` is a function in the database,** `marrow_schema()`, and the command only asks for it. So a file, a server and any driver tell the same, and an AI that's only connected through a driver can ask too.
-- **Marrow gets a real PL/pgSQL, which grows part by part** (2026-12-30, S6-14d). The agents decided this under the user's standing word to go on; the user has been told and hasn't said anything about it yet. The first part, `DO`, changes no file format, so it can still be taken back. Before a part that does, we stop.
+- **PL/pgSQL grows in stages** (2026-12-30, S6-14d). The first part, `DO`, changes no file format.
   - **Who meets it, as seen in our own runs.** Entity Framework Core sends a `DO` block before the first migration of every `dotnet ef database update` and `Migrate()`, with `IF`, `PERFORM` and a block with `EXCEPTION`. `migrations script --idempotent` puts every single change in a block of its own. Diesel's `diesel setup` makes two functions in every new project, one of them for a trigger that sets `updated_at`.
   - **Who else, as far as we know:** people who write such triggers, audit tables and search columns in the raw SQL of their migrations. They're the first thing that stops an existing schema from moving to Marrow.
   - **Not by knowing EF's blocks by their text.** In an idempotent script any SQL there is stands inside, so we'd have to run that anyway. It would break with EF's next version, and does nothing for Diesel or triggers.

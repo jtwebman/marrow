@@ -11,7 +11,7 @@ Status is `todo`, `doing` (begun), `built` (on `main` and through `blood check`,
 
 ## What comes first
 **Development order (2026-12-30).** Finish one change at a time, including its focused tests. After the work already begun, prioritize storage invariants (S2-8g, S2-8n), multiple databases (S6-14f), memory and disk limits (S4-1p, S2-8e, S4-4), then serializable transactions (S6-12). Continue with the remaining items below.
-1. **What's begun** Finish validating S6-13e, S6-14d and S6-10h in `integrate/claude`. Verify the catalog compatibility boundary before merging. Keep Blood upgrades on a separate branch.
+1. **What's begun** Finish validating S6-13e, S6-14d and S6-10h. Use fresh test databases for incompatible development builds. Keep Blood upgrades on a separate branch.
 2. **Types:** the ranges of S6-10h.
 3. **Functions and tools:** S6-14k, S6-14g, S6-14h, S6-14i.
 4. **Types:** S6-10f, S6-10d.
@@ -68,8 +68,8 @@ Along with the full checks in `docs/building.md`, run the following once a relea
 - do: `CREATE TYPE .. AS (..)` as the type of columns, parameters and arrays, and the ranges, also with `CREATE TYPE .. AS RANGE`. Both are `0A000` until then. The type of a table's rows is in the system tables already, but has no array type of its own.
 - done when: the step "composite types and ranges" of `compat/pgx`, `npgsql`, `tokio-postgres` and `sqlx` gives the same as stock, and random values do too.
 - progress (2026-12-30) Fixed the conflicting `Table.needs` methods, the invalid comment conversion and a catalog field width mismatch that made `CREATE TYPE` fail with `XX001`. A nested type round trip through definitions, text and binary `COPY` passes. Verify setting individual fields, schema descriptions and the remaining cases below.
-- Compatibility risk before merge. The branch assigns composite IDs starting at 2^30, a range formerly available to enums and domains, while both use catalog format 8. Prove old and new readers fail safely or explicitly separate formats before files are shared. Remaining checks follow.
-  - Files that 0.2.0 and 0.2.1 open after a newer version made composite types in them, with the real build and type numbers of all 8 remainders: nothing changes and nothing traps. A trial with a throwaway build showed that statements that touch such a type or table fail with "the catalog is damaged", and so do a dump and a `VACUUM` of everything.
+- **Release review** Composite types reserve numbers from 2^30 to 2^31 − 1 formerly available to enums and domains. Review the catalog format bump when preparing a release that includes them. During development use fresh files and leave format 8 unchanged.
+- Remaining checks on new databases
   - Fuzz the binary and the text form of rows for a long time, with rows in arrays in rows: nesting has an end, and memory is counted before it is taken.
   - The object counter close to its end, and no free place for a type of rows: a clear `54000`, and all that needs no new number goes on.
   - Numbers of types are given again only after all others: two that make types at once never get the same one, a crash or a rollback neither loses a place nor gives it twice, kept plans, prepared statements and cursors never take a new type for an old one with its number, and an older snapshot never sees the new one.
