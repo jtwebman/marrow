@@ -137,7 +137,7 @@ def execute(cmd, seconds):
 
 def failure_key(name, output):
     lines = [line for line in output.splitlines() if re.search(
-        r"(?i)assert|trap|panic|\.blood:\d+|mismatch|^difference|^error", line)]
+        r"(?i)assert|trap|panic|\.blood:\d+|mismatch|^difference|^error|^  (stock|ours):", line)]
     signature = "\n".join(lines[:3]) or output.split("seed=")[0][-500:]
     stable = re.sub(r"bt1_\S+|0x[\da-fA-F]+|\d+", "#", signature)
     return name + "-" + hashlib.sha256(stable.encode()).hexdigest()[:16]
@@ -145,7 +145,8 @@ def failure_key(name, output):
 
 def complete(name, status, output):
     if name == "postgres":
-        return not status and bool(re.search(r"\b[1-9]\d* statements in [1-9]\d* scripts, 0 scripts differ\b", output))
+        return (not status and not re.search(r"\b[1-9]\d* (statements took too long|without an answer)", output)
+                and bool(re.search(r"\b[1-9]\d* statements in [1-9]\d* scripts, 0 scripts differ\b", output)))
     return passed(status, output) and "picked=1 executed=1 passed=1" in output
 
 
@@ -173,7 +174,7 @@ def batch(slot, commit):
         if not shutil.which("docker") or sp.run(["docker", "image", "inspect", "marrow-dev:" + digest],
                                                capture_output=True, timeout=20).returncode:
             return {**record, "result": "unavailable", "reason": f"requires marrow-dev:{digest}"}
-        cmd = [bash(), "scripts/sql-diff.sh", str(seed), "12"]
+        cmd = [bash(), "scripts/sql-diff.sh", str(seed), "12", "sample"]
     else:
         test = ["test", file, "-k", query]
         if name in ("parser", "wire", "expression"):
@@ -187,6 +188,8 @@ def batch(slot, commit):
     status, output = execute(cmd, 600)
     if complete(name, status, output):
         return {**record, "result": "pass", "output": output[-500:]}
+    if name == "postgres" and not status and re.search(r"\b[1-9]\d* statements took too long", output):
+        return {**record, "result": "incomplete", "reason": "PostgreSQL skipped timed-out statements"}
     token = re.search(r"\bbt1_[A-Za-z0-9_-]+", output)
     replay = [cmd[0], "--no-color", "test", "--replay", token[0]] if token else cmd
     # Only call it reproduced when the same case fails again with the same diagnostic.

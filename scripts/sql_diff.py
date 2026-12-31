@@ -662,14 +662,18 @@ KINDS = {
 }
 
 
-def make(seed, count):
+def make(seed, count, kind=None):
     r = random.Random(seed)
-    if sys.argv[5:6]:
-        only = KINDS[sys.argv[5]][0]
+    if kind and kind != "sample":
+        only = KINDS[kind][0]
         return getattr(only, "CHOSEN", []) + getattr(only, "CROWDS", []) + [only.script(r) for _ in range(count if hasattr(only, "script") else 0)]
     chosen = CHOSEN + RETURNING + INDEXES + [s for m, _ in KINDS.values() for s in getattr(m, "CHOSEN", [])]
     chosen += CROWDS + [s for m, _ in KINDS.values() for s in getattr(m, "CROWDS", [])]
     kinds = [crowd_script] * 3 + [random_script] * 4 + [m.script for m, often in KINDS.values() for _ in range(often)]
+    if kind == "sample":
+        # Bound the whole batch. The normal comparison also runs every fixed case.
+        fixed = min(count // 4, len(chosen))
+        return r.sample(chosen, fixed) + [r.choice(kinds)(r) for _ in range(count - fixed)]
     out, seen = [], Counter()
     for _ in range(count):
         kind = r.choice(kinds)
@@ -1671,7 +1675,7 @@ def main():
     what, args = sys.argv[1], sys.argv[2:]
     if what == "make":
         lines = []
-        for script in make(int(args[0]), int(args[1])):
+        for script in make(int(args[0]), int(args[1]), args[3] if len(args) > 3 else None):
             lines += ["---"] + [esc(s) for s in script]
         write(args[2], lines)
         return

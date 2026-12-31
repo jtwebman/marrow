@@ -1,12 +1,14 @@
 #!/bin/bash
 # Runs the same SQL scripts with pkg/run and stock Postgres 19, and reports every difference.
 # Usage: scripts/sql-diff.sh [SEED [COUNT]]
+#        scripts/sql-diff.sh SEED COUNT sample  caps the whole run at COUNT scripts
 #        scripts/sql-diff.sh SEED COUNT save    prints the scripts with their answers for the normal tests, once compared: apps/sql_diff/answers.txt (4 80)
 # KIND=rows (or another name in KINDS of scripts/sql_diff.py) runs only the scripts of that kind.
 # LANGUAGE=und (or de, sv ..) sorts text in the order of a language on both sides, and not by bytes.
 # Move saved output into place afterwards: redirecting it straight over a file empties that file first.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [ "${3:-}" = sample ]; then KIND=sample; fi
 exec scripts/linux.sh bash -c '
   set -euo pipefail
   exec 3>&1 1>&2

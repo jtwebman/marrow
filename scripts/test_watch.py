@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 import dev
+import sql_diff
 import watch
 
 
@@ -32,7 +33,19 @@ class WatchTests(unittest.TestCase):
             self.assertFalse(dev.passed(0, output))
         self.assertFalse(watch.complete("wire", 0, OK.replace("executed=1", "executed=0")))
         self.assertFalse(watch.complete("postgres", 0, "build complete"))
-        self.assertTrue(watch.complete("postgres", 0, "15 statements in 12 scripts, 0 scripts differ {}"))
+        summary = "15 statements in 12 scripts, 0 scripts differ {}"
+        self.assertTrue(watch.complete("postgres", 0, "0 statements took too long\n" + summary))
+        self.assertFalse(watch.complete("postgres", 0, "1 statements took too long\n" + summary))
+        self.assertFalse(watch.complete("postgres", 0, "ours: 2 without an answer\n" + summary))
+
+    def test_postgres_batches_are_bounded_and_replayable(self):
+        scripts = sql_diff.make(99, 12, "sample")
+        self.assertEqual(len(scripts), 12)
+        self.assertEqual(scripts, sql_diff.make(99, 12, "sample"))
+        self.assertNotEqual(scripts, sql_diff.make(100, 12, "sample"))
+        self.assertGreater(len(sql_diff.make(99, 12)), 12)
+        self.assertNotEqual(watch.failure_key("postgres", "  ours:  err XX001 catalog"),
+                            watch.failure_key("postgres", "  ours:  err 22012 division"))
 
     def test_named_cases(self):
         for _, path, name in watch.TARGETS:
