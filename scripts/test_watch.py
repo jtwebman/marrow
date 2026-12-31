@@ -13,6 +13,27 @@ OK = "ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0"
 
 
 class WatchTests(unittest.TestCase):
+    def test_upstream_preserves_last_success_and_tracks_changed_issues(self):
+        item = dict(number=33, state="open", comments=0, updated_at="first")
+        release = dict(tag_name="v0.0.28")
+        with tempfile.TemporaryDirectory() as folder, patch.object(watch, "STATE", Path(folder)), \
+                patch.object(watch, "TREE", dev.ROOT), patch.object(watch, "compiler", return_value="blood"), \
+                patch.object(watch.sp, "check_output", return_value="blood 0.0.28 (local)"), \
+                patch.object(watch, "blood_api", side_effect=[release, [item], TimeoutError("offline"),
+                             dict(tag_name="v0.0.29"), [dict(item, state="closed", comments=1)]]):
+            path = Path(folder) / "upstream.json"
+            self.assertEqual(watch.check_upstream(), 3600)
+            self.assertFalse(json.loads(path.read_text())["version_differs"])
+            self.assertEqual(watch.check_upstream(), 300)
+            failed = json.loads(path.read_text())
+            self.assertEqual(failed["error"], "offline")
+            self.assertEqual(failed["issues"]["33"][0], "open")
+            self.assertEqual(watch.check_upstream(), 3600)
+            fresh = json.loads(path.read_text())
+            self.assertNotIn("error", fresh)
+            self.assertTrue(fresh["version_differs"])
+            self.assertEqual(fresh["last_change"]["issues"], [33])
+
     def test_scope_covers_staged_and_new_files_and_widens_on_deletion(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(dev.subprocess, "check_output") as git:
             root = Path(folder)

@@ -43,6 +43,8 @@ For storage work, include a small test that interrupts the operation at the poin
 
 The worker rotates through short batches. The Blood targets `value_forms` and `row_changes` check round trips through text, binary and stored values, and reading rows and arrays after attributes change. Each gets 15 seconds of fuzzing per rotation.
 
+Once an hour between batches the local worker checks the latest Blood release and public issues filed upstream by the fork owner in `scripts/blood.pin`. `status` includes the installed version, the latest release, and issue numbers from the most recent change. The full state is in `.git/marrow-watch/upstream.json`. If GitHub is unreachable, the worker keeps the previous result, records the error and retries in five minutes. This check never installs a compiler or posts to GitHub.
+
 The background worker uses Python 3.10 or newer and the standard library. Building Marrow and using it as a library, server or shell require no Python installation.
 
 ```sh

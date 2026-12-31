@@ -3,6 +3,7 @@ import argparse
 from contextlib import contextmanager
 import datetime as dt
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import subprocess as sp
 import sys
 import time
 import traceback
+import urllib.request
 
 from dev import ROOT, bash, compiler, passed, pin
 
@@ -54,6 +56,47 @@ def write(path, record):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
+
+
+def blood_api(path):
+    with urllib.request.urlopen("https://api.github.com/repos/anomalyco/blood/" + path, timeout=10) as response:
+        return json.load(response)
+
+
+def check_upstream():
+    """Record public Blood releases and issue activity. A failed request must not stop testing."""
+    path = STATE / "upstream.json"
+    previous = {}
+    try:
+        if path.exists():
+            previous = json.loads(path.read_text())
+        version = sp.check_output([compiler(TREE, bootstrap=False), "--version"], timeout=10, text=True)
+        installed = "v" + version.split()[1]
+        source = (TREE / "scripts/blood.pin").read_text(encoding="utf-8")
+        fork = re.search(r"^from https://github\.com/([\w-]+)/blood(?:\.git)?$", source, re.M)
+        if not fork:
+            raise ValueError("Cannot identify the Blood fork owner from scripts/blood.pin")
+        release = blood_api("releases/latest")["tag_name"]
+        issues = {}
+        for page in range(1, 6):
+            items = blood_api(f"issues?creator={fork[1]}&state=all&per_page=100&page={page}")
+            for item in items:
+                if "pull_request" not in item:
+                    issues[str(item["number"])] = [item["state"], item["comments"], item["updated_at"]]
+            if len(items) < 100:
+                break
+        else:
+            raise RuntimeError("Incomplete upstream issue list after five pages")
+        before = previous.get("issues", issues)
+        changed = sorted(int(n) for n in issues.keys() | before.keys() if issues.get(n) != before.get(n))
+        record = dict(checked=now(), pin=pin(TREE), installed=installed, latest=release,
+                      version_differs=installed != release, issues=issues)
+        if changed or "last_change" in previous:
+            record["last_change"] = dict(at=now(), issues=changed) if changed else previous["last_change"]
+    except (OSError, ValueError, KeyError, TypeError, IndexError, sp.SubprocessError, http.client.HTTPException, RuntimeError) as exc:
+        record = {**previous, "error": str(exc), "failed": now()}
+    write(path, record)
+    return 300 if "error" in record else 3600
 
 
 @contextmanager
@@ -218,6 +261,7 @@ def work(once):
     prior = STATE / "status.json"
     slot = json.loads(prior.read_text()).get("next", 0) if prior.exists() else 0
     fetch_at, fetch_error = 0, None
+    upstream_at = 0
     while not STOP.exists():
         try:
             if time.monotonic() >= fetch_at:
@@ -230,6 +274,8 @@ def work(once):
             if shutil.disk_usage(STATE).free < (5 << 30):
                 raise RuntimeError("Less than 5 GiB free")
             commit = checkout()
+            if time.monotonic() >= upstream_at:
+                upstream_at = time.monotonic() + check_upstream()
             current = slot
             slot += 1
             result = batch(current, commit)
@@ -271,6 +317,10 @@ def main():
         for path in ("worker.json", "status.json", "running.json"):
             if (STATE / path).exists():
                 print((STATE / path).read_text())
+        if (STATE / "upstream.json").exists():
+            report = json.loads((STATE / "upstream.json").read_text())
+            report["issues"] = len(report.get("issues", {}))
+            print("Blood upstream:", json.dumps(report))
         for issue in sorted((STATE / "failures").glob("*.json")):
             print(issue)
         return
