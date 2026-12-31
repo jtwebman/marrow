@@ -10,6 +10,7 @@ DEALLOCATE by_id;
 
 - **What can be prepared:** `SELECT`, `INSERT`, `UPDATE`, `DELETE` and `VALUES`, with or without a `WITH`.
 - **Types** that aren't given are worked out from how a parameter is used. If that can't be told, it's `42P18`.
+- **Composite parameters sent by a driver** stay in text or binary form until execution. Marrow uses the field definitions visible to the statement to reserve memory for decoding them. If it can't reserve enough, Execute returns `53200` before changing rows.
 - **What `EXECUTE` gives** can be any expression without queries, aggregates or columns, and is converted as for a column in an `INSERT`. If the statement has no parameters, whatever is given is ignored, as in Postgres.
 - **A statement's columns stay as they were promised.** If a table has changed so that `SELECT *` would give others, it's `0A000`, `cached plan must not change result type`. Prepare it again.
 - **`DISCARD ALL`,** which pools send when a connection goes back, drops all of them, except for the one without a name, and resets settings, advisory locks and what's known of sequences.
