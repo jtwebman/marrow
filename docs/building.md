@@ -41,6 +41,8 @@ For storage work, include a small test that interrupts the operation at the poin
 
 ## Continuous testing
 
+The worker rotates through short batches. The Blood targets `value_forms` and `row_changes` check round trips through text, binary and stored values, and reading rows and arrays after attributes change. Each gets 15 seconds of fuzzing per rotation.
+
 The background worker uses Python 3.10 or newer and the standard library. Building Marrow and using it as a library, server or shell require no Python installation.
 
 ```sh

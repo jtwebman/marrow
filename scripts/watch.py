@@ -41,6 +41,8 @@ TARGETS = [
     ("postgres", "", ""),
     ("plpgsql", "pkg/plpgsql/reader_tests.blood", "blocks with a few tokens changed"),
     ("plpgsql_bytes", "pkg/plpgsql/reader_tests.blood", "blocks with a few bytes changed"),
+    ("value_forms", "pkg/types/random_tests.blood", "fuzz: every form of a value reads back"),
+    ("row_changes", "pkg/types/rows_tests.blood", "fuzz: a row from before its type changed"),
 ]
 
 
@@ -179,7 +181,7 @@ def batch(slot, commit):
         cmd = [bash(), "scripts/sql-diff.sh", str(seed), "12", "sample"]
     else:
         test = ["test", file, "-k", query]
-        if name in ("parser", "wire", "expression", "plpgsql", "plpgsql_bytes"):
+        if query.startswith("fuzz: ") or name in ("parser", "wire", "expression", "plpgsql", "plpgsql_bytes"):
             test += ["--fuzz", "15s"]
             record["seed"] = None  # A failing tape supplies a replay token.
         else:
