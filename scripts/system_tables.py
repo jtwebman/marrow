@@ -19,7 +19,7 @@ PSEUDO = ["unknown", "cstring", "_cstring", "internal", "record", "void", "trigg
 # Tables whose rows we make from the database, or that are empty as long as we don't have what they list.
 OWN = """pg_class pg_attribute pg_namespace pg_index pg_constraint pg_attrdef pg_sequence pg_depend pg_database pg_authid
     pg_auth_members pg_collation pg_description pg_shdescription pg_enum pg_range pg_inherits pg_trigger pg_rewrite pg_policy
-    pg_extension pg_foreign_table pg_foreign_server pg_foreign_data_wrapper pg_user_mapping pg_partitioned_table
+    pg_foreign_table pg_foreign_server pg_foreign_data_wrapper pg_user_mapping pg_partitioned_table
     pg_statistic_ext pg_publication pg_publication_rel pg_publication_namespace pg_subscription pg_event_trigger
     pg_seclabel pg_shseclabel pg_default_acl pg_init_privs pg_db_role_setting""".split()
 # Views about the session itself or everyone's, whose rows it makes when they're read.
@@ -31,12 +31,13 @@ FIXED = {
     # Those that the rows of the others name.
     "pg_proc": f"""oid in (select unnest(array[typinput, typoutput, typreceive, typsend, typmodin, typmodout, typanalyze, typsubscript]::oid[]) from pg_type
         where typname::text = any (array{TYPES + PSEUDO}) and typnamespace = 11 union all select amhandler from pg_am union all
-        select lanvalidator from pg_language where lanname = 'internal' union all
+        select unnest(array[lanplcallfoid, laninline, lanvalidator]) from pg_language union all
         select castfunc from pg_cast where {CASTS} union all
         select oid from pg_proc where proname in ('enum_in', 'enum_out', 'enum_recv', 'enum_send', 'domain_in', 'domain_recv'))""",
     "pg_cast": CASTS,
     "pg_am": "amname in ('heap', 'btree')",
-    "pg_language": "lanname = 'internal'",
+    "pg_language": "true",
+    "pg_extension": "true",
     "pg_tablespace": "true",
     "pg_opclass": f"""opcmethod = 403 and opcintype in (select oid from pg_type where typname::text = any (array{TYPES}) or typname = 'anyarray')""",
 }

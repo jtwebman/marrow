@@ -1,0 +1,424 @@
+namespace plpgsql
+
+/// How deep blocks, loops and branches may be in one another.
+priv const MAX_NESTING: u32 = 200
+/// How many variables an INTO can have, as in Postgres.
+const MOST_TARGETS: u64 = 1024
+/// What a token of the block can add to the program beside the trees of its queries. A test holds it to that.
+priv const TOKEN_COST: u64 = 512
+/// The least that the tree of one more query must be able to take.
+priv const PIECE_COST: u64 = 4096
+
+/// A level of names: a block, a loop, or what's around the whole.
+priv struct Scope { label: Option<str>, names: Vec<str> }
+
+/// A name and the scopes that have it, the innermost last.
+priv struct Known { at: u64, var: u32 }
+
+/// Reads a block. `cur` is the token that's looked at, and every function starts and ends with it on the first that isn't
+/// its own.
+struct Reader {
+    src: str
+    lex: sql.Lexer
+    cur: sql.Token
+    ahead: Vec<sql.Token>
+    /// Where `cur` starts: its line, and up to where the lines are counted.
+    line: u32
+    counted: u64
+    /// Where the token before `cur` ended.
+    last_end: u32
+    out: Program
+    /// How much more it may take.
+    left: u64
+    scopes: Vec<Scope>
+    known: std.BTreeMap<str, Vec<Known>>
+    labels: std.BTreeMap<str, Vec<u64>>
+    controls: Vec<Control>
+    nesting: u32
+    /// How many loops and blocks that need a place in the list are around this one.
+    depth: u32
+    /// How many handlers are.
+    handlers: u32
+}
+
+/// A loop or block that EXIT and CONTINUE can mean.
+struct Control {
+    label: Option<str>
+    is_loop: bool
+    /// What `depth` must be to go there.
+    depth: u32
+    /// The jumps to its end that don't know yet where that is.
+    exits: Vec<u32>
+    again: u32
+}
+
+/// Reads the source of a block, whose program may take up to `most` bytes.
+pub fn read(src: str, most: u64) -> Program fails { Mistake } {
+    let lex = sql.Lexer.new(src) catch { e => fail told(e, 1) }
+    let first = lex.read()
+    let out = Program { vars: [], pieces: [], steps: [], conflicts: .Refuse, weight: std.mem.size_of<Program>() }
+    let r = Reader {
+        src: src.clone(), lex, cur: first, ahead: [], line: 1, counted: 0, last_end: 0, out, left: most, scopes: [], known: std.BTreeMap.new<str, Vec<Known>>(), labels: std.BTreeMap.new<str, Vec<u64>>()
+        controls: [], nesting: 0, depth: 0, handlers: 0
+    }
+    r.count_lines()
+    r.open_scope(.Some("inline_code_block"))
+    let _ = r.declare("found", .Flag)
+    r.options()?
+    r.block()?
+    let _ = r.takes(.Semicolon)?
+    if !(r.cur.tok is .Eof) { fail r.unexpected() }
+    r.step(.End)
+    r.out.weight += most - r.left
+    r.out
+}
+
+/// The program's piece `i`, with room for it to grow.
+priv fn told(e: sql.Error, line: u32) -> Mistake { Mistake { code: e.code.sqlstate(), message: e.message.clone(), hint: e.hint.clone(), position: e.position, line } }
+
+// ---- tokens ----
+
+priv fn Reader.count_lines(mut r: Reader) {
+    let to = std.num.min(r.cur.from.to_u64(), r.src.len())
+    let all: [u8] = r.src
+    while r.counted < to {
+        if all[r.counted] == '\n' { r.line += 1 }
+        r.counted += 1
+    }
+}
+
+fn Reader.skip(mut r: Reader) fails { Mistake } {
+    if r.left < TOKEN_COST { fail r.mistake("53200", "out of memory") }
+    r.left -= TOKEN_COST
+    r.last_end = r.cur.to
+    r.cur = if r.ahead.is_empty() { r.lex.read() } else { r.ahead[0] }
+    r.ahead.clear()
+    r.count_lines()
+    if r.cur.tok is .Bad { fail told(r.lex.take_error(), r.line) }
+}
+
+/// The token after this one.
+fn Reader.peek(mut r: Reader) -> sql.Token {
+    if r.ahead.is_empty() { r.ahead.push(r.lex.read()) }
+    r.ahead[0]
+}
+
+fn Reader.takes(mut r: Reader, tok: sql.Tok) -> bool fails { Mistake } {
+    if r.cur.tok != tok { return false }
+    r.skip()?
+    true
+}
+
+fn Reader.expect(mut r: Reader, tok: sql.Tok) fails { Mistake } { if !r.takes(tok)? { fail r.unexpected() } }
+
+/// The operators `<<` and `>>`, which SQL's lexer knows nothing special about.
+fn Reader.is_sign(r: Reader, sign: str) -> bool { r.cur.tok is .Op && r.shown(r.cur) == sign }
+
+/// A token as it was written.
+fn Reader.shown(r: Reader, t: sql.Token) -> str { r.src[t.from.to_u64()..t.to.to_u64()].clone() }
+
+/// Whether it's this word, without quotes.
+fn Reader.is_word(r: Reader, word: str) -> bool { word_of(r.src, r.lex, r.cur) == word }
+
+fn Reader.takes_word(mut r: Reader, word: str) -> bool fails { Mistake } {
+    if !r.is_word(word) { return false }
+    r.skip()?
+    true
+}
+
+fn Reader.expect_word(mut r: Reader, word: str) fails { Mistake } { if !r.takes_word(word)? { fail r.unexpected() } }
+
+/// A word without quotes in lower case, or nothing if it's no word.
+priv fn word_of(src: str, lex: sql.Lexer, t: sql.Token) -> str {
+    if t.word > 0 { return sql.keyword_text(t.word) }
+    if !(t.tok is .Ident) || src.byte(t.from.to_u64()) == '"' { return "" }
+    lex.text(t.text).to_owned()
+}
+
+/// Words that never name anything in a block.
+priv fn is_reserved(word: str) -> bool {
+    match word {
+        "all" | "begin" | "by" | "case" | "declare" | "else" | "end" | "for" | "foreach" | "from" | "if" | "in" | "into" | "loop" | "not" | "null" | "or" | "then" | "to" | "using" | "when" | "while" => true
+        _ => false
+    }
+}
+
+/// What a token names, if it can.
+fn Reader.name_in(mut r: Reader, t: sql.Token) -> Option<str> {
+    if t.tok is .Ident | .UnicodeIdent {
+        if is_reserved(word_of(r.src, r.lex, t)) { return .None }
+        return .Some(r.lex.text(t.text).to_owned())
+    }
+    if t.word == 0 { return .None }
+    let word = sql.keyword_text(t.word)
+    if is_reserved(word) { .None } else { .Some(word) }
+}
+
+fn Reader.name(mut r: Reader) -> str fails { Mistake } {
+    let t = r.cur
+    let .Some(name) = r.name_in(t) else { fail r.unexpected() }
+    r.skip()?
+    name
+}
+
+/// A name with dots. Any word can follow a dot.
+fn Reader.path(mut r: Reader) -> Vec<str> fails { Mistake } {
+    let out: Vec<str> = [r.name()?]
+    while r.cur.tok is .Dot && out.len() < 4 {
+        r.skip()?
+        let t = r.cur
+        if !(t.tok is .Ident | .UnicodeIdent) && t.word == 0 { fail r.unexpected() }
+        out.push(if t.word > 0 { sql.keyword_text(t.word) } else { r.lex.text(t.text).to_owned() })
+        r.skip()?
+    }
+    out
+}
+
+/// What a string that stands here says.
+fn Reader.string(mut r: Reader) -> str fails { Mistake } {
+    if !(r.cur.tok is .StringLit | .UnicodeString) { fail r.unexpected() }
+    let out: str = r.lex.text(r.cur.text).to_owned()
+    r.skip()?
+    out
+}
+
+// ---- mistakes ----
+
+fn Reader.mistake(r: Reader, code: str, message: str) -> Mistake { Mistake { code: code.clone(), message: message.clone(), position: 0, line: r.line } }
+
+fn Reader.cannot(r: Reader, what: str) -> Mistake { r.mistake("0A000", "not supported yet: $what") }
+
+fn Reader.unexpected(r: Reader) -> Mistake { r.wrong(if r.cur.tok is .Eof { "syntax error at end of input" } else { "syntax error at or near \"${r.shown(r.cur)}\"" }) }
+
+/// A syntax error at this token.
+fn Reader.wrong(r: Reader, message: str) -> Mistake { r.wrong_at(r.cur, message) }
+
+fn Reader.wrong_at(r: Reader, t: sql.Token, message: str) -> Mistake { Mistake { position: r.lex.position(t.from), ..r.mistake("42601", message) } }
+
+// ---- names ----
+
+fn Reader.open_scope(mut r: Reader, label: Option<str>) {
+    let at = r.scopes.len()
+    if label is .Some(name) {
+        let all = r.labels.remove(name) ?? []
+        all.push(at)
+        r.labels.insert(name.clone(), all)
+    }
+    r.scopes.push(Scope { label: label.clone(), names: [] })
+}
+
+fn Reader.close_scope(mut r: Reader) {
+    let .Some(old) = r.scopes.try_pop() else { return }
+    for name in old.names {
+        let all = r.known.remove(name) ?? []
+        let _ = all.try_pop()
+        if !all.is_empty() { r.known.insert(name.clone(), all) }
+    }
+    if old.label is .Some(name) {
+        let all = r.labels.remove(name) ?? []
+        let _ = all.try_pop()
+        if !all.is_empty() { r.labels.insert(name.clone(), all) }
+    }
+}
+
+/// Makes a variable that nobody can name.
+fn Reader.add_var(mut r: Reader, name: str, move of: Kind) -> u32 {
+    r.out.vars.push(Variable { name: name.clone(), line: r.line, of, is_constant: false, not_null: false })
+    (r.out.vars.len() - 1).to_u32()
+}
+
+/// Makes one in the innermost scope.
+fn Reader.declare(mut r: Reader, name: str, move of: Kind) -> u32 {
+    let var = r.add_var(name, of)
+    r.call(name, var)
+    var
+}
+
+/// Gives a variable a name in the innermost scope.
+fn Reader.call(mut r: Reader, name: str, var: u32) {
+    let at = r.scopes.len() - 1
+    let all = r.known.remove(name) ?? []
+    all.push(Known { at, var })
+    r.known.insert(name.clone(), all)
+    r.scopes[at].names.push(name.clone())
+}
+
+fn Reader.is_declared_here(r: Reader, name: str) -> bool { r.within(r.scopes.len() - 1, name).is_some() }
+
+/// What a scope calls so.
+priv fn Reader.within(r: Reader, at: u64, name: str) -> Option<u32> {
+    let .Some(all) = r.known.get_cloned(name) else { return .None }
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        if all[i].at == at { return .Some(all[i].var) }
+        if all[i].at < at { return .None }
+    }
+    .None
+}
+
+fn Reader.may_be_row(r: Reader, var: u32) -> bool { r.out.vars[var.to_u64()].of is .Record | .Row { .. } | .Written { .. } }
+
+/// The variable that a name with dots means, and what's left of the name then. The innermost counts, and in one scope a
+/// variable before the scope's label.
+fn Reader.find(r: Reader, path: [str]) -> Option<(u32, u64)> {
+    let vars: Vec<Known> = r.known.get_cloned(path[0]) ?? []
+    if path.len() == 1 { return if vars.is_empty() { .None } else { .Some((vars[vars.len() - 1].var, 1)) } }
+    let v = vars.len()
+    while v > 0 && !r.may_be_row(vars[v - 1].var) { v -= 1 }
+    let here = if v > 0 { vars[v - 1].at + 1 } else { 0 }
+    let labels: Vec<u64> = r.labels.get_cloned(path[0]) ?? []
+    let i = labels.len()
+    while i > 0 {
+        i -= 1
+        if labels[i] < here { break }
+        if r.within(labels[i], path[1]) is .Some(var) && (path.len() == 2 || r.may_be_row(var)) { return .Some((var, 2)) }
+    }
+    if v > 0 { .Some((vars[v - 1].var, 1)) } else { .None }
+}
+
+/// The place that the name here means, which must be a variable that may change.
+fn Reader.place(mut r: Reader) -> Place fails { Mistake } {
+    let first = r.cur
+    let path = r.path()?
+    let .Some((var, used)) = r.find(path) else { fail r.wrong_at(first, "\"${std.text.join(path, ".")}\" is not a known variable") }
+    if path.len() > used + 1 { fail r.wrong_at(first, "\"${std.text.join(path, ".")}\" is not a known variable") }
+    r.require_writable(var)?
+    Place { var, field: if path.len() > used { .Some(path[used].clone()) } else { .None } }
+}
+
+fn Reader.require_writable(r: Reader, var: u32) fails { Mistake } {
+    if r.out.vars[var.to_u64()].is_constant { fail r.mistake("22005", "variable \"${r.out.vars[var.to_u64()].name}\" is declared CONSTANT") }
+}
+
+// ---- pieces ----
+
+/// What an expression or a statement ends with.
+enum Ends { Sign(sql.Tok), Word(str) }
+
+priv fn Reader.ends(r: Reader, until: [Ends]) -> bool {
+    for x in until {
+        match x {
+            .Sign(tok) => if r.cur.tok == tok { return true }
+            .Word(word) => if r.is_word(word) { return true }
+        }
+    }
+    false
+}
+
+/// Goes on to where one ends, outside of all parentheses. Gives where that was.
+fn Reader.pass(mut r: Reader, until: [Ends], expected: str) -> (u32, u32) fails { Mistake } {
+    let from = r.cur.from
+    let open: u64 = 0
+    while open > 0 || !r.ends(until) {
+        match r.cur.tok {
+            .LParen | .LBracket => open += 1
+            .RParen | .RBracket => {
+                if open == 0 { fail r.wrong("mismatched parentheses") }
+                open -= 1
+            }
+            .Semicolon | .Eof => fail r.wrong(if open > 0 { "mismatched parentheses" } else { "missing \"$expected\" at end of SQL expression" })
+            _ => ()
+        }
+        r.skip()?
+    }
+    if r.cur.from == from { fail r.wrong("missing expression") }
+    (from, r.last_end)
+}
+
+/// An expression. What ends it isn't skipped.
+fn Reader.value(mut r: Reader, until: [Ends], expected: str) -> u32 fails { Mistake } {
+    let line = r.line
+    let (from, to) = r.pass(until, expected)?
+    r.add_value(from, to, line)?
+}
+
+fn Reader.add_value(mut r: Reader, from: u32, to: u32, line: u32) -> u32 fails { Mistake } {
+    let text = r.src[from.to_u64()..to.to_u64()].clone()
+    r.add_piece("SELECT $text", from, 7, line)?
+}
+
+/// Reads one piece of SQL, which stands in the block from `from` on, `before` characters after its start.
+fn Reader.add_piece(mut r: Reader, move text: str, from: u32, before: u32, line: u32) -> u32 fails { Mistake } {
+    let cost = 2 * text.len() + PIECE_COST
+    if r.left < cost { fail r.mistake("53200", "out of memory") }
+    let most = r.left - 2 * text.len()
+    let ast = sql.parse_within(text, most) catch {
+        e => {
+            let at = if e.position > before { r.lex.position(from) + e.position - before - 1 } else { 0 }
+            fail Mistake { position: at, ..told(e, line) }
+        }
+    }
+    if ast.statements.len() != 1 { fail r.wrong("syntax error") }
+    let uses: Vec<Use> = if may_name(ast.stmt(ast.statements[0].stmt)) { r.uses_in(text)? } else { [] }
+    let weight = 2 * text.len() + ast.weight()
+    for u in uses { weight += std.mem.size_of<Use>() + 24 * u.path.len() }
+    r.left = r.left.saturating_sub(weight)
+    r.out.pieces.push(Piece { text, ast, uses })
+    (r.out.pieces.len() - 1).to_u32()
+}
+
+/// Whether names in a statement can mean variables. In others they can't, as in Postgres.
+priv fn may_name(x: sql.Stmt) -> bool { x is .Select { .. } | .Insert { .. } | .Update(_) | .Delete(_) | .Merge { .. } | .Execute { .. } | .Declare { .. } | .Explain { .. } }
+
+/// The variables that names in it may mean, each name once.
+priv fn Reader.uses_in(mut r: Reader, text: str) -> Vec<Use> fails { Mistake } {
+    let out: Vec<Use> = []
+    let seen = std.BTreeSet.new<Vec<str>>()
+    let .Ok(lex) = try sql.Lexer.new(text) else { return out }
+    let t = lex.read()
+    let after_dot = false
+    while !(t.tok is .Eof | .Bad) {
+        // The names get numbers of their own.
+        if t.tok is .Param { fail r.mistake("42P02", "there is no parameter $$${t.value}") }
+        let names = !after_dot && (t.tok is .Ident | .UnicodeIdent || t.word > 0)
+        if !names {
+            after_dot = t.tok is .Dot
+            t = lex.read()
+            continue
+        }
+        let path: Vec<str> = [if t.word > 0 { sql.keyword_text(t.word) } else { lex.text(t.text).to_owned() }]
+        t = lex.read()
+        while t.tok is .Dot && path.len() < 4 {
+            t = lex.read()
+            if !(t.tok is .Ident | .UnicodeIdent) && t.word == 0 { break }
+            path.push(if t.word > 0 { sql.keyword_text(t.word) } else { lex.text(t.text).to_owned() })
+            t = lex.read()
+        }
+        if seen.contains(path) { continue }
+        if r.find(path) is .Some((var, used)) && path.len() <= used + 1 {
+            seen.insert(path.clone())
+            let field: Option<str> = if path.len() > used { .Some(path[used].clone()) } else { .None }
+            out.push(Use { path, var, field })
+        }
+    }
+    out
+}
+
+// ---- steps ----
+
+fn Reader.at(r: Reader) -> u32 { r.out.steps.len().to_u32() }
+
+fn Reader.step(mut r: Reader, move does: Does) { r.step_at(does, r.line) }
+
+fn Reader.step_at(mut r: Reader, move does: Does, line: u32) { r.out.steps.push(Step { line, does }) }
+
+/// Lets a step that didn't know where to go on go on here.
+fn Reader.land(mut r: Reader, from: u32) {
+    let to = r.at()
+    let old = std.mem.replace(mut r.out.steps[from.to_u64()].does, .End)
+    r.out.steps[from.to_u64()].does = match old {
+        .Unless { cond, .. } => .Unless { cond, to }
+        .Jump { .. } => .Jump { to }
+        .Next { into, .. } => .Next { into, end: to }
+        other => other
+    }
+}
+
+/// A block, loop or branch in another one.
+fn Reader.go_in(mut r: Reader) fails { Mistake } {
+    r.nesting += 1
+    if r.nesting > MAX_NESTING { fail Mistake { hint: "At most $MAX_NESTING blocks, loops and branches can be in one another.", ..r.mistake("54001", "stack depth limit exceeded") } }
+}
+
+fn Reader.go_out(mut r: Reader) { r.nesting -= 1 }

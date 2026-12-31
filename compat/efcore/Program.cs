@@ -65,6 +65,24 @@ static async Task Schema()
         await db.Database.MigrateAsync();
     });
     await Step("back to the first", () => Ef("database", "update", "First"));
+    // Each change stands in a DO block of its own there, so it can run whatever was done before.
+    await Step("migrations script --idempotent, run twice", async () =>
+    {
+        await Ef("migrations", "script", "--idempotent", "-o", "/tmp/all.sql");
+        var script = await File.ReadAllTextAsync("/tmp/all.sql");
+        await using var db = new Blog();
+        await db.Database.OpenConnectionAsync();
+        await using var ask = db.Database.GetDbConnection().CreateCommand();
+        foreach (var _ in new int[2])
+        {
+            ask.CommandText = script;
+            await ask.ExecuteNonQueryAsync();
+            Show(await db.Database.GetAppliedMigrationsAsync());
+        }
+        ask.CommandText = "select table_name, column_name, data_type, is_nullable, column_default from information_schema.columns where table_schema = 'public' order by table_name, ordinal_position";
+        await using var rows = await ask.ExecuteReaderAsync();
+        while (await rows.ReadAsync()) Show(Enumerable.Range(0, rows.FieldCount).Select(i => rows.IsDBNull(i) ? null : rows.GetString(i)).ToArray());
+    });
     await Step("made without migrations", async () =>
     {
         await using var db = new Blog();

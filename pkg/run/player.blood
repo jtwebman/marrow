@@ -1,0 +1,933 @@
+/// Runs blocks of PL/pgSQL, step by step.
+///
+/// The client stays the same while one runs, so whatever a statement in it waits for is waited for as always. The block
+/// itself is only touched between two of the client's own steps.
+namespace run
+
+/// So many steps make a turn, and a part of a statement that reads or changes a table counts as this many of them: each may
+/// go through a thousand rows.
+priv const TURN: u64 = 256
+priv const HEAVY: u64 = 64
+/// How many blocks can run in one another.
+priv const MOST_PLAYS: u64 = 100
+/// How many rows a loop fetches at a time, as in Postgres.
+priv const FETCHED: u64 = 50
+
+/// What happens after a turn.
+priv enum Move {
+    Reply { reply: Reply }
+    /// A statement of it runs another block, which comes first.
+    Nested
+    Over { error: Option<expr.Error> }
+}
+
+/// What happens after a step.
+priv enum Went { On, Reply { reply: Reply }, Over }
+
+// ---- beginning and end ----
+
+/// DO.
+fn Client.begin_playing(mut c: Client, s: store.Store, ast: sql.Ast, body: sql.Text, language: Option<sql.Text>) {
+    if language is .Some(x) {
+        let name: str = ast.text(x).to_owned()
+        match name {
+            "plpgsql" => ()
+            "sql" | "c" | "internal" => return c.refuse(refused("0A000", "language \"$name\" does not support inline code execution"))
+            _ => return c.refuse(refused("42704", "language \"$name\" does not exist"))
+        }
+    }
+    if c.plays.len() + (if c.inside { 1 } else { 0 }) >= MOST_PLAYS {
+        return c.refuse(expr.Error { hint: "At most $MOST_PLAYS blocks of PL/pgSQL can run in one another.", ..refused("54001", "stack depth limit exceeded") })
+    }
+    let Ok(blank) = try sql.parse("") else { return c.refuse(refused("XX000", "can't read nothing")) }
+    let paid: u64 = 0
+    match try read_block(s, ast.text(body).to_owned(), mut paid) {
+        .Ok(program) => {
+            let outer = Outer { savepoints: c.savepoints.len(), more: c.more, holds: c.holds, in_batch: c.in_batch, until: c.until }
+            let p = Play.new(program, c.session.env, outer, blank)
+            p.paid = paid
+            c.keeps_for = .None
+            c.plays.push(p)
+        }
+        .Err(m) => {
+            let _ = pay(s, mut paid, 0)
+            let first = ast.start_of(body)
+            let is_placed = m.position > 0 && first > 0
+            c.refuse(expr.Error {
+                code: m.code.clone(), message: m.message.clone(), detail: m.detail.clone(), hint: m.hint.clone(), position: if is_placed { first + m.position - 1 } else { 0 }
+                context: if is_placed { "" } else { "compilation of PL/pgSQL function \"inline_code_block\" near line ${m.line}" }
+            })
+        }
+    }
+}
+
+/// CREATE EXTENSION: PL/pgSQL is always there, as in Postgres, and nothing else is.
+fn Client.know_extension(mut c: Client, name: str, if_missing: bool) {
+    if c.modes.read_only { return c.refuse(refused("25006", "cannot execute CREATE EXTENSION in a read-only transaction")) }
+    if name != "plpgsql" { return c.refuse(expr.Error { hint: "Marrow has no extensions but plpgsql.", ..refused("0A000", "extension \"$name\" is not available") }) }
+    if !if_missing { return c.refuse(refused("42710", "extension \"plpgsql\" already exists")) }
+    c.tell(catalog.Notice { code: "42710", message: "extension \"plpgsql\" already exists, skipping" })
+    c.finish_with("CREATE EXTENSION")
+}
+
+/// Reads a block in as much memory as it takes, and says what it asked for.
+priv fn read_block(s: store.Store, body: str, mut paid: u64) -> plpgsql.Program fails { plpgsql.Mistake } {
+    let none = plpgsql.Mistake { code: "53200", message: "out of memory", position: 0, line: 1 }
+    let most = pay_to_try(s, mut paid, 0, std.num.max(TO_PLAN, 16 * body.len()), TO_PLAN) ?? fail none.clone()
+    loop {
+        match try plpgsql.read(body, most) {
+            .Ok(program) => return program
+            .Err(m) => if m.code != "53200" { fail m }
+        }
+        most = pay_more(s, mut paid, most) ?? fail none.clone()
+    }
+}
+
+/// Goes on with the innermost block. Nothing if the client has to go on, because it's over or another one began.
+fn Client.go_on_playing(mut c: Client, s: store.Store, mut w: store.Worker, numbers: RowNumbers) -> Option<Reply> {
+    let .Some(p) = c.plays.try_pop() else { return .None }
+    let .Some(program) = p.program.try_pop() else {
+        c.end_play(s, p, .None)
+        return .None
+    }
+    c.inside = true
+    let next = c.play(s, mut w, numbers, mut p, program)
+    p.program.push(program)
+    match next {
+        .Reply { reply } => {
+            c.plays.push(p)
+            return .Some(reply)
+        }
+        .Nested => {
+            p.make_do(s)
+            let inner = c.plays.try_pop()
+            c.plays.push(p)
+            if inner is .Some(x) { c.plays.push(x) }
+        }
+        .Over { error } => c.end_play(s, p, error)
+    }
+    .None
+}
+
+/// The block is over, and so is the DO that it was.
+priv fn Client.end_play(mut c: Client, s: store.Store, move p: Play, move error: Option<expr.Error>) {
+    c.leave_frames(s, mut p, 0)
+    let Outer { savepoints, more, holds, in_batch, until } = p.outer
+    if c.savepoints.len() > savepoints { c.release_savepoint(savepoints) }
+    p.close(s)
+    c.inside = !c.plays.is_empty()
+    c.more = more
+    c.holds = holds
+    c.in_batch = in_batch
+    c.until = until
+    c.opens = .None
+    c.trip = .None
+    c.shown = .None
+    c.planned = .None
+    c.outline = .None
+    c.names.clear()
+    if error is .Some(e) { c.refuse(expr.Error { position: 0, ..e }) } else { c.finish_with("DO") }
+}
+
+/// Drops all that run, because their transaction is gone.
+fn Client.close_plays(mut c: Client, s: store.Store) {
+    while c.plays.try_pop() is .Some(p) { p.close(s) }
+    c.inside = false
+}
+
+/// Leaves loops and blocks until there are only `left`. Going back is for others.
+priv fn Client.leave_frames(mut c: Client, s: store.Store, mut p: Play, left: u64) {
+    while p.frames.len() > left { if p.pop() is .Some(f) { c.leave_frame(s, f) } }
+}
+
+priv fn Client.leave_frame(mut c: Client, s: store.Store, move f: Frame) {
+    if f is .Trap { savepoint, cost, .. } { c.drop_savepoint(s, savepoint, cost) }
+    f.close(s)
+}
+
+/// Forgets the savepoint of a block and gives back what it cost, or a long loop would keep that for each of its turns.
+priv fn Client.drop_savepoint(mut c: Client, s: store.Store, i: u64, cost: u64) {
+    if i < c.savepoints.len() { c.release_savepoint(i) }
+    let back = std.num.min(cost, c.paid_block)
+    c.paid_block -= back
+    s.give_memory(back)
+}
+
+// ---- turns ----
+
+priv fn Client.play(mut c: Client, s: store.Store, mut w: store.Worker, numbers: RowNumbers, mut p: Play, program: plpgsql.Program) -> Move {
+    let done: u64 = 0
+    while done < TURN {
+        done += 1
+        if p.busy is .No {
+            let went: Result<Went, expr.Error> = match c.take_refusal() { .Some(e) => .Err(e), .None => try c.take_step(s, mut p, program) }
+            match went {
+                .Ok(.On) => ()
+                .Ok(.Reply { reply }) => return .Reply { reply: reply.clone() }
+                .Ok(.Over) => return .Over { error: .None }
+                .Err(e) => if c.catch_error(s, mut p, program, e.clone()) is .Some(next) { return next }
+            }
+            continue
+        }
+        if p.batch.rows > 0 {
+            let used: Result<(), expr.Error> = try { .Ok(c.use_rows(s, mut p)?) } catch {
+                e: expr.Error => .Err(e)
+                stop => return .Reply { reply: .Stopped { stop: c.look_anew(s, stop) } }
+            }
+            if used is .Err(e) {
+                p.batch.clear(s)
+                c.refuse(e.clone())
+            }
+        }
+        let depth = c.plays.len()
+        let next: Result<Option<Reply>, store.Stop> = try c.advance_for(s, mut w, numbers, mut p, program)
+        if !(c.planned is .Some(q) && q.target is .None && q.sources.is_empty()) { done += HEAVY }
+        if c.plays.len() > depth { return .Nested }
+        let reply = match next {
+            .Ok(.None | .Some(.Rows)) => continue
+            .Ok(.Some(reply)) => reply.clone()
+            .Err(stop) => return .Reply { reply: .Stopped { stop: c.look_anew(s, stop) } }
+        }
+        match reply {
+            .Done { tag } => {
+                let done: Result<(), expr.Error> = try c.statement_done(s, mut p, program, tag)
+                if done is .Err(e) && c.catch_error(s, mut p, program, e.clone()) is .Some(next) { return next }
+            }
+            .Refused { error } => {
+                if p.busy is .Learning { how: .Param, .. } && (error.code == "42704" || error.code == "0A000") {
+                    // It can be the name of a table instead.
+                    let again: Result<(), expr.Error> = try c.ask_type(s, mut p, program.vars[p.slots.len()], .Some(error))
+                    if again is .Err(e) && c.catch_error(s, mut p, program, e.clone()) is .Some(next) { return next }
+                    continue
+                }
+                if p.busy is .Learning { how: .Table { first }, .. } { error = first.clone() }
+                if p.busy is .Learning { how: .Column { .. }, .. } && error.code == "42703" { error.message = no_column_for(program.vars[p.slots.len()]) }
+                if p.busy is .Text { known, .. } && error.code == "08P01" { error = refused("42P02", "there is no parameter $$${known.len() + 1}") }
+                c.statement_failed(s, mut p)
+                if c.catch_error(s, mut p, program, error) is .Some(next) { return next }
+            }
+            .Prepares => {
+                let (written, from) = p.written(program)
+                c.prepare(s, written, from)
+            }
+            .Executes { of } => if (try c.enter_prepared(s, mut p, of)) is .Err(e) { c.refuse(e) }
+            .Copies | .Wants => c.refuse(no_copy())
+            other => return .Reply { reply: other }
+        }
+    }
+    .Reply { reply: .Stopped { stop: .Again } }
+}
+
+priv fn no_column_for(v: plpgsql.Variable) -> str {
+    let .Column { names, .. } = v.of else { return "" }
+    let n = names.len()
+    "column \"${names[n - 1]}\" of relation \"${names[n - 2]}\" does not exist"
+}
+
+priv fn no_copy() -> expr.Error { refused("0A000", "cannot COPY to/from client in PL/pgSQL") }
+
+/// Lets the client take a step with what runs for the block.
+priv fn Client.advance_for(mut c: Client, s: store.Store, mut w: store.Worker, numbers: RowNumbers, mut p: Play, program: plpgsql.Program) -> Option<Reply> fails { store.Stop } {
+    let batch = std.mem.replace(mut p.batch, Batch.new())
+    let went: Result<Option<Reply>, store.Stop> = if p.inner.len() > 0 { try c.advance(s, mut w, p.inner[0], numbers, mut batch) } else {
+        match p.busy {
+            .Piece { i, .. } => try c.advance(s, mut w, program.pieces[i].ast, numbers, mut batch)
+            .Text { ast, .. } | .Learning { ast, .. } | .Fitting { ast, .. } => try c.advance(s, mut w, ast, numbers, mut batch)
+            _ => try c.advance(s, mut w, p.blank, numbers, mut batch)
+        }
+    }
+    p.batch = batch
+    went?
+}
+
+/// What was written for the PREPARE or DECLARE that runs.
+priv fn Play.written(p: Play, program: plpgsql.Program) -> (str, u64) {
+    match p.busy {
+        .Piece { i, .. } => statement_in(program.pieces[i].text, program.pieces[i].ast, 0)
+        .Text { ast, i, text, .. } => statement_in(text, ast, i)
+        _ => ("", 0)
+    }
+}
+
+/// Goes on with the prepared statement that an EXECUTE names.
+priv fn Client.enter_prepared(mut c: Client, s: store.Store, mut p: Play, of: Prepared) fails { expr.Error } {
+    p.inner.clear()
+    p.inner.push(p.read(s, of.text())?)
+    c.execute(p.inner[0], .None)
+}
+
+/// Reads SQL that's only known now.
+priv fn Play.read(mut p: Play, s: store.Store, text: str) -> sql.Ast fails { expr.Error } {
+    let before = p.lent
+    let most = std.num.max(TO_PLAN, 8 * text.len())
+    loop {
+        p.borrow(s, 2 * text.len() + most)?
+        match try sql.parse_within(text, most) {
+            .Ok(ast) => {
+                p.lent = before + 2 * text.len() + ast.weight()
+                return ast
+            }
+            .Err(e) => {
+                p.lent = before
+                if !(e.code is .TooBig) { fail expr.Error { code: e.code.sqlstate(), message: e.message.clone(), hint: e.hint.clone() } }
+            }
+        }
+        most *= 4
+    }
+}
+
+// ---- errors ----
+
+/// Whether a handler can take it. What ends the whole session can't be caught.
+priv fn is_final(code: str) -> bool { code == "57P01" || code == "57P02" || code == "57P03" || code == "57P05" || code == "25P03" || code == "25P04" }
+
+/// Says where in the block an error came up, unless that's known.
+priv fn Play.located(mut p: Play, program: plpgsql.Program, move e: expr.Error) -> expr.Error {
+    e.position = 0
+    if std.mem.take(mut p.repeats) { return e }
+    let lines: Vec<str> = []
+    if !e.context.is_empty() { lines.push(e.context.clone()) }
+    match p.busy {
+        .Piece { i, purpose } => lines.push(if purpose is .Value { "PL/pgSQL expression \"${program.pieces[i].text[7..]}\"" } else { "SQL statement \"${program.pieces[i].text}\"" })
+        .Text { text, .. } => lines.push("SQL statement \"$text\"")
+        _ => ()
+    }
+    lines.push(p.place(program))
+    e.context = std.text.join(lines, "\n")
+    e
+}
+
+priv fn Play.place(p: Play, program: plpgsql.Program) -> str {
+    if p.slots.len() < program.vars.len() { return "PL/pgSQL function inline_code_block line ${program.vars[p.slots.len()].line} during declarations" }
+    "PL/pgSQL function inline_code_block line ${p.line} at ${name_of(program.steps[p.now].does)}"
+}
+
+/// Looks for a handler. If there's one, the transaction goes back to where its block began, and else the block is over.
+priv fn Client.catch_error(mut c: Client, s: store.Store, mut p: Play, program: plpgsql.Program, move raw: expr.Error) -> Option<Move> {
+    let e = p.located(program, raw)
+    p.busy = .No
+    p.inner.clear()
+    p.due.clear()
+    p.stowed = 0
+    p.batch.clear(s)
+    p.go_to(p.at)
+    if is_final(e.code) { return .Some(.Over { error: .Some(e) }) }
+    while p.pop() is .Some(f) {
+        if f is .Trap { step, savepoint, cost } && program.steps[step].does is .Trap { handlers, state, message } {
+            for h in handlers {
+                if !h.conditions.any({ x => x.takes(e.code) }) { continue }
+                match try c.return_to_savepoint(s, savepoint) {
+                    .Ok(how) => {
+                        p.lent = weight_of_error(e)
+                        p.busy = .Undoing { error: e, savepoint, cost, start: h.start.to_u64(), state, message }
+                        return .Some(.Reply { reply: .End { how } })
+                    }
+                    .Err(other) => return .Some(.Over { error: .Some(other) })
+                }
+            }
+        }
+        c.leave_frame(s, f)
+    }
+    .Some(.Over { error: .Some(e) })
+}
+
+/// The statement that ran for the block failed, or going back did.
+priv fn Client.statement_failed(mut c: Client, s: store.Store, mut p: Play) {
+    if p.busy is .Undoing { savepoint, cost, .. } { c.drop_savepoint(s, savepoint, cost) }
+}
+
+// ---- statements ----
+
+/// Starts a statement for the block.
+priv fn Client.start_for(mut c: Client, p: Play, stmt: sql.Id<sql.Stmt>) {
+    let told = std.mem.take(mut c.notices)
+    let now = c.time
+    c.start(stmt, now, p.outer.until, true, true)
+    c.notices = told
+}
+
+/// Starts a piece of the block, with the values that its names have.
+priv fn Client.run_piece(mut c: Client, s: store.Store, mut p: Play, program: plpgsql.Program, i: u64, purpose: Purpose) fails { expr.Error } {
+    let uses: [plpgsql.Use] = program.pieces[i].uses
+    let known: Vec<Option<types.Type>> = []
+    let params: Vec<types.Value> = []
+    let missing: Vec<bool> = []
+    let why: Vec<Option<expr.Error>> = []
+    let weight: u64 = 0
+    for u in uses {
+        let (of, trouble) = p.type_of(program.vars, u)
+        weight += if trouble is .None { p.weight_at(u) } else { 0 }
+        known.push(.Some(of))
+        missing.push(trouble is .Some(_))
+        why.push(trouble)
+    }
+    p.borrow(s, 2 * weight)?
+    for k in 0..uses.len() { params.push(if missing[k] { .Null } else { p.value_of(uses[k]) }) }
+    if p.ready[i].names.len() != uses.len() || p.ready[i].known != known || p.ready[i].missing != missing {
+        if p.ready[i].plan is .Some(plan) { p.held -= plan.weight }
+        let names: Vec<expr.Variable> = []
+        for k in 0..uses.len() { names.push(expr.Variable { path: uses[k].path.clone(), number: k.to_u32() + 1, missing: why[k].clone() }) }
+        p.ready[i] = Ready { plan: .None, names, known: known.clone(), missing }
+    }
+    c.start_for(p, program.pieces[i].ast.statements[0].stmt)
+    c.give(known, params)
+    c.names = std.mem.take(mut p.ready[i].names)
+    c.clash = match program.conflicts { .Refuse => .Refuse, .Variable => .Variable, .Column => .Column }
+    let plan = std.mem.take(mut p.ready[i].plan)
+    if plan is .Some(x) { p.held -= x.weight }
+    c.reuse(plan)
+    c.limit_for(mut p, purpose, kind_of(program.pieces[i].ast, program.pieces[i].ast.statements[0].stmt), p.is_strict(program))
+    p.busy = .Piece { i, purpose }
+}
+
+/// A value and an INTO want no more rows than it takes to see that there are too many.
+priv fn Client.limit_for(mut c: Client, mut p: Play, purpose: Purpose, kind: Kind, is_strict: bool) {
+    let pauses = kind is .Reads | .Locks
+    if purpose is .Loop && pauses { c.opens = .Some(.Loop) }
+    p.batch.take_at_most(if !pauses { .None } else if purpose is .Value || purpose is .Into && is_strict { .Some(2) } else if purpose is .Into { .Some(1) } else { .None })
+}
+
+priv fn Play.is_strict(p: Play, program: plpgsql.Program) -> bool { if program.steps[p.at].does is .Run { is_strict, .. } | .Execute { is_strict, .. } { is_strict } else { false } }
+
+/// Runs a query of the player's own, with one value.
+priv fn Client.ask(mut c: Client, s: store.Store, mut p: Play, text: str, of: types.Type, move value: types.Value) -> sql.Ast fails { expr.Error } {
+    let ast = p.read(s, text)?
+    c.start_for(p, ast.statements[0].stmt)
+    c.give([.Some(of)], [value])
+    p.batch.take_at_most(.None)
+    ast
+}
+
+/// Finds out what type the next variable has.
+priv fn Client.ask_type(mut c: Client, s: store.Store, mut p: Play, v: plpgsql.Variable, first: Option<expr.Error>) fails { expr.Error } {
+    let (text, how) = if first is .Some(e) && v.of is .Written { name } { ("SELECT * FROM $name", Learning.Table { first: e.clone() }) } else { type_query(v) }
+    let ast = match try p.read(s, text) {
+        .Ok(x) => move x
+        .Err(e) => fail if first is .Some(why) { why.clone() } else { e.clone() }
+    }
+    c.start_for(p, ast.statements[0].stmt)
+    let known: Vec<Option<types.Type>> = if how is .Param { [.None] } else { [] }
+    c.describe(known, true)
+    p.busy = .Learning { ast, how }
+}
+
+/// Starts the next statement of a text.
+priv fn Client.run_text(mut c: Client, s: store.Store, mut p: Play, program: plpgsql.Program, move ast: sql.Ast, i: u64, move text: str, move known: Vec<Option<types.Type>>, move params: Vec<types.Value>, purpose: Purpose) fails { expr.Error } {
+    let stmt = ast.statements[i].stmt
+    match ast.stmt(stmt) {
+        .Begin { .. } | .Commit { .. } | .Rollback { .. } | .Savepoint { .. } | .Release { .. } | .RollbackTo { .. } => fail refused("0A000", "EXECUTE of transaction commands is not implemented")
+        .Copy(x) => if x.file is .Client { fail no_copy() }
+        _ => ()
+    }
+    c.start_for(p, stmt)
+    c.give(known.clone(), params.clone())
+    c.limit_for(mut p, purpose, kind_of(ast, stmt), p.is_strict(program))
+    p.busy = .Text { ast, i, text, known, params, purpose }
+}
+
+/// Takes the rows that came for what runs.
+priv fn Client.use_rows(mut c: Client, s: store.Store, mut p: Play) fails { store.Stop, expr.Error } {
+    let purpose: Purpose = match p.busy {
+        .Piece { purpose, .. } | .Text { purpose, .. } => purpose
+        .Reading => return c.stop_reading(s, mut p)
+        _ => .Into
+    }
+    match purpose {
+        .Value | .Into => {
+            if p.seen == 0 {
+                p.borrow(s, weigh(p.batch.row(0)))?
+                p.row = p.batch.row(0).to_vec()
+            }
+            p.seen += p.batch.rows
+            c.stop_early(p.batch, p.seen)
+        }
+        .Statement { selects } => fail no_destination(selects)
+        .Discard | .Dynamic => p.seen += p.batch.rows
+        .Loop => {
+            if !p.row_stand() { p.enter(.Rows(RowsLoop.over(.None, [Stand.new(c.most_memory, 0, false)], []))) }
+            let .Some(r) = p.pop_rows() else { return }
+            let added: Result<(), expr.Error> = try { .Ok(p.stow(s, mut r)?) } catch {
+                e: expr.Error => .Err(e)
+                stop => {
+                    p.enter(.Rows(r))
+                    fail stop
+                }
+            }
+            p.enter(.Rows(r))
+            if added is .Err(e) { fail e.clone() }
+        }
+    }
+    p.batch.clear(s)
+}
+
+/// Whether the innermost loop is the one whose rows come in now. Any other knows its columns already.
+priv fn Play.row_stand(p: Play) -> bool { p.frames.len() > 0 && p.frames[p.frames.len() - 1] is .Rows(r) && r.stand.len() > 0 && r.outputs.is_empty() }
+
+priv fn Play.stow(mut p: Play, s: store.Store, mut r: RowsLoop) fails { store.Stop, expr.Error } {
+    while p.stowed < p.batch.rows {
+        r.stand[0].add(s, p.batch.row(p.stowed))?
+        p.stowed += 1
+    }
+    p.stowed = 0
+    r.stand[0].purse.settle(s)
+}
+
+priv fn no_destination(selects: bool) -> expr.Error {
+    let e = refused("42601", "query has no destination for result data")
+    if selects { e.hint = "If you want to discard the results of a SELECT, use PERFORM instead." }
+    e
+}
+
+/// Ends a query that gave as many rows as anyone wants, unless it also changes something.
+priv fn Client.stop_early(mut c: Client, rows: Batch, seen: u64) {
+    if c.doing is .Run && c.trip is .None && rows.is_full() && c.planned is .Some(q) && !q.plan.view().changes() { c.finish_with("SELECT $seen") }
+}
+
+/// The step's statement is done, and said `tag`.
+priv fn Client.statement_done(mut c: Client, s: store.Store, mut p: Play, program: plpgsql.Program, tag: str) fails { expr.Error } {
+    if p.batch.rows > 0 {
+        // The last ones can come with the end.
+        c.use_rows(s, mut p) catch {
+            e: expr.Error => fail e
+            stop => fail error_for(stop)
+        }
+    }
+    p.count_notices(s, c.notices)?
+    let outputs = if c.put_by is .Some(a) && a.planned is .Some(q) { q.plan.view().outputs() } else { c.outputs() }
+    let gives_rows = c.put_by is .Some(_) || c.gives_rows()
+    p.know(c.session.env)
+    let is_inner = p.inner.len() > 0
+    match p.busy {
+        .Piece { i, .. } => {
+            p.ready[i].names = std.mem.take(mut c.names)
+            if !is_inner { p.ready[i].plan = c.take_plan() }
+            if p.ready[i].plan is .Some(plan) { p.held += plan.weight }
+        }
+        _ => ()
+    }
+    match std.mem.replace(mut p.busy, .No) {
+        .Learning { how, .. } => p.learn(how, c.promised())?
+        .Fitting { to, .. } => {
+            p.seen = 0
+            let row = std.mem.take(mut p.row)
+            p.put(program.vars, to, row.try_pop() ?? .Null)?
+        }
+        .Reading => ()
+        .Undoing { error, savepoint, cost, start, state, message } => {
+            c.drop_savepoint(s, savepoint, cost)
+            p.put(program.vars, plpgsql.Place { var: state, field: .None }, .Text(error.code.clone()))?
+            p.put(program.vars, plpgsql.Place { var: message, field: .None }, .Text(error.message.clone()))?
+            p.enter(.Caught { error })
+            p.go_to(start)
+        }
+        .Piece { purpose, .. } => c.use_result(s, mut p, program, purpose, tag, outputs, gives_rows)?
+        .Text { ast, i, text, known, params, purpose } => {
+            p.inner.clear()
+            if i + 1 < ast.statements.len() {
+                p.seen = 0
+                p.row.clear()
+                return c.run_text(s, mut p, program, ast, i + 1, text, known, params, purpose)?
+            }
+            c.use_result(s, mut p, program, purpose, tag, outputs, gives_rows)?
+        }
+        .No => ()
+    }
+    p.inner.clear()
+    p.pay(s)?
+}
+
+/// How many rows a statement says that it was about, if it's one that counts them.
+priv fn counted(tag: str) -> Option<i64> {
+    let words = tag.split(" ")
+    match words[0] {
+        "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY" => (try std.text.parse_i64(words[words.len() - 1])).ok()
+        _ => .None
+    }
+}
+
+/// `INSERT` of `INSERT 0 5`.
+priv fn without_count(tag: str) -> str {
+    let words: Vec<str> = []
+    for w in tag.split(" ") {
+        let n: Option<i64> = try std.text.parse_i64(w)
+        if n is .None { words.push(w.clone()) }
+    }
+    std.text.join(words, " ")
+}
+
+priv fn Client.use_result(mut c: Client, s: store.Store, mut p: Play, program: plpgsql.Program, purpose: Purpose, tag: str, outputs: [Output], gives_rows: bool) fails { expr.Error } {
+    let count = counted(tag)
+    match purpose {
+        .Value => {
+            if p.seen > 1 { fail refused("21000", "query returned more than one row") }
+            if outputs.len != 1 { fail refused("42601", "query returned ${outputs.len} columns") }
+            p.got.push(Got { value: if p.row.is_empty() { .Null } else { p.row[0].clone() }, of: outputs[0].declared().declared() })
+            p.row.clear()
+            p.seen = 0
+            return
+        }
+        .Loop => {
+            if !gives_rows { fail refused("42P11", "cannot open ${without_count(tag)} query as cursor") }
+            if std.mem.take(mut c.put_by) is .Some(a) { p.enter(.Rows(RowsLoop.over(.Some(a), [], outputs))) } else if p.row_stand() {
+                if p.pop_rows() is .Some(r) { p.enter(.Rows(RowsLoop { outputs: outputs.to_vec(), ..r })) }
+            } else { p.enter(.Rows(RowsLoop.over(.None, [], outputs))) }
+            p.go_on()
+            return
+        }
+        .Statement { selects } => if gives_rows { fail no_destination(selects) }
+        .Into => {
+            let (into, is_strict): ([plpgsql.Place], bool) = match program.steps[p.at].does {
+                .Run { into, is_strict, .. } | .Execute { into, is_strict, .. } => (into, is_strict)
+                _ => return
+            }
+            if !gives_rows { fail refused("42601", "INTO used with a command that cannot return data") }
+            if p.seen == 0 && is_strict { fail refused("P0002", "query returned no rows") }
+            // Nobody knows which of the rows that were changed is meant.
+            if p.seen > 1 && (is_strict || !tag.starts_with("SELECT")) { fail expr.Error { hint: if program.steps[p.at].does is .Execute { .. } { "" } else { "Make sure the query returns a single row, or use LIMIT 1." }, ..refused("P0003", "query returned more than one row") } }
+            let row = std.mem.take(mut p.row)
+            p.take_row(program.vars, into, outputs, if p.seen == 0 { .None } else { .Some(row) })
+        }
+        .Discard | .Dynamic => ()
+    }
+    p.row_count = count ?? 0
+    if count is .Some(n) && !(program.steps[p.at].does is .Execute { .. }) { p.set_found(n > 0) }
+    p.go_on()
+}
+
+// ---- loops over rows ----
+
+/// Lets the innermost loop's query go on.
+priv fn Client.read_rows(mut c: Client, s: store.Store, mut p: Play, move a: Aside) {
+    let last = c.stmt
+    c.start_for(p, last)
+    c.session.env.enums = p.env.enums.clone()
+    c.session.env.domains = p.env.domains.clone()
+    c.take_back(s, a)
+    c.doing = .Run
+    p.batch.take_at_most(.Some(FETCHED))
+    p.busy = .Reading
+}
+
+/// The query gave some, and waits again.
+priv fn Client.stop_reading(mut c: Client, s: store.Store, mut p: Play) {
+    let .Some(r) = p.pop_rows() else { return }
+    let old = std.mem.replace(mut r.rows, std.mem.replace(mut p.batch, Batch.new()))
+    old.clear(s)
+    r.at = 0
+    r.weight = r.rows.weight()
+    if c.doing is .Run {
+        r.aside = .Some(c.put_away())
+        c.finish_with("SELECT 0")
+    }
+    p.enter(.Rows(r))
+}
+
+/// The next value of the innermost loop, or on to where it ends.
+priv fn Client.next_value(mut c: Client, s: store.Store, mut p: Play, vars: [plpgsql.Variable], into: [plpgsql.Place], end: u64) fails { expr.Error, store.Stop } {
+    let .Some(f) = p.pop() else { return p.go_to(end) }
+    match move f {
+        .Count { next, until, by, is_down, looped } => {
+            if if is_down { next < until } else { next > until } {
+                p.enter(.Count { next, until, by, is_down, looped })
+                return p.go_to(end)
+            }
+            p.enter(.Count { next: if is_down { next - by } else { next + by }, until, by, is_down, looped: true })
+            p.put(vars, into[0], .Int4(next.to_i32()))?
+            p.go_on()
+        }
+        .Each { list, at, slice, looped } => {
+            let (value, of, step) = piece_of(list, at, slice)?
+            let is_over = at >= list.len()
+            p.enter(.Each { list, at: if is_over { at } else { at + step }, slice, looped: looped || !is_over })
+            if is_over { return p.go_to(end) }
+            p.due.push(Due { to: into[0].clone(), value, of })
+            p.go_on()
+        }
+        .Rows(r) => {
+            let went: Result<Option<u64>, expr.Error> = try { .Ok(r.find_next(s)?) } catch {
+                e: expr.Error => .Err(e)
+                stop => {
+                    p.enter(.Rows(r))
+                    fail stop
+                }
+            }
+            let row: Option<Vec<types.Value>> = if went is .Ok(.Some(i)) { .Some(r.rows.row(i).to_vec()) } else { .None }
+            let outputs = r.outputs.clone()
+            let first = !r.looped
+            if row is .None && went is .Ok(_) && std.mem.take(mut r.aside) is .Some(a) {
+                p.enter(.Rows(r))
+                return c.read_rows(s, mut p, a)
+            }
+            if row is .Some(_) { r.looped = true }
+            p.enter(.Rows(r))
+            if went is .Err(e) { fail e.clone() }
+            if row is .Some(all) {
+                p.borrow(s, weigh(all))?
+                p.take_row(vars, into, outputs, .Some(all))
+                return p.go_on()
+            }
+            if first { p.take_row(vars, into, outputs, .None) }
+            p.go_to(end)
+        }
+        other => {
+            p.enter(other)
+            p.go_to(end)
+        }
+    }
+}
+
+/// The place in `rows` of the next row, if one is there without asking the query.
+priv fn RowsLoop.find_next(mut r: RowsLoop, s: store.Store) -> Option<u64> fails { expr.Error, store.Stop } {
+    if r.at < r.rows.rows {
+        r.at += 1
+        return .Some(r.at - 1)
+    }
+    if r.stand.is_empty() || r.given >= r.stand[0].rack.count { return .None }
+    r.stand[0].seek(s, r.given + 1)?
+    r.rows.clear(s)
+    r.stand[0].give(s, mut r.rows)?
+    r.given += 1
+    r.at = 1
+    .Some(0)
+}
+
+/// What a FOREACH gives at `at`, its type, and how many elements that are.
+priv fn piece_of(list: types.Array, at: u64, slice: u64) -> (types.Value, types.Type, u64) fails { expr.Error } {
+    if at >= list.len() { return (.Null, .Text, 0) }
+    if slice == 0 { return (list.get(at), list.item_type(), 1) }
+    let dims = list.dims()
+    let kept = dims[dims.len() - slice..].to_vec()
+    let count: u64 = 1
+    for d in kept { count *= d.len.to_u64() }
+    let m = types.Items.new(list.of())
+    for i in at..at + count { m.push_from(list, i) catch { e => fail expr.value_error(e) } }
+    (.Array((move m).finish(kept)), list.of(), count)
+}
+
+// ---- steps ----
+
+/// The piece that the step needs next, before it can be done.
+priv fn next_piece(x: plpgsql.Does, got: [Got]) -> Option<u32> {
+    let wanted: Vec<u32> = match x {
+        .Assign { at, from, .. } => {
+            let all = at.clone()
+            all.push(from)
+            all
+        }
+        .Keep { from, .. } => [from]
+        .Unless { cond, .. } => [cond]
+        .Count { from, until, by, .. } => if by is .Some(step) { [from, until, step] } else { [from, until] }
+        .RowsOf { text, using } | .Execute { text, using, .. } => {
+            let all: Vec<u32> = [text]
+            for u in using { all.push(u) }
+            all
+        }
+        .Each { list, .. } => [list]
+        .Raise(r) => {
+            let all = r.args.clone()
+            for (_, value) in r.options { all.push(value) }
+            all
+        }
+        .Assert { cond, message } => {
+            let all: Vec<u32> = [cond]
+            if message is .Some(m) && got.len > 0 && !(got[0].value is .Bool(true)) { all.push(m) }
+            all
+        }
+        _ => []
+    }
+    if got.len < wanted.len() { .Some(wanted[got.len]) } else { .None }
+}
+
+priv fn Client.take_step(mut c: Client, s: store.Store, mut p: Play, program: plpgsql.Program) -> Went fails { expr.Error } {
+    try { c.do_step(s, mut p, program)? } catch {
+        e: expr.Error => fail e
+        stop => .Reply { reply: .Stopped { stop } }
+    }
+}
+
+priv fn Client.do_step(mut c: Client, s: store.Store, mut p: Play, program: plpgsql.Program) -> Went fails { expr.Error, store.Stop } {
+    if p.due.try_pop() is .Some(x) {
+        c.place(s, mut p, program.vars, x)?
+        return .On
+    }
+    if p.slots.len() < program.vars.len() {
+        let v = program.vars[p.slots.len()]
+        if !p.settle_type(v)? { c.ask_type(s, mut p, v, .None)? }
+        return .On
+    }
+    let step = program.steps[p.at]
+    p.now = p.at
+    p.line = step.line
+    if next_piece(step.does, p.got) is .Some(i) {
+        c.run_piece(s, mut p, program, i.to_u64(), .Value)?
+        return .On
+    }
+    match step.does {
+        .Clear { var } => {
+            let slot = var.to_u64()
+            p.clear_slot(program.vars, slot)
+            if p.slots[slot].record is .None { p.due.push(Due { to: plpgsql.Place { var, field: .None }, value: .Null, of: .Text }) }
+            p.go_on()
+        }
+        .Assign { to, at, .. } => {
+            p.assign(program.vars, to, at.len())?
+            p.go_on()
+        }
+        .Keep { var, .. } => {
+            let slot = var.to_u64()
+            p.slots[slot].of = simple_type(p.got[0].of)
+            let v = p.got[0].value.clone()
+            p.put(program.vars, plpgsql.Place { var, field: .None }, v)?
+            p.go_on()
+        }
+        .Unless { to, .. } => if p.truth(0)? { p.go_on() } else { p.go_to(to.to_u64()) }
+        .Jump { to } => p.go_to(to.to_u64())
+        .Count { is_down, .. } => {
+            let from = p.whole(0, "lower bound of FOR loop cannot be null")?
+            let until = p.whole(1, "upper bound of FOR loop cannot be null")?
+            let by = if p.got.len() > 2 { p.whole(2, "BY value of FOR loop cannot be null")? } else { 1 }
+            if by <= 0 { fail refused("22023", "BY value of FOR loop must be greater than zero") }
+            p.enter(.Count { next: from, until, by, is_down, looped: false })
+            p.go_on()
+        }
+        .Rows { query } => c.run_piece(s, mut p, program, query.to_u64(), .Loop)?
+        .RowsOf { .. } => c.execute_text(s, mut p, program, .Loop)?
+        .Each { slice, .. } => p.begin_each(program, slice.to_u64())?
+        .Next { into, end } => c.next_value(s, mut p, program.vars, into, end.to_u64())?
+        .Trap { handlers, .. } => {
+            if handlers.is_empty() { p.enter(.Plain) } else {
+                let i = c.savepoints.len()
+                let .Some(cost) = c.set_savepoint(s, "") else { fail expr.out_of_memory() }
+                p.enter(.Trap { step: p.at, savepoint: i, cost })
+            }
+            p.go_on()
+        }
+        .Leave { count } => {
+            for _ in 0..count {
+                let .Some(f) = p.pop() else { break }
+                match f {
+                    .Count { looped, .. } | .Each { looped, .. } => p.set_found(looped)
+                    .Rows(r) => p.set_found(r.looped)
+                    _ => ()
+                }
+                c.leave_frame(s, f)
+            }
+            p.go_on()
+        }
+        .Perform { query } => c.run_piece(s, mut p, program, query.to_u64(), .Discard)?
+        .Run { query, into, .. } => {
+            let i = query.to_u64()
+            let purpose: Purpose = if into.is_empty() {
+                let ast: view sql.Ast = program.pieces[i].ast
+                .Statement { selects: ast.stmt(ast.statements[0].stmt) is .Select { .. } }
+            } else { .Into }
+            c.run_piece(s, mut p, program, i, purpose)?
+        }
+        .Execute { into, .. } => c.execute_text(s, mut p, program, if into.is_empty() { .Dynamic } else { .Into })?
+        .Raise(r) => return c.raise(s, mut p, program, r)?
+        .Assert { .. } => {
+            if !p.truth(0)? { fail refused("P0004", if p.got.len() > 1 && !p.got[1].value.is_null() { p.got[1].value.to_text(p.env) } else { "assertion failed" }) }
+            p.go_on()
+        }
+        .Tell { is_stacked, items } => {
+            p.tell_about(program, is_stacked, items)?
+            p.go_on()
+        }
+        .NoCase => fail expr.Error { hint: "CASE statement is missing ELSE part.", ..refused("20000", "case not found") }
+        .End => return .Over
+    }
+    p.pay(s)?
+    .On
+}
+
+/// Brings a value to where it belongs, as one of the type that's there.
+priv fn Client.place(mut c: Client, s: store.Store, mut p: Play, vars: [plpgsql.Variable], move x: Due) fails { expr.Error } {
+    let t = p.type_at(vars, x.to)?
+    p.borrow(s, x.value.weight())?
+    if t.of.is_named() && x.of != t.of && !x.value.is_null() {
+        let ast = c.ask(s, mut p, "SELECT $$1::${t.of.name()}", x.of, x.value)?
+        p.busy = .Fitting { ast, to: x.to }
+        return
+    }
+    let fits = fitted(x.value, x.of, expr.TypeOf { of: t.of, typmod: t.typmod }, p.env)?
+    if t.domain != 0 && t.declared() != x.of {
+        let ast = c.ask(s, mut p, "SELECT $$1::${p.full_name(t)}", t.of, fits)?
+        p.busy = .Fitting { ast, to: x.to }
+        return
+    }
+    p.put(vars, x.to, fits)?
+}
+
+/// Runs what EXECUTE was given.
+priv fn Client.execute_text(mut c: Client, s: store.Store, mut p: Play, program: plpgsql.Program, purpose: Purpose) fails { expr.Error } {
+    if p.got[0].value.is_null() { fail refused("22004", "query string argument of EXECUTE is null") }
+    let text = p.got[0].value.to_text(p.env)
+    let ast = p.read(s, text)?
+    let n = ast.statements.len()
+    if purpose is .Loop && n != 1 { fail refused("42P11", if n == 0 { "cannot open an empty query as cursor" } else { "cannot open multi-query plan as cursor" }) }
+    if n == 0 {
+        if purpose is .Into { fail refused("42601", "INTO used with a command that cannot return data") }
+        p.row_count = 0
+        return p.go_on()
+    }
+    let known: Vec<Option<types.Type>> = []
+    let params: Vec<types.Value> = []
+    let weight: u64 = 0
+    for i in 1..p.got.len() { weight += p.got[i].value.weight() }
+    p.borrow(s, 2 * weight)?
+    for i in 1..p.got.len() {
+        known.push(.Some(p.got[i].of))
+        params.push(p.got[i].value.clone())
+    }
+    c.run_text(s, mut p, program, ast, 0, text, known, params, purpose)?
+}
+
+/// RAISE.
+priv fn Client.raise(mut c: Client, s: store.Store, mut p: Play, program: plpgsql.Program, r: plpgsql.Raise) -> Went fails { expr.Error } {
+    if r.is_bare() {
+        p.repeats = true
+        fail p.caught() ?? refused("0Z002", "RAISE without parameters cannot be used outside an exception handler")
+    }
+    let e = refused("", "")
+    let weight: u64 = if r.message is .Some(text) { text.len() } else { 0 }
+    for x in p.got { weight += x.value.weight() }
+    p.borrow(s, 2 * weight)?
+    if r.message is .Some(text) { e.message = message_of(text, p.got[..r.args.len()], p.env) }
+    let is_error = r.level is .Exception
+    if r.code is .Some(code) { e.code = code.clone() }
+    let about = expr.About {}
+    for k in 0..r.options.len() {
+        let value = p.got[r.args.len() + k].value
+        if value.is_null() { fail refused("22004", "RAISE statement option cannot be null") }
+        let text = value.to_text(p.env)
+        match r.options[k].0 {
+            .Errcode => {
+                let codes: Vec<str> = if plpgsql.is_sqlstate(text) { [text.clone()] } else { plpgsql.codes_of(text) }
+                if codes.is_empty() { fail refused("42704", "unrecognized exception condition \"$text\"") }
+                e.code = codes[0].clone()
+            }
+            .Message => e.message = text
+            .Detail => e.detail = text
+            .Hint => e.hint = text
+            .Column => about.column = text
+            .Constraint => about.constraint = text
+            .Datatype => about.datatype = text
+            .Table => about.table = text
+            .Schema => about.schema = text
+        }
+    }
+    let nobody = expr.About {}
+    if about != nobody { e.about.push(about) }
+    if e.code.is_empty() { e.code = if is_error { "P0001" } else if r.level is .Warning { "01000" } else { "00000" } }
+    if e.message.is_empty() && r.message is .None { e.message = if r.condition.is_empty() { e.code.clone() } else { r.condition.clone() } }
+    if is_error { fail e }
+    let level: catalog.Loudness = match r.level { .Debug => .Debug, .Log => .Log, .Info => .Info, .Warning => .Warning, _ => .Notice }
+    if c.hears(level) {
+        let expr.Error { code, message, detail, hint, .. } = e
+        c.notices.push(catalog.Notice { level, code, message, detail, hint, context: p.place(program) })
+        p.count_notices(s, c.notices)?
+    }
+    p.go_on()
+    // Whoever waits for a long block wants to know now.
+    .Reply { reply: .Stopped { stop: .Again } }
+}

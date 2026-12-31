@@ -554,7 +554,7 @@ priv fn check_answer(x: Answer, asked: str, seed: u64) needs { std.test.Asserts 
 
 /// Which story to play.
 @derive(Copy)
-priv enum Play { Random { odds: Odds }, Refusals, Cancels, Naps, Onlookers, Queue, GivesBack, Chances, Choices, Unsupported, Garbage { seed: u64 }, SlowClient, Turns, Crowd, FullHouse, Leaver, Heirs, Hears, Portals, Promises, NamesGiven, Lookalikes, Fetches { seed: u64 }, Origins, Copies, Limits, Vanishing, Stops, Sorts, Fresh, Ends, Rules, Passwords, Habits, Public, Heavy { mb: u64 }, Enough, Burdens { seed: u64, mb: u64 }, LongRows, Starved, FailedPortals, Remains }
+priv enum Play { Random { odds: Odds }, Refusals, Cancels, Naps, Onlookers, Queue, GivesBack, Chances, Choices, Unsupported, Garbage { seed: u64 }, SlowClient, Turns, Crowd, FullHouse, Leaver, Heirs, Hears, Portals, Promises, NamesGiven, Lookalikes, Fetches { seed: u64 }, Origins, Copies, Limits, Vanishing, Stops, Sorts, Fresh, Ends, Rules, Passwords, Habits, Public, Heavy { mb: u64 }, Enough, Burdens { seed: u64, mb: u64 }, LongRows, Starved, FailedPortals, Remains, Blocks }
 
 @derive(Copy)
 priv struct Odds { faults: std.sim.NetFaults, cancels: bool, leaves: bool }
@@ -746,6 +746,7 @@ priv fn run_town(f: Front, move helpers: Option<session.Helpers>, seed: u64, pla
         .Starved => starved(f, mut t)?
         .FailedPortals => after_failed_portals(f, mut t)?
         .Remains => remains(f, mut t)?
+        .Blocks => blocks(f, mut t)?
         .Copies => {
             stock_answers(f, mut t)?
             copies(f, mut t)?
@@ -1285,6 +1286,92 @@ priv fn chances(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.
     std.test.assert_eq("cancelled", t.answer(f, mut two[0], "")?.codes == ["57014"], true)
     std.test.assert_eq("and goes on", t.answer(f, mut two[0], "select uuid_extract_version(uuidv7())")?.rows == ["7"], true)
     for c in two { hang_up(c.fd) }
+}
+
+/// Blocks of PL/pgSQL that go on for ever, go too deep or want too much, on one loop with someone who only asks something small.
+priv fn blocks(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    fill(f, mut t)?
+    let (a, b) = (visitor(mut t, f, 0, ME)?, visitor(mut t, f, 0, ME)?)
+    while a.process >> 25 != b.process >> 25 {
+        let next = visitor(mut t, f, 0, ME)?
+        hang_up(b.fd)
+        b = next
+    }
+    let warm = t.answer(f, mut a, "do $$$$ declare i int := 0; begin for i in 1..10 loop perform i; end loop; end $$$$")?
+    std.test.assert_eq("a small one: ${warm.codes}", warm.tags, ["DO"])
+    let used = f.house.store.memory_used()
+    let endless: Vec<str> = [
+        "loop null; end loop;",
+        "loop i := i + 1; end loop;",
+        "loop perform count(*) from t; end loop;",
+        "while true loop begin perform 1 / 0; exception when others then i := i + 1; end; end loop;",
+        "loop execute 'select 1'; end loop;",
+        "for r in select * from generate_series(1, 1000000000) loop null; end loop;",
+        "perform count(*) from generate_series(1, 1000000000);",
+        "loop begin loop null; end loop; exception when division_by_zero then null; end; end loop;",
+        "loop update t set b = b where a = 3; end loop;",
+    ]
+    for body in endless {
+        for how in ["cancelled", "stopped", "caught"] {
+            if how == "stopped" { assert t.answer(f, mut a, "set statement_timeout = 20")?.codes.is_empty() }
+            // Postgres's OTHERS doesn't take a cancel, but its own name does.
+            let caught = if how == "caught" { "begin $body exception when query_canceled then raise notice 'had enough'; end;" } else { body.clone() }
+            a.ask("do $$$$ declare i int := 0; r record; begin $caught end $$$$")
+            t.pass(f, mut a, 100)?
+            std.test.assert_eq("$body: someone else's turn", t.answer(f, mut b, "select b from t where a = 1")?.codes.is_empty(), true)
+            assert a.waits
+            if how != "stopped" { ask_to_cancel(a, true) }
+            let x = t.answer(f, mut a, "")?
+            std.test.assert_eq("$body $how: ${x.codes} ${x.tags}", if how == "caught" { x.tags == ["DO"] } else { x.codes == ["57014"] }, true)
+            assert x.status == 'I' && t.answer(f, mut a, "reset statement_timeout")?.codes.is_empty()
+        }
+    }
+    // What a stopped block did is undone, and its locks are gone.
+    a.ask("do $$$$ begin update t set b = 77 where a = 1; loop null; end loop; end $$$$")
+    t.pass(f, mut a, 100)?
+    ask_to_cancel(a, true)
+    assert t.answer(f, mut a, "")?.codes == ["57014"]
+    assert t.answer(f, mut b, "select count(*) from t where b = 77; update t set b = b where a = 1")?.rows == ["0"]
+    // One that waits for a row of someone else's, and goes on.
+    assert t.answer(f, mut b, "begin; update t set b = 5 where a = 1")?.status == 'T'
+    a.ask("do $$$$ begin update t set b = b + 1 where a = 1; if found then raise notice 'mine'; end if; end $$$$")
+    t.pass(f, mut a, 300)?
+    assert a.waits && t.answer(f, mut b, "commit")?.status == 'I'
+    assert t.answer(f, mut a, "")?.tags == ["DO"]
+    assert t.answer(f, mut b, "select b from t where a = 1")?.rows == ["6"]
+
+    // Too deep, through EXECUTE and through a prepared statement.
+    let deep = "do $$$$ declare s text := 'do ' || quote_literal('declare s text; begin select b into s from said; execute s; end'); begin create table said (b text); insert into said values (s); execute s; end $$$$"
+    let x = t.answer(f, mut a, deep)?
+    // The memory here may not last that long.
+    std.test.assert_eq("too deep: ${x.codes}", x.codes == ["54001"] || x.codes == ["53200"], true)
+    let y = t.answer(f, mut a, "select 1; select to_regclass('said') is null")?
+    std.test.assert_eq("and goes on", y.rows, ["1", "t"])
+
+    // Too big, in every place where a block keeps something.
+    let big: Vec<str> = [
+        "s := 'x'; loop s := s || s; end loop;",
+        "s := repeat('x', 1000000); loop s := s || repeat('y', 1000000); end loop;",
+        "s := 'x'; loop s := s || s; raise notice '%', length(s); end loop;",
+        "loop all_of[coalesce(array_length(all_of, 1), 0) + 1] := repeat('x', 1000000); end loop;",
+        "s := repeat('x', 1000000); loop execute 'select ' || quote_literal(s) into s; s := s || s; end loop;",
+        "s := repeat('x', 1000000); loop s := s || s; select s as a, s as b into r; end loop;",
+        "s := repeat('x', 1000000); loop s := s || s; begin raise exception '%', s; exception when raise_exception then null; end; end loop;",
+    ]
+    for body in big {
+        let x = t.answer(f, mut a, "do $$$$ declare s text; r record; all_of text[]; begin $body end $$$$")?
+        std.test.assert_eq("$body: ${x.codes}", x.codes == ["53200"] || x.codes == ["54000"], true)
+        std.test.assert_eq("$body: and goes on", t.answer(f, mut b, "select 1")?.rows, ["1"])
+    }
+    // Whoever leaves in the middle leaves nothing behind.
+    a.ask("do $$$$ declare s text := repeat('x', 100000); r record; begin update t set b = 1 where a = 2; for r in select * from generate_series(1, 1000000000) loop begin perform 1; exception when others then null; end; end loop; end $$$$")
+    t.pass(f, mut a, 200)?
+    hang_up(a.fd)
+    assert t.answer(f, mut b, "update t set b = b where a = 2")?.tags == ["UPDATE 1"]
+    t.pass(f, mut b, 200)?
+    let left = f.house.store.memory_used()
+    std.test.assert_eq("$left of $used is still held", left <= used + 65536, true)
+    hang_up(b.fd)
 }
 
 /// A type that one client makes and others use, in every way there is to ask.
@@ -4372,6 +4459,10 @@ test "a query that can't be read may follow a portal that failed" {
 
 test "whatever a statement or a client leaves behind, the next one is answered" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Remains)? }
+}
+
+test "blocks that don't end, go too deep or want too much hold nobody up" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Blocks)? }
 }
 
 test "a statement that gets no memory is refused at any point, and the session goes on" {

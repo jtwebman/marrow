@@ -86,8 +86,10 @@ This is what's on `main`. The installers bring 0.2.0, which has all of it but wh
 
 ### New since 0.2.0
 
-On `main`, and in the next release. We're finishing the features first and test them all together after that, so expect rough edges.
+These features are on `main`. Development builds can change their file layout between commits. Use fresh test databases when switching between incompatible builds.
 
+- **[PL/pgSQL `DO` blocks](docs/plpgsql.md)** run anonymous blocks with variables, loops, dynamic SQL and exception handlers. Each block with a handler gets its own savepoint.
+- **[Named databases](docs/library.md#named-databases-in-a-directory)** in the shell and library have separate data files and write-ahead logs under one directory.
 - **[TLS](docs/server.md#tls)** from a certificate that you give it. Other computers must then use it. It's Blood's own and nobody independent has checked it. `psql`, psycopg, node-postgres and Npgsql connect with `verify-full`. Only TLS 1.3 so far, which leaves out Npgsql on Macs and older Windows.
 - **[`EXPLAIN`](docs/explain.md)** shows how a query runs, as text or JSON, without costs and without `ANALYZE`.
 - **[`pg_stat_activity`](docs/activity.md)** shows who is connected, what they're doing and what they wait for.
@@ -97,7 +99,7 @@ On `main`, and in the next release. We're finishing the features first and test 
 
 ### Not yet
 
-Triggers, functions of your own and `DO`, materialized views, extensions, serializable transactions, composite types and ranges, `CREATE DATABASE`, `CREATE TABLE .. AS`, `EXPLAIN ANALYZE`, `IGNORE NULLS` in window functions, and some of what tools ask the system tables. You get a clear error for those, never a wrong answer. **It's also slower than Postgres** ([how much](#how-fast-is-it)). [The backlog](BACKLOG.md) has the order they're coming in.
+Triggers, functions of your own, materialized views, additional extensions, serializable transactions, composite types and ranges, `CREATE DATABASE`, `CREATE TABLE .. AS`, `EXPLAIN ANALYZE`, `IGNORE NULLS` in window functions, and some of what tools ask the system tables. **It's also slower than Postgres** ([how much](#how-fast-is-it)). [The backlog](BACKLOG.md) has the order they're coming in.
 
 ## How fast is it?
 
@@ -143,9 +145,9 @@ It isn't a port of Postgres or SQLite, and it uses its own file format. Tables a
 
 ## What's next
 
-All the features first, then a long round of testing, then the next release:
+Work in progress includes
 
-1. **Begun:** TLS 1.2, so that Npgsql on Macs and older Windows can use TLS too, `DO` for Entity Framework Core's migrations, and composite types
+1. **Begun** TLS 1.2, composite types, Entity Framework Core migration checks and multiple databases in one server
 2. **Functions of your own and triggers** in PL/pgSQL, ranges, and serializable transactions
 3. **Search** that's built in, by words and by meaning
 4. **Tables made for time series,** databases in memory, and `marrow lint`
@@ -162,6 +164,7 @@ All the features first, then a long round of testing, then the next release:
 - **[`pg_stat_activity`](docs/activity.md):** who is connected, what they're doing and what they wait for
 - **[`LISTEN` and `NOTIFY`](docs/notify.md)**
 - **[Cursors](docs/cursors.md)**
+- **[PL/pgSQL](docs/plpgsql.md)**
 - **[The server](docs/server.md):** what it can do, and how it works
 - **[The library and the shell](docs/library.md):** how to use them
 - **[Measurements](docs/speed.md):** what we've timed so far, against stock Postgres

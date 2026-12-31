@@ -4,7 +4,7 @@ Small apps made with the libraries people use, run against stock Postgres 19 and
 
 ## What works
 
-Tested on 2026-12-30 with Marrow 0.2.0 (`a49a6122`). Diesel, Prisma and sqlx were tested again later that day on `main`. The branch for 0.2.1 (`4e639a1e`) gave the same as 0.2.0 before its release. A step counts when the program printed the same with both servers. Steps that read the tables, such as `prisma db pull`, print all that they read.
+Tested on 2026-12-30 with Marrow 0.2.0 (`a49a6122`). Diesel, Prisma and sqlx were tested again later that day on `main`. A step counts when the program printed the same with both servers. Steps that read the tables, such as `prisma db pull`, print all that they read.
 
 | | version | steps the same | what fails |
 |---|---|---|---|
@@ -30,7 +30,7 @@ The 23 steps that fail have five causes: `DO` and functions in PL/pgSQL (12 step
 
 ## What doesn't, and what to do instead
 
-- **Entity Framework Core: `dotnet ef database update` and `Migrate()` fail,** because they send a block of PL/pgSQL (`DO`) first. It works without migrations: `EnsureCreated()` makes the tables in the empty database that Marrow starts with, and `dotnet ef dbcontext scaffold` writes classes for tables that are there. With tables from `EnsureCreated()`, the 30 other steps of the app give the same as Postgres, enums too. `EnsureCreated()` doesn't change tables that are there. `EnsureDeleted()` fails too, since there's no `DROP DATABASE`.
+- **Entity Framework Core on 0.2.0** stops at a PL/pgSQL `DO` block in `dotnet ef database update` and `Migrate()`. Development builds now support [anonymous blocks](plpgsql.md). The driver results above predate this change. On 0.2.0, `EnsureCreated()` makes the tables in an empty database and `dotnet ef dbcontext scaffold` writes classes for existing tables. With tables from `EnsureCreated()`, the 30 other steps of the app give the same as Postgres, enums too. `EnsureCreated()` doesn't change existing tables. `EnsureDeleted()` requires `DROP DATABASE`.
 - **sqlx with Marrow 0.2: `query!` and its relatives can't check queries against Marrow,** and `cargo sqlx prepare` and `describe` fail, because they need `EXPLAIN` of a prepared statement. On `main` they work. Queries without the macros work: `query`, `query_as` with a struct, `query_scalar`. The macros work too if a Postgres server checks them: make the tables there, run `cargo sqlx prepare` against it, build with `SQLX_OFFLINE=true`, and run the program against Marrow.
 - **Prisma: `prisma migrate dev` needs a second Marrow.** It tries migrations in a database of their own, the shadow database, which it can't make by itself because a Marrow server has only one. Start one more server for it, with a file that holds nothing else, since Prisma empties it each time:
 

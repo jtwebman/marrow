@@ -17,6 +17,7 @@ import alter_scripts
 import ask_scripts
 import box_scripts
 import change_scripts
+import block_scripts
 import conflict_scripts
 import cursor_scripts
 import foreign_scripts
@@ -652,6 +653,7 @@ KINDS = {
     "rules": (rule_scripts, 2),
     "prepared": (prepared_scripts, 2),
     "cursors": (cursor_scripts, 2),
+    "blocks": (block_scripts, 3),
     "composite": (composite_scripts, 2),
     "whole": (whole_scripts, 2),
     "views": (view_scripts, 3),

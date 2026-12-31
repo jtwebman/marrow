@@ -1,0 +1,613 @@
+/// A block of PL/pgSQL that runs: its variables, its loops, and where it is.
+///
+/// It runs on the client that asked for it, which runs each statement of SQL in it as if the client had sent that. Between
+/// any two steps, and wherever such a statement stops, others can have their turn.
+namespace run
+
+struct Play {
+    /// The program, unless a step of it is being worked on.
+    program: Vec<plpgsql.Program>
+    /// The step that comes next or runs, and the line of the last that began.
+    at: u64
+    now: u64
+    line: u32
+    slots: Vec<Slot>
+    frames: Vec<Frame>
+    /// What the client does for it, and the prepared statement that this runs.
+    busy: Busy
+    inner: Vec<sql.Ast>
+    /// What was worked out for the running step so far.
+    got: Vec<Got>
+    /// Values on their way to where they belong, the next one last.
+    due: Vec<Due>
+    /// The rows of what runs for it: how many came, the first, and how many of `batch` are put into a stand.
+    batch: Batch
+    seen: u64
+    row: Vec<types.Value>
+    stowed: u64
+    ready: Vec<Ready>
+    /// The users' types of its values.
+    env: types.Env
+    row_count: i64
+    /// An error that's told once more as it was.
+    repeats: bool
+    outer: Outer
+    /// Stands in for the statement where there's none.
+    blank: sql.Ast
+    /// The memory it has: what the program takes, its values, what the running step needs, and notices nobody took yet.
+    paid: u64
+    fixed: u64
+    held: u64
+    lent: u64
+    told: u64
+    noted: u64
+}
+
+/// How the client was before it began.
+struct Outer { savepoints: u64, more: bool, holds: bool, in_batch: bool, until: u64 }
+
+/// A variable, and the type that it has.
+struct Slot { of: expr.TypeOf, value: types.Value, record: Option<Fields> }
+
+/// What a record has.
+struct Fields { names: Vec<str>, of: Vec<expr.TypeOf>, values: Vec<types.Value>, is_set: bool }
+
+struct Got { value: types.Value, of: types.Type }
+
+struct Due { to: plpgsql.Place, value: types.Value, of: types.Type }
+
+/// A piece that ran before: its plan, the names that it knows, and the types that they had.
+struct Ready { plan: Option<Planned>, names: Vec<expr.Variable>, known: Vec<Option<types.Type>>, missing: Vec<bool> }
+
+/// A loop, block or handler that it's in.
+enum Frame {
+    Plain
+    Count { next: i64, until: i64, by: i64, is_down: bool, looped: bool }
+    Rows(RowsLoop)
+    /// `slice` of its elements at a time, or one by one if it's 0.
+    Each { list: types.Array, at: u64, slice: u64, looped: bool }
+    /// A block that catches errors, the step that says which, and the savepoint to go back to.
+    Trap { step: u64, savepoint: u64, cost: u64 }
+    /// A handler, and what it was called for.
+    Caught { error: expr.Error }
+}
+
+/// A loop over the rows of a query, which waits while its body runs. What can't stop halfway ran to its end, and its rows
+/// are in `stand`.
+struct RowsLoop {
+    aside: Option<Aside>
+    stand: Vec<Stand>
+    /// Of those in `stand`, how many it gave.
+    given: u64
+    rows: Batch
+    at: u64
+    weight: u64
+    outputs: Vec<Output>
+    looped: bool
+}
+
+/// What a query is run for.
+@derive(Copy, Eq)
+enum Purpose { Value, Into, Discard, Statement { selects: bool }, Loop, Dynamic }
+
+enum Busy {
+    No
+    /// Finds out the type of the next variable.
+    Learning { ast: sql.Ast, how: Learning }
+    Piece { i: u64, purpose: Purpose }
+    /// One of the statements in a text of EXECUTE.
+    Text { ast: sql.Ast, i: u64, text: str, known: Vec<Option<types.Type>>, params: Vec<types.Value>, purpose: Purpose }
+    /// Makes a value one of a domain, or a name one of an object.
+    Fitting { ast: sql.Ast, to: plpgsql.Place }
+    /// Reads more rows for the innermost loop.
+    Reading
+    /// Goes back to where a block began, for its handler.
+    Undoing { error: expr.Error, savepoint: u64, cost: u64, start: u64, state: u32, message: u32 }
+}
+
+enum Learning {
+    /// The type is that of `$1`, or of the one column.
+    Param
+    Column { is_array: bool }
+    Row
+    /// It's no type, for that reason, but it may be a table.
+    Table { first: expr.Error }
+}
+
+fn Play.new(move program: plpgsql.Program, env: types.Env, move outer: Outer, move blank: sql.Ast) -> Play {
+    let fixed = std.mem.size_of<Play>() + program.weight + program.vars.len() * std.mem.size_of<Slot>() + program.pieces.len() * std.mem.size_of<Ready>()
+    let ready: Vec<Ready> = []
+    for _ in 0..program.pieces.len() { ready.push(Ready { plan: .None, names: [], known: [], missing: [] }) }
+    Play {
+        program: [program], at: 0, now: 0, line: 1, slots: [], frames: [], busy: .No, inner: [], got: [], due: [], batch: Batch.new(), seen: 0, row: [], stowed: 0, ready, env: env.clone(), row_count: 0
+        repeats: false, outer, blank, paid: 0, fixed, held: 0, lent: 0, told: 0, noted: 0
+    }
+}
+
+// ---- memory ----
+
+fn Fields.weight(f: Fields) -> u64 {
+    let sum: u64 = 0
+    for i in 0..f.names.len() { sum += f.names[i].len() + 24 + std.mem.size_of<expr.TypeOf>() + std.mem.size_of<types.Value>() + f.values[i].weight() }
+    sum
+}
+
+fn Slot.weight(x: Slot) -> u64 { x.value.weight() + (if x.record is .Some(f) { f.weight() } else { 0 }) }
+
+/// What a loop or block has, besides what its rows and stands pay for themselves.
+fn Frame.weight(f: Frame) -> u64 {
+    std.mem.size_of<Frame>() + match f {
+        .Each { list, .. } => list.size()
+        .Rows(r) => r.weight
+        .Caught { error } => weight_of_error(error)
+        _ => 0
+    }
+}
+
+fn weight_of_error(e: expr.Error) -> u64 { e.message.len() + e.detail.len() + e.hint.len() + e.context.len() }
+
+/// What it's made of now. `held` must always be the same.
+fn Play.weigh(p: Play) -> u64 {
+    let sum: u64 = 0
+    for x in p.slots { sum += x.weight() }
+    for x in p.frames { sum += x.weight() }
+    for x in p.ready { if x.plan is .Some(plan) { sum += plan.weight } }
+    sum
+}
+
+/// Whether the blocks that run counted all that they have. For tests.
+pub fn Client.blocks_add_up(c: Client) -> bool { !c.plays.any({ p => p.held != p.weigh() || p.paid < p.held }) }
+
+/// Pays for what it has now, in steps of a page: most values are small.
+fn Play.pay(mut p: Play, s: store.Store) fails { expr.Error } {
+    let need = (p.fixed + p.held + p.lent + p.told + 4095) & ~4095u64
+    if (need > p.paid || need + (64 << 10) < p.paid) && !pay(s, mut p.paid, need) { fail expr.out_of_memory() }
+}
+
+/// Gives back what `pay` keeps for later, because another block comes first and may need it.
+fn Play.make_do(mut p: Play, s: store.Store) { let _ = pay(s, mut p.paid, std.num.min(p.paid, (p.fixed + p.held + p.lent + p.told + 4095) & ~4095u64)) }
+
+/// Asks for what the running step needs until it's done.
+fn Play.borrow(mut p: Play, s: store.Store, bytes: u64) fails { expr.Error } {
+    p.lent += bytes
+    p.pay(s)?
+}
+
+/// Pays for the notices that nobody took yet.
+fn Play.count_notices(mut p: Play, s: store.Store, all: [catalog.Notice]) fails { expr.Error } {
+    if all.len < p.noted {
+        p.noted = 0
+        p.told = 0
+    }
+    for i in p.noted..all.len { p.told += std.mem.size_of<catalog.Notice>() + all[i].message.len() + all[i].detail.len() + all[i].hint.len() + all[i].context.len() }
+    p.noted = all.len
+    p.pay(s)?
+}
+
+fn Play.enter(mut p: Play, move f: Frame) {
+    p.held += f.weight()
+    p.frames.push(f)
+}
+
+fn Play.pop(mut p: Play) -> Option<Frame> {
+    let f = p.frames.try_pop()
+    if f is .Some(x) { p.held -= x.weight() }
+    f
+}
+
+/// Takes the innermost loop out, if it's one over rows.
+fn Play.pop_rows(mut p: Play) -> Option<RowsLoop> {
+    let .Some(f) = p.pop() else { return .None }
+    match move f {
+        .Rows(r) => .Some(move r)
+        other => {
+            p.enter(move other)
+            .None
+        }
+    }
+}
+
+fn RowsLoop.over(move aside: Option<Aside>, move stand: Vec<Stand>, outputs: [Output]) -> RowsLoop {
+    RowsLoop { aside, stand, given: 0, rows: Batch.new(), at: 0, weight: 0, outputs: outputs.to_vec(), looped: false }
+}
+
+/// Lets go of a loop, or of a block without going back.
+fn Frame.close(move f: Frame, s: store.Store) {
+    if f is .Rows(r) {
+        let RowsLoop { aside, stand, rows, .. } = r
+        if aside is .Some(a) { a.close(s) }
+        rows.clear(s)
+        for x in move stand { x.close(s) }
+    }
+}
+
+fn Play.close(mut p: Play, s: store.Store) {
+    while p.pop() is .Some(f) { f.close(s) }
+    p.batch.clear(s)
+    let _ = pay(s, mut p.paid, 0)
+}
+
+/// The step is done, and the next one comes.
+fn Play.go_to(mut p: Play, step: u64) {
+    p.at = step
+    p.got.clear()
+    p.row.clear()
+    p.seen = 0
+    p.lent = 0
+    for x in p.due { p.lent += x.value.weight() }
+}
+
+fn Play.go_on(mut p: Play) { p.go_to(p.at + 1) }
+
+// ---- types ----
+
+/// Learns the users' types that a statement met.
+fn Play.know(mut p: Play, env: types.Env) {
+    for e in env.enums {
+        let i = p.env.enums.find_index({ x => x.id == e.id })
+        if i is .Some(k) { if p.env.enums[k].stamp != e.stamp { p.env.enums[k] = e.clone() } } else { p.env.enums.push(e.clone()) }
+    }
+    for d in env.domains {
+        let i = p.env.domains.find_index({ x => x.id == d.id })
+        if i is .Some(k) { if p.env.domains[k].stamp != d.stamp { p.env.domains[k] = d.clone() } } else { p.env.domains.push(d.clone()) }
+    }
+}
+
+const PLAIN_TEXT: expr.TypeOf = expr.TypeOf { of: .Text, typmod: types.NO_TYPMOD }
+
+fn simple_type(of: types.Type) -> expr.TypeOf { expr.TypeOf { of, typmod: types.NO_TYPMOD } }
+
+fn empty_record() -> Fields { Fields { names: [], of: [], values: [], is_set: false } }
+
+/// The query that tells the type of a variable that `settle_type` doesn't know.
+fn type_query(v: plpgsql.Variable) -> (str, Learning) {
+    match v.of {
+        .Column { names, is_array } => {
+            let table = names[..names.len() - 1].to_vec()
+            ("SELECT ${sql.quoted(names[names.len() - 1])} FROM ${quoted_path(table)}", .Column { is_array })
+        }
+        .Row { names } => ("SELECT * FROM ${quoted_path(names)}", .Row)
+        .Written { name } => ("SELECT $$1::$name", .Param)
+        _ => ("", .Param)
+    }
+}
+
+/// Notes the type that `type_query` told.
+fn Play.learn(mut p: Play, how: Learning, said: Promise) fails { expr.Error } {
+    let slot = Slot { of: PLAIN_TEXT, value: .Null, record: .None }
+    match how {
+        .Param => if said.outputs.len() == 1 && said.declared.len() == 1 { slot.of = expr.declared_as(said.declared[0], said.outputs[0].typmod, p.env)? }
+        .Column { is_array } => if said.outputs.len() == 1 {
+            slot.of = said.outputs[0].declared()
+            if is_array { slot.of = array_of(slot.of)? }
+        }
+        .Row | .Table { .. } => {
+            let f = Fields { is_set: true, ..empty_record() }
+            for x in said.outputs {
+                f.names.push(x.name.clone())
+                f.of.push(x.declared())
+                f.values.push(.Null)
+            }
+            slot.record = .Some(f)
+        }
+    }
+    p.add_slot(slot)
+}
+
+fn Play.add_slot(mut p: Play, move x: Slot) {
+    p.held += x.weight()
+    p.slots.push(x)
+}
+
+fn Output.declared(x: Output) -> expr.TypeOf { expr.TypeOf { of: x.of, typmod: x.typmod, domain: x.domain } }
+
+priv fn quoted_path(names: [str]) -> str {
+    let all: Vec<str> = []
+    for x in names { all.push(sql.quoted(x)) }
+    std.text.join(all, ".")
+}
+
+/// Gives the next variable its type, if that takes no query. Says whether it did.
+fn Play.settle_type(mut p: Play, v: plpgsql.Variable) -> bool fails { expr.Error } {
+    let slot = Slot { of: simple_type(.Text), value: .Null, record: .None }
+    match v.of {
+        .Count => slot.of = simple_type(.Int4)
+        .Flag => {
+            slot.of = simple_type(.Bool)
+            slot.value = .Bool(false)
+        }
+        .Text | .Any => ()
+        .Record => slot.record = .Some(empty_record())
+        .Same { var, is_array } => {
+            slot.of = p.slots[var.to_u64()].of.clone()
+            if is_array { slot.of = array_of(slot.of)? }
+        }
+        .Written { name } => {
+            let (ast, id) = sql.parse_type(name) catch { e => fail refused(e.code.sqlstate(), e.message) }
+            match try expr.type_named(ast, id, p.env) {
+                .Ok(t) => slot.of = t.clone()
+                .Err(_) => return false
+            }
+        }
+        _ => return false
+    }
+    p.add_slot(slot)
+    true
+}
+
+fn array_of(t: expr.TypeOf) -> expr.TypeOf fails { expr.Error } {
+    // As in Postgres, `%TYPE[]` of an array is that array.
+    if t.of.is_array() { return t.clone() }
+    if t.domain != 0 { fail unsupported("arrays of the type of a variable or column with a domain", 0) }
+    let .Some(of) = t.of.array() else { fail unsupported("arrays of ${t.of.name()}", 0) }
+    expr.TypeOf { of, typmod: t.typmod }
+}
+
+// ---- values ----
+
+/// Casts a value for a variable: as if it were stored in a column, or by its text where SQL has no such cast.
+fn fitted(v: types.Value, of: types.Type, to: expr.TypeOf, env: types.Env) -> types.Value fails { expr.Error } {
+    let from = env.base_of(of)
+    if v.is_null() || from == to.of && to.typmod == types.NO_TYPMOD { return v.clone() }
+    try { if types.cast_context(from, to.of) is .Some(.Implicit | .Assignment) { v.cast(to.of, to.typmod, false, env)? } else { types.Value.parse(to.of, v.to_text(env), to.typmod, env)? } } catch { e => fail expr.value_error(e) }
+}
+
+/// The type that the place takes.
+fn Play.type_at(p: Play, vars: [plpgsql.Variable], to: plpgsql.Place) -> expr.TypeOf fails { expr.Error } {
+    let slot = to.var.to_u64()
+    let .Some(name) = to.field else {
+        if p.slots[slot].record is .Some(_) { fail unsupported("assigning a whole row in PL/pgSQL", 0) }
+        return p.slots[slot].of.clone()
+    }
+    let .Some(f) = p.slots[slot].record else { fail refused("42P01", "\"${vars[slot].name}\" is not a record variable") }
+    if !f.is_set { fail unassigned(vars[slot].name) }
+    let .Some(i) = f.place(name) else { fail no_field(vars[slot].name, name) }
+    f.of[i].clone()
+}
+
+fn Fields.place(f: Fields, name: str) -> Option<u64> {
+    for i in 0..f.names.len() { if f.names[i] == name { return .Some(i) } }
+    .None
+}
+
+fn unassigned(name: str) -> expr.Error { expr.Error { detail: "The tuple structure of a not-yet-assigned record is indeterminate.", ..refused("55000", "record \"$name\" is not assigned yet") } }
+
+fn no_field(record: str, name: str) -> expr.Error { refused("42703", "record \"$record\" has no field \"$name\"") }
+
+/// Puts a value that fits into its place.
+fn Play.put(mut p: Play, vars: [plpgsql.Variable], to: plpgsql.Place, move v: types.Value) fails { expr.Error } {
+    let slot = to.var.to_u64()
+    if vars[slot].not_null && v.is_null() { fail refused("22004", "null value cannot be assigned to variable \"${vars[slot].name}\" declared NOT NULL") }
+    let .Some(name) = to.field else {
+        p.held -= p.slots[slot].value.weight()
+        p.held += v.weight()
+        p.slots[slot].value = v
+        return
+    }
+    let .Some(f) = std.mem.take(mut p.slots[slot].record) else { return }
+    if f.place(name) is .Some(i) {
+        p.held -= f.values[i].weight()
+        p.held += v.weight()
+        f.values[i] = v
+    }
+    p.slots[slot].record = .Some(f)
+}
+
+/// Gives a variable that's a record other fields.
+fn Play.put_record(mut p: Play, slot: u64, move f: Fields) {
+    p.held -= p.slots[slot].weight()
+    p.slots[slot].record = .Some(f)
+    p.held += p.slots[slot].weight()
+}
+
+/// What a variable has when its block begins.
+fn Play.clear_slot(mut p: Play, vars: [plpgsql.Variable], slot: u64) {
+    if vars[slot].of is .Record { return p.put_record(slot, empty_record()) }
+    if p.slots[slot].record is .Some(old) {
+        let f = old.clone()
+        for i in 0..f.values.len() { f.values[i] = .Null }
+        p.put_record(slot, f)
+    }
+}
+
+/// Notes that a row's values are on their way to `into`. Without a row they're all null. What there's no value for becomes
+/// null too, and values too many are dropped, as in Postgres.
+fn Play.take_row(mut p: Play, vars: [plpgsql.Variable], into: [plpgsql.Place], outputs: [Output], row: Option<[types.Value]>) {
+    let first = into[0]
+    let slot = first.var.to_u64()
+    if first.field.is_none() && vars[slot].of is .Record {
+        let f = Fields { names: [], of: [], values: [], is_set: true }
+        for i in 0..outputs.len() {
+            f.names.push(outputs[i].name.clone())
+            f.of.push(outputs[i].declared())
+            f.values.push(if row is .Some(all) { all[i].clone() } else { .Null })
+        }
+        return p.put_record(slot, f)
+    }
+    let places: Vec<plpgsql.Place> = []
+    if first.field.is_none() && p.slots[slot].record is .Some(f) { for name in f.names { places.push(plpgsql.Place { var: first.var, field: .Some(name.clone()) }) } } else { for x in into { places.push(x.clone()) } }
+    // The last one goes first.
+    let i = places.len()
+    while i > 0 {
+        i -= 1
+        let has = row is .Some(_) && i < outputs.len()
+        let value: types.Value = if row is .Some(all) && has { all[i].clone() } else { .Null }
+        p.due.push(Due { to: places[i].clone(), value, of: if has { outputs[i].of } else { .Text } })
+    }
+}
+
+/// `FOUND` is the first variable of all.
+fn Play.set_found(mut p: Play, found: bool) { p.slots[0].value = .Bool(found) }
+
+/// A message with its values, as RAISE makes it.
+fn message_of(format: str, args: [Got], env: types.Env) -> str {
+    let out = ""
+    let next: u64 = 0
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < format.len() {
+        if format.byte(i) != '%' {
+            i += 1
+            continue
+        }
+        out.push(format[from..i])
+        if i + 1 < format.len() && format.byte(i + 1) == '%' {
+            out.push("%")
+            i += 1
+        } else {
+            if next < args.len() { if args[next].value.is_null() { out.push("<NULL>") } else { args[next].value.push_text(mut out, env) } }
+            next += 1
+        }
+        i += 1
+        from = i
+    }
+    out.push(format[from..])
+    out
+}
+
+/// What a step is called where an error says where it was.
+fn name_of(x: plpgsql.Does) -> str {
+    match x {
+        .Clear { .. } | .Assign { .. } | .Keep { .. } => "assignment"
+        .Unless { .. } => "condition"
+        .Count { .. } => "FOR with integer loop variable"
+        .Rows { .. } => "FOR over SELECT rows"
+        .RowsOf { .. } => "FOR over EXECUTE statement"
+        .Each { .. } => "FOREACH over array"
+        .Next { .. } => "LOOP"
+        .Perform { .. } => "PERFORM"
+        .Run { .. } => "SQL statement"
+        .Execute { .. } => "EXECUTE"
+        .Raise(_) => "RAISE"
+        .Assert { .. } => "ASSERT"
+        .Tell { .. } => "GET DIAGNOSTICS"
+        .NoCase => "CASE"
+        _ => "statement block"
+    }
+}
+
+// ---- what steps need ----
+
+/// The type of what a name stands for, or why it stands for nothing.
+fn Play.type_of(p: Play, vars: [plpgsql.Variable], u: plpgsql.Use) -> (types.Type, Option<expr.Error>) {
+    let slot = u.var.to_u64()
+    let name: str = vars[slot].name.clone()
+    match (p.slots[slot].record, u.field) {
+        (.None, .None) => (p.slots[slot].of.declared(), .None)
+        (.Some(_), .None) => (.Text, .Some(unsupported("a whole row as a value in PL/pgSQL", 0)))
+        (.None, .Some(_)) => (.Text, .Some(refused("42P01", "missing FROM-clause entry for table \"$name\"")))
+        (.Some(f), .Some(field)) => {
+            if !f.is_set { return (.Text, .Some(unassigned(name))) }
+            if f.place(field) is .Some(i) { (f.of[i].declared(), .None) } else { (.Text, .Some(no_field(name, field))) }
+        }
+    }
+}
+
+/// The value that a name stands for.
+fn Play.value_of(p: Play, u: plpgsql.Use) -> types.Value { p.value_at(u.var, u.field) }
+
+fn Play.value_at(p: Play, var: u32, field: Option<str>) -> types.Value {
+    let slot = var.to_u64()
+    let .Some(name) = field else { return p.slots[slot].value.clone() }
+    if p.slots[slot].record is .Some(f) && f.place(name) is .Some(i) { f.values[i].clone() } else { .Null }
+}
+
+fn Play.weight_at(p: Play, u: plpgsql.Use) -> u64 {
+    let slot = u.var.to_u64()
+    let .Some(name) = u.field else { return p.slots[slot].value.weight() }
+    if p.slots[slot].record is .Some(f) && f.place(name) is .Some(i) { f.values[i].weight() } else { 0 }
+}
+
+/// A type as SQL names it wherever the search path leads.
+fn Play.full_name(p: Play, t: expr.TypeOf) -> str {
+    let id = t.declared().domain() ?? 0
+    let .Some(d) = p.env.domain_with(id) else { return p.env.name_of(t.declared()) }
+    let name = "${sql.quoted(d.schema)}.${sql.quoted(d.name)}"
+    if t.declared() is .Array(_) { "$name[]" } else { name }
+}
+
+/// A condition: null counts as false.
+fn Play.truth(p: Play, i: u64) -> bool fails { expr.Error } { fitted(p.got[i].value, p.got[i].of, simple_type(.Bool), p.env)? is .Bool(true) }
+
+/// A bound of a loop.
+fn Play.whole(p: Play, i: u64, if_null: str) -> i64 fails { expr.Error } {
+    match fitted(p.got[i].value, p.got[i].of, simple_type(.Int4), p.env)? {
+        .Int4(n) => n.to_i64()
+        _ => fail refused("22004", if_null)
+    }
+}
+
+/// An assignment, whose last `got` is the value and those before it say which element.
+fn Play.assign(mut p: Play, vars: [plpgsql.Variable], to: plpgsql.Place, subscripts: u64) fails { expr.Error } {
+    let last = p.got.len() - 1
+    let value = p.got[last].value.clone()
+    let of = p.got[last].of
+    let slot = to.var.to_u64()
+    if to.field is .None && p.slots[slot].record is .Some(_) {
+        if !value.is_null() { fail unsupported("assigning a whole row in PL/pgSQL", 0) }
+        return p.clear_slot(vars, slot)
+    }
+    if subscripts == 0 {
+        p.due.push(Due { to: to.clone(), value, of })
+        return
+    }
+    let t = p.type_at(vars, to)?
+    let .Some(element) = t.of.element() else { fail refused("42804", "cannot subscript type ${p.env.name_of(t.declared())} because it does not support subscripting") }
+    if !(t.of is .Array(_)) { fail unsupported("assigning to an element of this type", 0) }
+    let at = fitted(p.got[0].value, p.got[0].of, simple_type(.Int4), p.env)?
+    let new = fitted(value, of, expr.TypeOf { of: element, typmod: t.typmod }, p.env)?
+    let changed = types.put_item(t.of, [p.value_at(to.var, to.field), at, new]) catch { e => fail expr.value_error(e) }
+    p.due.push(Due { to: to.clone(), value: .Array(changed), of: t.of })
+}
+
+/// Enters a FOREACH.
+fn Play.begin_each(mut p: Play, program: plpgsql.Program, slice: u64) fails { expr.Error } {
+    let of = p.got[0].of
+    if p.got[0].value.is_null() { fail refused("22004", "FOREACH expression must not be null") }
+    let .Array(list) = p.got[0].value else { fail refused("42804", "FOREACH expression must yield an array, not type ${p.env.name_of(of)}") }
+    if !list.is_empty() && slice > list.dim_count() { fail refused("2202E", "slice dimension ($slice) is out of the valid range 0..${list.dim_count()}") }
+    if program.steps[p.at + 1].does is .Next { into, .. } {
+        if into.len() > 1 { fail unsupported("FOREACH with more than one variable", 0) }
+        let var = into[0].var.to_u64()
+        let is_array = into[0].field is .None && p.slots[var].record is .None && p.slots[var].of.of.is_array()
+        if slice > 0 && !is_array { fail refused("42804", "FOREACH ... SLICE loop variable must be of an array type") }
+        if slice == 0 && is_array { fail refused("42804", "FOREACH loop variable must not be of an array type") }
+    }
+    p.enter(.Each { list: list.clone(), at: 0, slice, looped: false })
+    p.go_on()
+}
+
+/// The error that the innermost handler was called for.
+fn Play.caught(p: Play) -> Option<expr.Error> {
+    let i = p.frames.len()
+    while i > 0 {
+        i -= 1
+        if p.frames[i] is .Caught { error } { return .Some(error.clone()) }
+    }
+    .None
+}
+
+/// GET DIAGNOSTICS.
+fn Play.tell_about(mut p: Play, program: plpgsql.Program, is_stacked: bool, items: [(plpgsql.Place, plpgsql.Item)]) fails { expr.Error } {
+    let e = if is_stacked { p.caught() ?? fail refused("0Z002", "GET STACKED DIAGNOSTICS cannot be used outside an exception handler") } else { refused("", "") }
+    let about = if e.about.is_empty() { expr.About {} } else { e.about[0].clone() }
+    let i = items.len
+    while i > 0 {
+        i -= 1
+        let (value, of): (types.Value, types.Type) = match items[i].1 {
+            .RowCount => (.Int8(p.row_count), .Int8)
+            .Context => (.Text("PL/pgSQL function inline_code_block line ${p.line} at GET DIAGNOSTICS"), .Text)
+            .State => (.Text(e.code.clone()), .Text)
+            .Message => (.Text(e.message.clone()), .Text)
+            .Detail => (.Text(e.detail.clone()), .Text)
+            .Hint => (.Text(e.hint.clone()), .Text)
+            .ErrorContext => (.Text(e.context.clone()), .Text)
+            .Column => (.Text(about.column.clone()), .Text)
+            .Constraint => (.Text(about.constraint.clone()), .Text)
+            .Datatype => (.Text(about.datatype.clone()), .Text)
+            .Table => (.Text(about.table.clone()), .Text)
+            .Schema => (.Text(about.schema.clone()), .Text)
+        }
+        p.due.push(Due { to: items[i].0.clone(), value, of })
+    }
+}

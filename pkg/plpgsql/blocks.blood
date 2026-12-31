@@ -1,0 +1,701 @@
+/// The statements of PL/pgSQL, each turned into steps as it's read.
+namespace plpgsql
+
+priv const SEMI: [Ends; 1] = [.Sign(.Semicolon)]
+
+/// `#variable_conflict` and its like, in front of the block.
+fn Reader.options(mut r: Reader) fails { Mistake } {
+    while r.is_sign("#") {
+        r.skip()?
+        if !r.takes_word("variable_conflict")? { fail r.cannot("the option #${r.shown(r.cur)}") }
+        r.out.conflicts = if r.takes_word("error")? { .Refuse } else if r.takes_word("use_variable")? { .Variable } else if r.takes_word("use_column")? { .Column } else { fail r.unexpected() }
+    }
+}
+
+/// The label in front of a block or loop.
+priv fn Reader.label(mut r: Reader) -> Option<str> fails { Mistake } {
+    if !r.is_sign("<<") { return .None }
+    r.skip()?
+    let name = r.name()?
+    if !r.is_sign(">>") { fail r.unexpected() }
+    r.skip()?
+    .Some(name)
+}
+
+/// The label that may be said again after END.
+priv fn Reader.end_label(mut r: Reader, label: Option<str>) fails { Mistake } {
+    let t = r.cur
+    let .Some(name) = r.name_in(t) else { return }
+    let .Some(first) = label else { fail r.wrong("end label \"$name\" specified for unlabeled block") }
+    if first != name { fail r.wrong("end label \"$name\" differs from block's label \"$first\"") }
+    r.skip()?
+}
+
+fn Reader.block(mut r: Reader) fails { Mistake } {
+    let label = r.label()?
+    r.block_after(label)?
+}
+
+priv fn Reader.block_after(mut r: Reader, label: Option<str>) fails { Mistake } {
+    r.go_in()?
+    r.open_scope(label)
+    if r.takes_word("declare")? {
+        while !r.is_word("begin") {
+            if r.takes_word("declare")? { continue }
+            if r.is_sign("<<") { fail r.wrong("block label must be placed before DECLARE, not after") }
+            r.declaration()?
+        }
+    }
+    r.expect_word("begin")?
+    r.controls.push(Control { label: label.clone(), is_loop: false, depth: r.depth, exits: [], again: 0 })
+    // Whether it catches anything is only known once it's read.
+    let trap = r.at()
+    let line = r.line
+    r.step(.Trap { handlers: [], state: 0, message: 0 })
+    r.depth += 1
+    r.statements()?
+    if r.takes_word("exception")? { r.handlers(trap, line)? } else { r.step(.Leave { count: 1 }) }
+    r.depth -= 1
+    r.expect_word("end")?
+    r.end_label(label)?
+    r.leave_control()
+    r.close_scope()
+    r.go_out()
+}
+
+/// Lets every EXIT of the innermost loop or block go on here.
+priv fn Reader.leave_control(mut r: Reader) {
+    let .Some(c) = r.controls.try_pop() else { return }
+    for from in c.exits { r.land(from) }
+}
+
+// ---- DECLARE ----
+
+priv fn Reader.declaration(mut r: Reader) fails { Mistake } {
+    let line = r.line
+    let first = r.cur
+    let name = r.name()?
+    if r.is_declared_here(name) { fail r.wrong_at(first, "duplicate declaration at or near \"$name\"") }
+    if r.takes_word("alias")? {
+        r.expect_word("for")?
+        let path = r.path()?
+        let .Some((var, used)) = r.find(path) else { fail r.mistake("42704", "variable \"${std.text.join(path, ".")}\" does not exist") }
+        if used < path.len() { fail r.mistake("42704", "variable \"${std.text.join(path, ".")}\" does not exist") }
+        r.call(name, var)
+        r.expect(.Semicolon)?
+        return
+    }
+    if r.is_word("cursor") || r.is_word("scroll") || r.is_word("no") { fail r.cannot("cursors in PL/pgSQL") }
+    let is_constant = r.takes_word("constant")?
+    let of = r.kind()?
+    if r.is_word("collate") { fail r.cannot("COLLATE for a variable") }
+    let not_null = r.takes_word("not")?
+    if not_null { r.expect_word("null")? }
+    let starts = r.takes_word("default")? || r.takes(.ColonEq)? || r.takes(.Equal)?
+    if !starts && not_null { fail r.mistake("22004", "variable \"$name\" must have a default value, since it's declared NOT NULL") }
+    // It doesn't know itself yet.
+    let from: Option<u32> = if starts { .Some(r.value(SEMI, ";")?) } else { .None }
+    r.expect(.Semicolon)?
+    let var = r.declare(name, of)
+    r.out.vars[var.to_u64()].is_constant = is_constant
+    r.out.vars[var.to_u64()].not_null = not_null
+    r.out.vars[var.to_u64()].line = line
+    r.step_at(if from is .Some(value) { .Assign { to: Place { var, field: .None }, at: [], from: value } } else { .Clear { var } }, line)
+}
+
+priv fn Reader.kind(mut r: Reader) -> Kind fails { Mistake } {
+    let t = r.cur
+    if r.name_in(t).is_some() && r.peek().tok is .Percent | .Dot {
+        let from = r.cur.from
+        let path = r.path()?
+        if r.takes(.Percent)? { return r.copied_kind(path)? }
+        return r.written_kind(from)?
+    }
+    if r.is_word("record") && !(r.peek().tok is .LBracket) {
+        r.skip()?
+        return .Record
+    }
+    if r.is_word("refcursor") { fail r.cannot("cursors in PL/pgSQL") }
+    r.written_kind(r.cur.from)?
+}
+
+priv fn Reader.copied_kind(mut r: Reader, path: [str]) -> Kind fails { Mistake } {
+    if r.takes_word("rowtype")? {
+        if r.cur.tok is .LBracket || r.is_word("array") { fail r.cannot("arrays of rows") }
+        return .Row { names: path.to_vec() }
+    }
+    r.expect_word("type")?
+    let is_array = r.takes_word("array")?
+    while r.takes(.LBracket)? {
+        is_array = true
+        let _ = r.takes(.IntLit)?
+        r.expect(.RBracket)?
+    }
+    if r.find(path) is .Some((var, used)) && used == path.len() {
+        return match r.out.vars[var.to_u64()].of {
+            .Record => if is_array { fail r.cannot("arrays of rows") } else { .Record }
+            _ => .Same { var, is_array }
+        }
+    }
+    if path.len() == 1 { fail r.mistake("42704", "type \"${path[0]}\" does not exist") }
+    .Column { names: path.to_vec(), is_array }
+}
+
+/// The name of a type goes on to what can follow it.
+priv fn Reader.written_kind(mut r: Reader, from: u32) -> Kind fails { Mistake } {
+    let open: u64 = 0
+    loop {
+        match r.cur.tok {
+            .Semicolon | .Eof => break
+            .Equal | .ColonEq => if open == 0 { break }
+            .LParen => open += 1
+            .RParen => {
+                if open == 0 { break }
+                open -= 1
+            }
+            _ => if open == 0 && (r.is_word("not") || r.is_word("collate") || r.is_word("default")) { break }
+        }
+        r.skip()?
+    }
+    if r.cur.from == from { fail r.wrong("missing data type declaration at or near \"${r.shown(r.cur)}\"") }
+    let name = r.src[from.to_u64()..r.last_end.to_u64()].clone()
+    if (try sql.parse_type(name)) is .Err(e) { fail Mistake { position: if e.position > 0 { r.lex.position(from) + e.position - 1 } else { 0 }, ..told(e, r.line) } }
+    .Written { name }
+}
+
+// ---- statements ----
+
+/// Statements, up to a word that starts none.
+fn Reader.statements(mut r: Reader) fails { Mistake } {
+    while !r.is_at_end() { r.statement()? }
+}
+
+priv fn Reader.is_at_end(r: Reader) -> bool {
+    r.cur.tok is .Eof || r.is_word("end") || r.is_word("else") || r.is_word("elsif") || r.is_word("elseif") || r.is_word("when") || r.is_word("exception")
+}
+
+priv fn Reader.statement(mut r: Reader) fails { Mistake } {
+    if r.is_sign("<<") {
+        let label = r.label()?
+        if r.is_word("declare") || r.is_word("begin") {
+            r.block_after(label)?
+            r.expect(.Semicolon)?
+            return
+        }
+        r.any_loop(label)?
+        return
+    }
+    let t = r.cur
+    // A word that's given something is a variable, whatever else it can mean.
+    if r.name_in(t).is_some() && r.peek().tok is .ColonEq | .Equal | .LBracket | .Dot { return r.assignment()? }
+    if r.is_word("begin") || r.is_word("declare") {
+        r.block_after(.None)?
+        r.expect(.Semicolon)?
+        return
+    }
+    if r.is_word("loop") || r.is_word("while") || r.is_word("for") || r.is_word("foreach") { return r.any_loop(.None)? }
+    if r.takes_word("if")? { return r.branches()? }
+    if r.is_word("case") { return r.cases()? }
+    if r.is_word("exit") || r.is_word("continue") { return r.jump()? }
+    if r.is_word("return") { return r.ending()? }
+    if r.is_word("raise") { return r.raise()? }
+    if r.is_word("assert") { return r.assertion()? }
+    if r.is_word("perform") { return r.perform()? }
+    if r.is_word("execute") { return r.execute()? }
+    if r.is_word("get") { return r.diagnose()? }
+    if r.takes_word("null")? { return r.expect(.Semicolon)? }
+    if r.is_word("open") || r.is_word("fetch") || r.is_word("move") || r.is_word("close") { fail r.cannot("cursors in PL/pgSQL") }
+    if r.is_word("commit") || r.is_word("rollback") { fail r.cannot("COMMIT and ROLLBACK in PL/pgSQL") }
+    r.query()?
+}
+
+priv fn Reader.assignment(mut r: Reader) fails { Mistake } {
+    let line = r.line
+    let to = r.place()?
+    let at: Vec<u32> = []
+    while r.takes(.LBracket)? {
+        at.push(r.value([.Sign(.RBracket), .Sign(.Colon)], "]")?)
+        if r.cur.tok is .Colon { fail r.cannot("assigning to a slice of an array") }
+        r.expect(.RBracket)?
+    }
+    if at.len() > 1 { fail r.cannot("arrays with more than one dimension") }
+    if !r.takes(.ColonEq)? { r.expect(.Equal)? }
+    let from = r.value(SEMI, ";")?
+    r.step_at(.Assign { to, at, from }, line)
+    r.expect(.Semicolon)?
+}
+
+/// IF, once that's read.
+priv fn Reader.branches(mut r: Reader) fails { Mistake } {
+    r.go_in()?
+    let ends: Vec<u32> = []
+    loop {
+        let line = r.line
+        let cond = r.value([.Word("then")], "THEN")?
+        r.expect_word("then")?
+        let check = r.at()
+        r.step_at(.Unless { cond, to: 0 }, line)
+        r.statements()?
+        ends.push(r.at())
+        r.step(.Jump { to: 0 })
+        r.land(check)
+        if !r.takes_word("elsif")? && !r.takes_word("elseif")? { break }
+    }
+    if r.takes_word("else")? { r.statements()? }
+    r.expect_word("end")?
+    r.expect_word("if")?
+    r.expect(.Semicolon)?
+    for from in ends { r.land(from) }
+    r.go_out()
+}
+
+priv fn Reader.cases(mut r: Reader) fails { Mistake } {
+    r.go_in()?
+    let line = r.line
+    r.expect_word("case")?
+    // A name that nobody can write by chance, as in Postgres.
+    let hidden = "__Case__Variable_${r.out.vars.len()}__"
+    let has_subject = !r.is_word("when")
+    r.open_scope(.None)
+    if has_subject {
+        let from = r.value([.Word("when")], "WHEN")?
+        let var = r.declare(hidden, .Any)
+        r.step_at(.Keep { var, from }, line)
+    }
+    if !r.is_word("when") { fail r.unexpected() }
+    let ends: Vec<u32> = []
+    while r.is_word("when") {
+        let at = r.line
+        r.skip()?
+        let (from, to) = r.pass([.Word("then")], "THEN")?
+        let written = r.src[from.to_u64()..to.to_u64()].clone()
+        // On a line of its own, or a comment at its end would take the parenthesis with it.
+        let cond = if has_subject { r.add_piece("SELECT \"$hidden\" IN ($written\n)", from, 14 + hidden.len().to_u32(), at)? } else { r.add_value(from, to, at)? }
+        r.expect_word("then")?
+        let check = r.at()
+        r.step_at(.Unless { cond, to: 0 }, at)
+        r.statements()?
+        ends.push(r.at())
+        r.step(.Jump { to: 0 })
+        r.land(check)
+    }
+    if r.takes_word("else")? { r.statements()? } else { r.step_at(.NoCase, line) }
+    r.expect_word("end")?
+    r.expect_word("case")?
+    r.expect(.Semicolon)?
+    for from in ends { r.land(from) }
+    r.close_scope()
+    r.go_out()
+}
+
+// ---- loops ----
+
+priv fn Reader.any_loop(mut r: Reader, label: Option<str>) fails { Mistake } {
+    r.go_in()?
+    r.open_scope(label)
+    let line = r.line
+    if r.takes_word("loop")? {
+        r.repeat(label, false, .None, [])?
+    } else if r.takes_word("while")? {
+        let cond = r.value([.Word("loop")], "LOOP")?
+        r.expect_word("loop")?
+        let check = r.at()
+        r.step_at(.Unless { cond, to: 0 }, line)
+        r.repeat(label, false, .Some(check), [])?
+    } else if r.takes_word("for")? {
+        let into = r.enter_for(line)?
+        r.repeat(label, true, .None, into)?
+    } else if r.takes_word("foreach")? {
+        let into = r.targets()?
+        let slice: u32 = 0
+        if r.takes_word("slice")? {
+            if !(r.cur.tok is .IntLit) { fail r.unexpected() }
+            slice = r.cur.value.to_u32()
+            r.skip()?
+        }
+        r.expect_word("in")?
+        r.expect_word("array")?
+        let list = r.value([.Word("loop")], "LOOP")?
+        r.expect_word("loop")?
+        r.step_at(.Each { list, slice }, line)
+        r.repeat(label, true, .None, into)?
+    } else { fail r.unexpected() }
+    r.expect(.Semicolon)?
+    r.close_scope()
+    r.go_out()
+}
+
+/// The body of a loop, up to its label after END LOOP. Its test, if it has one, was the last step. If it `counts`, it was entered
+/// with a step, and gives `into` its next value each time.
+priv fn Reader.repeat(mut r: Reader, label: Option<str>, counts: bool, check: Option<u32>, move into: Vec<Place>) fails { Mistake } {
+    if counts { r.depth += 1 }
+    let again = check ?? r.at()
+    let exits: Vec<u32> = if check is .Some(at) { [at] } else { [] }
+    if counts {
+        exits.push(r.at())
+        r.step(.Next { into, end: 0 })
+    }
+    r.controls.push(Control { label: label.clone(), is_loop: true, depth: r.depth, exits, again })
+    r.statements()?
+    r.expect_word("end")?
+    r.expect_word("loop")?
+    r.end_label(label)?
+    r.step(.Jump { to: again })
+    r.leave_control()
+    if !counts { return }
+    r.depth -= 1
+    r.step(.Leave { count: 1 })
+}
+
+/// The variables in front of IN, or after INTO.
+fn Reader.targets(mut r: Reader) -> Vec<Place> fails { Mistake } {
+    let out: Vec<Place> = []
+    loop {
+        let t = r.cur
+        if r.name_in(t).is_none() { fail r.unexpected() }
+        let one = r.place()?
+        let is_row = one.field.is_none() && r.is_row(one.var)
+        if is_row && (!out.is_empty() || r.cur.tok is .Comma) { fail r.wrong_at(t, "record variable cannot be part of multiple-item INTO list") }
+        out.push(one)
+        if is_row || !r.takes(.Comma)? { return out }
+        if out.len() >= MOST_TARGETS { fail r.mistake("54000", "too many INTO variables specified") }
+    }
+}
+
+fn Reader.is_row(r: Reader, var: u32) -> bool { r.out.vars[var.to_u64()].of is .Record | .Row { .. } }
+
+/// What FOR loops over, up to and with LOOP. Gives what each of its rows or numbers goes to.
+priv fn Reader.enter_for(mut r: Reader, line: u32) -> Vec<Place> fails { Mistake } {
+    let t = r.cur
+    let .Some(name) = r.name_in(t) else { fail r.unexpected() }
+    let is_alone = !(r.peek().tok is .Dot | .Comma)
+    let into: Vec<Place> = []
+    // Resolve a single name only once we know this is a query. A counting loop
+    // declares a new local even when the outer name belongs to a constant.
+    if is_alone { r.skip()? } else { into = r.targets()? }
+    r.expect_word("in")?
+    if r.takes_word("execute")? {
+        if is_alone { into.push(r.loop_target(t, name)?) }
+        let text = r.value([.Word("loop"), .Word("using")], "LOOP or USING")?
+        let using: Vec<u32> = []
+        if r.takes_word("using")? {
+            loop {
+                using.push(r.value([.Sign(.Comma), .Word("loop")], "LOOP")?)
+                if !r.takes(.Comma)? { break }
+            }
+        }
+        r.expect_word("loop")?
+        r.step_at(.RowsOf { text, using }, line)
+        return into
+    }
+    let is_down = r.takes_word("reverse")?
+    let at = r.line
+    let (from, to) = r.pass([.Sign(.DotDot), .Word("loop")], "LOOP")?
+    if !r.takes(.DotDot)? {
+        if is_down { fail r.wrong("cannot specify REVERSE in query FOR loop") }
+        if is_alone { into.push(r.loop_target(t, name)?) }
+        r.expect_word("loop")?
+        let query = r.add_piece(r.src[from.to_u64()..to.to_u64()].clone(), from, 0, at)?
+        r.step_at(.Rows { query }, line)
+        return into
+    }
+    if !is_alone { fail r.wrong("integer FOR loop must have only one target variable") }
+    let low = r.add_value(from, to, at)?
+    let high = r.value([.Word("loop"), .Word("by")], "LOOP")?
+    let by: Option<u32> = if r.takes_word("by")? { .Some(r.value([.Word("loop")], "LOOP")?) } else { .None }
+    r.expect_word("loop")?
+    let var = r.declare(name, .Count)
+    r.step_at(.Count { from: low, until: high, by, is_down }, line)
+    [Place { var, field: .None }]
+}
+
+priv fn Reader.loop_target(r: Reader, first: sql.Token, name: str) -> Place fails { Mistake } {
+    let .Some((var, _)) = r.find([name.clone()]) else {
+        fail r.wrong_at(first, "loop variable of loop over rows must be a record variable or list of scalar variables")
+    }
+    r.require_writable(var)?
+    Place { var, field: .None }
+}
+
+/// EXIT and CONTINUE.
+priv fn Reader.jump(mut r: Reader) fails { Mistake } {
+    let line = r.line
+    let exits = r.is_word("exit")
+    let first = r.cur
+    r.skip()?
+    let i = r.controls.len()
+    if r.cur.tok is .Semicolon || r.is_word("when") {
+        while i > 0 && !r.controls[i - 1].is_loop { i -= 1 }
+        if i == 0 { fail r.wrong_at(first, if exits { "EXIT cannot be used outside a loop, unless it has a label" } else { "CONTINUE cannot be used outside a loop" }) }
+    } else {
+        let named = r.cur
+        let label = r.name()?
+        while i > 0 && !(r.controls[i - 1].label is .Some(known) && known == label) { i -= 1 }
+        if i == 0 { fail r.wrong_at(named, "there is no label \"$label\" attached to any block or loop enclosing this statement") }
+        if !exits && !r.controls[i - 1].is_loop { fail r.wrong_at(named, "block label \"$label\" cannot be used in CONTINUE") }
+    }
+    let check: Option<u32> = .None
+    if r.takes_word("when")? {
+        let cond = r.value(SEMI, ";")?
+        check = .Some(r.at())
+        r.step_at(.Unless { cond, to: 0 }, line)
+    }
+    r.expect(.Semicolon)?
+    let out = r.depth - r.controls[i - 1].depth
+    if out > 0 { r.step_at(.Leave { count: out }, line) }
+    if exits { r.controls[i - 1].exits.push(r.at()) }
+    r.step_at(.Jump { to: r.controls[i - 1].again }, line)
+    if check is .Some(from) { r.land(from) }
+}
+
+/// RETURN.
+priv fn Reader.ending(mut r: Reader) fails { Mistake } {
+    let line = r.line
+    r.skip()?
+    if r.is_word("next") { fail r.mistake("42804", "cannot use RETURN NEXT in a non-SETOF function") }
+    if r.is_word("query") { fail r.mistake("42804", "cannot use RETURN QUERY in a non-SETOF function") }
+    if !(r.cur.tok is .Semicolon) { fail Mistake { position: r.lex.position(r.cur.from), ..r.mistake("42804", "RETURN cannot have a parameter in function returning void") } }
+    r.skip()?
+    r.step_at(.End, line)
+}
+
+// ---- SQL ----
+
+priv fn Reader.perform(mut r: Reader) fails { Mistake } {
+    let line = r.line
+    r.expect_word("perform")?
+    let query = r.value(SEMI, ";")?
+    r.expect(.Semicolon)?
+    r.step_at(.Perform { query }, line)
+}
+
+/// A statement of SQL, without its INTO.
+priv fn Reader.query(mut r: Reader) fails { Mistake } {
+    let line = r.line
+    let from = r.cur.from
+    let open: u64 = 0
+    let into: Option<(u32, u32)> = .None
+    let targets: Vec<Place> = []
+    let is_strict = false
+    let after_insert = false
+    while open > 0 || !(r.cur.tok is .Semicolon) {
+        if r.cur.tok is .Eof { fail r.unexpected() }
+        if r.is_word("into") && !after_insert {
+            if into is .Some(_) { fail r.wrong("INTO specified more than once at or near \"${r.shown(r.cur)}\"") }
+            let start = r.cur.from
+            r.skip()?
+            is_strict = r.takes_word("strict")?
+            targets = r.targets()?
+            into = .Some((start, r.last_end))
+            continue
+        }
+        after_insert = r.is_word("insert") || r.is_word("merge")
+        if r.cur.tok is .LParen { open += 1 }
+        if r.cur.tok is .RParen { open = open.saturating_sub(1) }
+        r.skip()?
+    }
+    let text = r.src[from.to_u64()..r.last_end.to_u64()].clone()
+    if into is .Some((start, end)) {
+        text = r.src[from.to_u64()..start.to_u64()].clone()
+        let gone: [u8] = r.src[start.to_u64()..end.to_u64()]
+        for b in gone { if (b & 0xC0) != 0x80 { text.push(" ") } }
+        text.push(r.src[end.to_u64()..std.num.max(r.last_end, end).to_u64()])
+    }
+    let query = r.add_piece(text, from, 0, line)?
+    let stmt = r.out.pieces[query.to_u64()].ast.stmt(r.out.pieces[query.to_u64()].ast.statements[0].stmt)
+    if stmt is .Begin { .. } | .Commit { .. } | .Rollback { .. } | .Savepoint { .. } | .Release { .. } | .RollbackTo { .. } { fail r.mistake("0A000", "unsupported transaction command in PL/pgSQL") }
+    if stmt is .Copy(c) && c.file is .Client { fail r.mistake("0A000", "cannot COPY to/from client in PL/pgSQL") }
+    r.expect(.Semicolon)?
+    r.step_at(.Run { query, into: targets, is_strict }, line)
+}
+
+priv fn Reader.execute(mut r: Reader) fails { Mistake } {
+    let line = r.line
+    r.expect_word("execute")?
+    let text = r.value([.Word("into"), .Word("using"), .Sign(.Semicolon)], "INTO or USING or ;")?
+    let into: Vec<Place> = []
+    let using: Vec<u32> = []
+    let is_strict = false
+    while !(r.cur.tok is .Semicolon) {
+        if into.is_empty() && r.takes_word("into")? {
+            is_strict = r.takes_word("strict")?
+            into = r.targets()?
+        } else if using.is_empty() && r.takes_word("using")? {
+            loop {
+                using.push(r.value([.Sign(.Comma), .Sign(.Semicolon), .Word("into")], ";")?)
+                if !r.takes(.Comma)? { break }
+            }
+        } else { fail r.unexpected() }
+    }
+    r.skip()?
+    r.step_at(.Execute { text, using, into, is_strict }, line)
+}
+
+// ---- errors ----
+
+/// The handlers of the block that `trap` starts, whose statements were read last.
+priv fn Reader.handlers(mut r: Reader, trap: u32, line: u32) fails { Mistake } {
+    let state = r.declare("sqlstate", .Text)
+    let message = r.declare("sqlerrm", .Text)
+    for var in [state, message] { r.out.vars[var.to_u64()].is_constant = true }
+    let handlers: Vec<Handler> = []
+    let ends: Vec<u32> = []
+    r.leave_trap(mut ends)
+    if !r.is_word("when") { fail r.unexpected() }
+    r.handlers += 1
+    while r.takes_word("when")? {
+        let conditions: Vec<Condition> = []
+        loop {
+            r.condition(mut conditions)?
+            if !r.takes_word("or")? { break }
+        }
+        r.expect_word("then")?
+        handlers.push(Handler { conditions, start: r.at() })
+        r.statements()?
+        r.leave_trap(mut ends)
+    }
+    r.handlers -= 1
+    r.out.steps[trap.to_u64()] = Step { line, does: .Trap { handlers, state, message } }
+    for from in ends { r.land(from) }
+}
+
+priv fn Reader.leave_trap(mut r: Reader, mut ends: Vec<u32>) {
+    r.step(.Leave { count: 1 })
+    ends.push(r.at())
+    r.step(.Jump { to: 0 })
+}
+
+priv fn Reader.condition(mut r: Reader, mut to: Vec<Condition>) fails { Mistake } {
+    if r.takes_word("sqlstate")? {
+        let code = r.sqlstate()?
+        to.push(.State { code })
+        return
+    }
+    let name = r.name()?
+    if name == "others" {
+        to.push(.Others)
+        return
+    }
+    let codes = codes_of(name)
+    if codes.is_empty() { fail r.mistake("42704", "unrecognized exception condition \"$name\"") }
+    for code in codes { to.push(.State { code: code.clone() }) }
+}
+
+priv fn Reader.sqlstate(mut r: Reader) -> str fails { Mistake } {
+    let code = r.string()?
+    if !is_sqlstate(code) { fail r.wrong("invalid SQLSTATE code") }
+    code
+}
+
+priv const LEVELS: [(str, Level); 6] = [("exception", .Exception), ("warning", .Warning), ("notice", .Notice), ("info", .Info), ("log", .Log), ("debug", .Debug)]
+
+priv fn Reader.raise(mut r: Reader) fails { Mistake } {
+    let line = r.line
+    r.expect_word("raise")?
+    let x = Raise { level: .Exception, code: .None, condition: "", message: .None, args: [], options: [] }
+    let levels: [(str, Level)] = LEVELS
+    for (word, level) in levels {
+        if r.takes_word(word)? {
+            x.level = level
+            break
+        }
+    }
+    if r.cur.tok is .StringLit | .UnicodeString {
+        let message = r.string()?
+        while r.takes(.Comma)? { x.args.push(r.value([.Sign(.Comma), .Sign(.Semicolon), .Word("using")], ";")?) }
+        let places = places_in(message)
+        if places < x.args.len() { fail r.mistake("42601", "too many parameters specified for RAISE") }
+        if places > x.args.len() { fail r.mistake("42601", "too few parameters specified for RAISE") }
+        x.message = .Some(message)
+    } else if !(r.cur.tok is .Semicolon) && !r.is_word("using") {
+        if r.takes_word("sqlstate")? {
+            x.condition = r.sqlstate()?
+            x.code = .Some(x.condition.clone())
+        } else {
+            x.condition = r.name()?
+            let codes = codes_of(x.condition)
+            if codes.is_empty() { fail r.mistake("42704", "unrecognized exception condition \"${x.condition}\"") }
+            x.code = .Some(codes[0].clone())
+        }
+    }
+    if r.takes_word("using")? {
+        loop {
+            let what = r.detail()?
+            if x.options.any({ o => o.0 == what }) || what is .Message && x.message.is_some() || what is .Errcode && x.code.is_some() { fail r.mistake("42601", "RAISE option already specified: ${detail_name(what)}") }
+            if !r.takes(.Equal)? && !r.takes(.ColonEq)? { fail r.wrong("syntax error, expected \"=\"") }
+            x.options.push((what, r.value([.Sign(.Comma), .Sign(.Semicolon)], ";")?))
+            if !r.takes(.Comma)? { break }
+        }
+    }
+    r.expect(.Semicolon)?
+    if x.is_bare() && r.handlers == 0 { fail r.mistake("0Z002", "RAISE without parameters cannot be used outside an exception handler") }
+    r.step_at(.Raise(x), line)
+}
+
+/// How many values a message takes.
+priv fn places_in(message: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < message.len() {
+        if message.byte(i) == '%' { if i + 1 < message.len() && message.byte(i + 1) == '%' { i += 1 } else { n += 1 } }
+        i += 1
+    }
+    n
+}
+
+priv const DETAILS: [(str, Detail); 9] = [("errcode", .Errcode), ("message", .Message), ("detail", .Detail), ("hint", .Hint), ("column", .Column), ("constraint", .Constraint), ("datatype", .Datatype), ("table", .Table), ("schema", .Schema)]
+
+priv fn Reader.detail(mut r: Reader) -> Detail fails { Mistake } {
+    let all: [(str, Detail)] = DETAILS
+    for (word, what) in all { if r.takes_word(word)? { return what } }
+    fail r.wrong("unrecognized RAISE statement option")
+}
+
+priv fn detail_name(what: Detail) -> str {
+    let all: [(str, Detail)] = DETAILS
+    for (word, known) in all { if known == what { return std.text.ascii_upper_str(word) } }
+    ""
+}
+
+priv fn Reader.assertion(mut r: Reader) fails { Mistake } {
+    let line = r.line
+    r.expect_word("assert")?
+    let cond = r.value([.Sign(.Comma), .Sign(.Semicolon)], ";")?
+    let message: Option<u32> = if r.takes(.Comma)? { .Some(r.value(SEMI, ";")?) } else { .None }
+    r.expect(.Semicolon)?
+    r.step_at(.Assert { cond, message }, line)
+}
+
+priv const ITEMS: [(str, Item, bool); 12] = [
+    ("row_count", .RowCount, false), ("pg_context", .Context, false), ("returned_sqlstate", .State, true), ("message_text", .Message, true), ("pg_exception_detail", .Detail, true), ("pg_exception_hint", .Hint, true)
+    ("pg_exception_context", .ErrorContext, true), ("column_name", .Column, true), ("constraint_name", .Constraint, true), ("pg_datatype_name", .Datatype, true), ("table_name", .Table, true), ("schema_name", .Schema, true)
+]
+
+/// GET DIAGNOSTICS.
+priv fn Reader.diagnose(mut r: Reader) fails { Mistake } {
+    let line = r.line
+    r.expect_word("get")?
+    let is_stacked = r.takes_word("stacked")?
+    if !is_stacked { let _ = r.takes_word("current")? }
+    r.expect_word("diagnostics")?
+    if is_stacked && r.handlers == 0 { fail r.mistake("0Z002", "GET STACKED DIAGNOSTICS cannot be used outside an exception handler") }
+    let items: Vec<(Place, Item)> = []
+    loop {
+        let first = r.cur
+        let to = r.place()?
+        if to.field.is_none() && r.is_row(to.var) { fail r.wrong_at(first, "\"${r.out.vars[to.var.to_u64()].name}\" is not a scalar variable") }
+        if !r.takes(.ColonEq)? { r.expect(.Equal)? }
+        let word = r.name()?
+        let all: [(str, Item, bool)] = ITEMS
+        let found: Option<Item> = .None
+        for (known, item, needs_error) in all {
+            if known != word { continue }
+            if needs_error != is_stacked { fail r.wrong("diagnostics item ${std.text.ascii_upper_str(word)} is not allowed in GET ${if is_stacked { "STACKED" } else { "CURRENT" }} DIAGNOSTICS") }
+            found = .Some(item)
+        }
+        items.push((to, found ?? fail r.wrong("unrecognized GET DIAGNOSTICS item")))
+        if !r.takes(.Comma)? { break }
+    }
+    r.expect(.Semicolon)?
+    r.step_at(.Tell { is_stacked, items }, line)
+}

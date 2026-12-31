@@ -1,0 +1,244 @@
+/// DO: blocks of PL/pgSQL. `apps/sql_diff` compares many more with stock Postgres.
+namespace marrow
+
+/// Runs each script, in which `##` stands for two dollar signs, and compares what it tells: its notices, and what its
+/// statements give, or its SQLSTATE and message.
+fn expect_told(mut c: Connection, all: [(str, str)]) needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } {
+    let wrong: Vec<str> = []
+    for (script, want) in all {
+        let got: Vec<str> = []
+        let done = try c.run(script.replace("##", "$$$$"))
+        for n in c.take_notices() { got.push("${n.level.word()} ${n.message}") }
+        match done {
+            .Ok(all) => for r in all {
+                for n in r.notices { got.push("${n.level.word()} ${n.message}") }
+                got.push(if r.columns.is_empty() { r.tag.clone() } else { shown(r) })
+            }
+            .Err(e) => got.push("${e.code} ${e.message}")
+        }
+        let line = std.text.join(got, "; ")
+        if line != want { wrong.push("$script\n  gave   $line\n  wanted $want") }
+    }
+    std.test.assert_eq(std.text.join(wrong, "\n"), wrong.is_empty(), true)
+}
+
+test "what a block of PL/pgSQL does" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        expect_told(mut c, [
+            ("do ## begin end ##", "DO")
+            ("do language plpgsql ## begin raise notice 'hello %, 100%%', 1 + 1; end ##", "NOTICE hello 2, 100%; DO")
+            ("do ## declare x int := 2; y text; begin y := x || 'a'; raise notice '% %', x, y; x := x * 21; raise warning '%', x; end ##", "NOTICE 2 2a; WARNING 42; DO")
+            ("do ## declare x int; begin raise notice '% %', x, x is null; end ##", "NOTICE <NULL> t; DO")
+            ("create table t (a int primary key, b text)", "CREATE TABLE")
+            ("do ## begin for i in 1..3 loop insert into t values (i, 'n' || i); end loop; end ##; select * from t order by a", "DO; 1|n1/2|n2/3|n3")
+            ("do ## declare r record; begin for r in select * from t order by a desc loop raise notice '% %', r.a, r.b; end loop; raise notice '%', found; end ##", "NOTICE 3 n3; NOTICE 2 n2; NOTICE 1 n1; NOTICE t; DO")
+            ("do ## declare n int; s text; begin select a, b into n, s from t where a = 2; raise notice '% % %', n, s, found; select a into n from t where a = 9; raise notice '% %', n, found; end ##", "NOTICE 2 n2 t; NOTICE <NULL> f; DO")
+            ("do ## declare n int; begin select a into strict n from t; end ##", "P0003 query returned more than one row")
+            ("do ## declare n int; begin select a into strict n from t where a = 9; end ##", "P0002 query returned no rows")
+            ("do ## declare n bigint; begin update t set b = b || '!' where a < 3; get diagnostics n = row_count; raise notice '% %', n, found; delete from t where a = 77; raise notice '%', found; end ##", "NOTICE 2 t; NOTICE f; DO")
+            ("do ## begin select 1; end ##", "42601 query has no destination for result data")
+            ("do ## begin perform 1 from t; raise notice '%', found; perform 1 where false; raise notice '%', found; end ##", "NOTICE t; NOTICE f; DO")
+            ("do ## declare i int := 0; begin loop i := i + 1; continue when i % 2 = 0; exit when i > 6; raise notice '%', i; end loop; while i > 5 loop i := i - 1; end loop; raise notice '%', i; end ##", "NOTICE 1; NOTICE 3; NOTICE 5; NOTICE 5; DO")
+            ("do ## begin for i in reverse 10..1 by 4 loop raise notice '%', i; end loop; for i in 3..1 loop raise notice 'never'; end loop; raise notice '%', found; end ##", "NOTICE 10; NOTICE 6; NOTICE 2; NOTICE f; DO")
+            ("do ## declare x int; begin foreach x in array array[4, 5] loop raise notice '%', x; end loop; end ##", "NOTICE 4; NOTICE 5; DO")
+            ("do ## declare x int[]; begin foreach x slice 1 in array array[[1, 2], [3, 4]] loop raise notice '%', x; end loop; end ##", "NOTICE {1,2}; NOTICE {3,4}; DO")
+            ("do ## declare x int[]; begin x[2] := 7; x[1] := '3'; raise notice '% %', x, x[2]; end ##", "NOTICE {3,7} 7; DO")
+            ("do ## declare n int := 3; begin case n when 1, 2 then raise notice 'few'; when 3 then raise notice 'three'; else raise notice 'many'; end case; case when n > 5 then null; else raise notice 'small'; end case; end ##", "NOTICE three; NOTICE small; DO")
+            ("do ## begin case 5 when 1 then null; end case; end ##", "20000 case not found")
+            ("do ## begin if false then raise notice 'a'; elsif null then raise notice 'b'; else raise notice 'c'; end if; end ##", "NOTICE c; DO")
+            ("do ## <<outside>> declare x int := 1; begin declare x int := 2; begin raise notice '% %', x, outside.x; end; raise notice '%', x; end ##", "NOTICE 2 1; NOTICE 1; DO")
+            ("do ## begin <<all_of>> for i in 1..3 loop for j in 1..3 loop exit all_of when i * j = 4; raise notice '%', i * j; end loop; end loop; end ##", "NOTICE 1; NOTICE 2; NOTICE 3; NOTICE 2; DO")
+            ("do ## begin raise notice 'before'; return; raise notice 'after'; end ##", "NOTICE before; DO")
+            ("do ## declare a constant int := 1; begin raise notice '%', a; end ##", "NOTICE 1; DO")
+            ("do ## begin assert 1 = 1; assert 1 = 2, 'no ' || 'way'; end ##", "P0004 no way")
+        ])
+    }
+}
+
+test "a block shadows constants only in counting loops and suggests PERFORM only for SELECT" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        expect_told(mut c, [
+            ("do ## declare i constant int := 2; begin for i in 1..i loop raise notice '%', i; end loop; raise notice '%', i; end ##", "NOTICE 1; NOTICE 2; NOTICE 2; DO")
+            ("do ## declare i constant int := 2; begin for i in select 1 loop null; end loop; end ##", "22005 variable \"i\" is declared CONSTANT")
+            ("do ## declare i constant int := 2; begin for i in execute 'select 1' loop null; end loop; end ##", "22005 variable \"i\" is declared CONSTANT")
+            ("create table t (id int)", "CREATE TABLE")
+        ])
+        for (sql, hint) in [("select 1", true), ("select 1 where false", true), ("insert into t values (1) returning id", false), ("delete from t returning id", false)] {
+            let .Err(e) = try c.run("do $$$$ begin $sql; end $$$$") else { std.test.fail_msg(sql); return }
+            std.test.assert_eq("$sql: ${e.code} ${e.hint}", e.code == "42601" && e.hint.contains("PERFORM") == hint, true)
+        }
+        expect_told(mut c, [("select count(*) from t", "0")])
+    }
+}
+
+test "a migration block can be rolled back and run twice without applying a change twice" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        // The history check EF Core sends, followed by a migration guarded by its history row.
+        let history = "DO $$EFHistory$$ BEGIN IF pg_catalog.to_regclass('\"__EFMigrationsHistory\"') IS NULL THEN BEGIN CREATE TABLE IF NOT EXISTS \"__EFMigrationsHistory\" (migration_id character varying(150) PRIMARY KEY, product_version character varying(32) NOT NULL); EXCEPTION WHEN duplicate_schema OR duplicate_table OR duplicate_object OR unique_violation THEN NULL; END; PERFORM 1 FROM pg_catalog.pg_class LIMIT 1; END IF; END $$EFHistory$$"
+        let change = "DO $$EF$$ BEGIN IF NOT EXISTS (SELECT 1 FROM \"__EFMigrationsHistory\" WHERE migration_id = 'first') THEN CREATE TABLE posts (id int PRIMARY KEY); INSERT INTO posts VALUES (1); INSERT INTO \"__EFMigrationsHistory\" VALUES ('first', '1'); END IF; END $$EF$$"
+        expect_told(mut c, [
+            ("begin isolation level read committed", "BEGIN")
+            (history.clone(), "DO")
+            (change.clone(), "DO")
+            ("rollback", "ROLLBACK")
+            ("select to_regclass('posts') is null and to_regclass('\"__EFMigrationsHistory\"') is null", "t")
+            ("begin", "BEGIN")
+            (history.clone(), "DO")
+            (change.clone(), "DO")
+            ("commit", "COMMIT")
+            (history, "DO")
+            (change, "DO")
+            ("select count(*) from posts", "1")
+            ("select migration_id from \"__EFMigrationsHistory\"", "first")
+        ])
+    }
+}
+
+test "the errors of a block" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        expect_told(mut c, [
+            ("create table t (a int primary key, b text)", "CREATE TABLE")
+            ("do ## begin insert into t values (1); raise exception 'no: %', 5; end ##", "P0001 no: 5")
+            ("select count(*) from t", "0")
+            ("do ## begin insert into t values (1); begin insert into t values (2); insert into t values (1); exception when unique_violation then raise notice '% %', sqlstate, sqlerrm; end; insert into t values (3); end ##; select a from t order by a", "NOTICE 23505 duplicate key value violates unique constraint \"t_pkey\"; DO; 1/3")
+            ("do ## declare x int; begin begin x := 1 / 0; exception when others then get stacked diagnostics x = row_count; end; end ##", "42601 diagnostics item ROW_COUNT is not allowed in GET STACKED DIAGNOSTICS")
+            ("do ## declare s text; m text; h text; begin raise exception using message = 'm', hint = 'h', errcode = 'check_violation'; exception when check_violation then get stacked diagnostics s = returned_sqlstate, m = message_text, h = pg_exception_hint; raise notice '% % %', s, m, h; end ##", "NOTICE 23514 m h; DO")
+            ("do ## begin begin perform 1 / 0; exception when unique_violation then raise notice 'no'; end; exception when division_by_zero then raise notice 'yes'; end ##", "NOTICE yes; DO")
+            ("do ## begin perform 1 / 0; exception when others then raise; end ##", "22012 division by zero")
+            ("do ## begin raise unique_violation; end ##", "23505 unique_violation")
+            ("do ## begin raise sqlstate '22222'; end ##", "22222 22222")
+            ("begin; insert into t values (10); do ## begin insert into t values (11); exception when others then null; end ##; do ## begin insert into t values (12); perform 1/0; exception when others then insert into t values (13); end ##; commit; select a from t order by a", "BEGIN; INSERT 0 1; DO; DO; COMMIT; 1/3/10/11/13")
+            ("begin; do ## begin perform 1/0; end ##", "22012 division by zero")
+            ("rollback", "ROLLBACK")
+            ("do ## begin commit; end ##", "0A000 not supported yet: COMMIT and ROLLBACK in PL/pgSQL")
+            ("do ## begin execute 'commit'; end ##", "0A000 EXECUTE of transaction commands is not implemented")
+            ("do ## begin x := 1; end ##", "42601 \"x\" is not a known variable")
+            ("do ## declare x nothing; begin end ##", "42704 type \"nothing\" does not exist")
+            ("do ## declare x int not null := 1; begin x := null; end ##", "22004 null value cannot be assigned to variable \"x\" declared NOT NULL")
+            ("do ## declare x int; begin x := 'a'; end ##", "22P02 invalid input syntax for type integer: \"a\"")
+            ("do ## declare a int; begin perform a from t; end ##", "42702 column reference \"a\" is ambiguous")
+            ("do ## #variable_conflict use_variable\n declare a int := 5; b int; begin select a into b from t limit 1; raise notice '%', b; end ##", "NOTICE 5; DO")
+            ("do ## #variable_conflict use_column\n declare a int := 5; b int; begin select a into b from t order by a limit 1; raise notice '%', b; end ##", "NOTICE 1; DO")
+            ("do ## declare r record; begin raise notice '%', r.x; end ##", "55000 record \"r\" is not assigned yet")
+            ("do ## declare r record; begin select 1 as x into r; raise notice '%', r.x; r.x := 5; raise notice '%', r.x; raise notice '%', r.y; end ##", "NOTICE 1; NOTICE 5; 42703 record \"r\" has no field \"y\"")
+            ("do language nothing 'x'", "42704 language \"nothing\" does not exist")
+            ("do language sql 'select 1'", "0A000 language \"sql\" does not support inline code execution")
+        ])
+    }
+}
+
+test "a recursive block rolls back at either the memory or the nesting limit" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        for (file, mb, reason) in [("small.db", 13u64, "53200 out of memory"), ("large.db", 128u64, "54001 stack depth limit exceeded")] {
+            let db = open(file, Options { memory_mb: mb, ..FEW })?
+            defer db.close()
+            let c = db.connect()?
+            defer c.close()
+            expect_told(mut c, [
+                ("create table said (b text)", "CREATE TABLE")
+                ("do ## declare s text := 'do ' || quote_literal('declare s text; begin select b into s from said; execute s; end'); begin insert into said values (s); execute s; end ##", reason.clone())
+                ("select count(*) from said", "0")
+                ("do ## begin insert into said values ('ok'); end ##; select b from said", "DO; ok")
+            ])
+        }
+    }
+}
+
+test "types and dynamic statements in a block" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        expect_told(mut c, [
+            ("create type mood as enum ('sad', 'happy'); create domain small as int check (value < 10); create domain must as text not null; create table t (a small, m mood, v varchar(3)); insert into t values (1, 'sad', 'abc'), (2, 'happy', 'x')", "CREATE TYPE; CREATE DOMAIN; CREATE DOMAIN; CREATE TABLE; INSERT 0 2")
+            ("do ## declare x small := 3; begin raise notice '%', x; x := x * 4; end ##", "NOTICE 3; 23514 value for domain small violates check constraint \"small_check\"")
+            ("do ## declare x must; begin end ##", "23502 domain must does not allow null values")
+            ("do ## declare x t.a%type; m t.m%type := 'happy'; r t%rowtype; q t; begin x := 9; raise notice '% %', x, m; select * into r from t where t.m = 'sad'; raise notice '% %', r.a, r.v; q.v := 'zz'; raise notice '%', q.v; x := 10; end ##", "NOTICE 9 happy; NOTICE 1 abc; NOTICE zz; 23514 value for domain small violates check constraint \"small_check\"")
+            ("do ## declare v varchar(3); begin v := 'abcd'; end ##", "22001 value too long for type character varying(3)")
+            ("do ## declare n numeric(5, 2) := 1.239; d date := '2026-12-30'; begin raise notice '% %', n, d + 1; n := '7'; raise notice '%', n; end ##", "NOTICE 1.24 2026-12-31; NOTICE 7.00; DO")
+            ("do ## declare n int; begin execute 'select $1 + $2' into n using 3, 4; raise notice '%', n; execute 'create table u (a int); insert into u values (5), (6)'; for n in execute 'select a from u where a > $1 order by a' using 1 loop raise notice '%', n; end loop; end ##", "NOTICE 7; NOTICE 5; NOTICE 6; DO")
+            ("do ## declare n int; begin for n in insert into u values (7), (8) returning a loop raise notice '%', n; end loop; insert into u values (9) returning a into n; raise notice '%', n; end ##", "NOTICE 7; NOTICE 8; NOTICE 9; DO")
+            ("do ## begin execute null; end ##", "22004 query string argument of EXECUTE is null")
+            ("do ## begin execute 'selec 1'; end ##", "42601 syntax error at or near \"selec\"")
+            ("do ## begin execute 'do ' || quote_literal('begin raise notice ''inner''; end'); raise notice 'outer'; end ##", "NOTICE inner; NOTICE outer; DO")
+            ("do ## declare r regclass := 'u'; begin raise notice '%', r; end ##", "NOTICE u; DO")
+            ("do ## begin declare c cursor for select 1; end ##", "0A000 not supported yet: cursors in PL/pgSQL")
+        ])
+    }
+}
+
+/// Runs a script one turn after the other, and looks whether its blocks counted right after each. Gives how many there were.
+fn turns_of(mut c: Connection, script: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { expr.Error } {
+    c.start(script, [])?
+    let turns: u64 = 0
+    loop {
+        c.talk.client.tell_time(session.now_micros())
+        let kit = c.db.take_kit(c.slot)
+        let got = c.talk.step(c.db.house, c.db.bells, mut kit[0].plans, mut kit[0].worker, mut c.batch)
+        c.db.put_kit(c.slot, move kit)
+        std.test.assert_eq("$script: turn $turns", c.talk.client.blocks_add_up(), true)
+        turns += 1
+        match got {
+            .Done { .. } => break
+            .Failed { error } => fail error.clone()
+            _ => ()
+        }
+    }
+    let _ = c.fetch()?
+    turns
+}
+
+test "blocks count what they hold, and leave nothing" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("create table t (a int primary key, b text); insert into t select n, repeat('x', n) from generate_series(1, 300) n")?
+        let all: Vec<str> = [
+            "declare s text := ''; begin for i in 1..50 loop s := s || repeat('ab', i); raise notice '%', length(s); end loop; s := null; raise notice 'gone'; end"
+            "declare r record; begin for r in select * from t order by a loop raise notice '%', r.b; r.b := repeat(r.b, 3); raise notice '%', r.b; end loop; end"
+            "declare x int; y int; begin for x in select a from t where a < 6 loop for y in insert into t values (x + 1000 + (select count(*) from t)) returning a loop raise notice '%', y; end loop; end loop; end"
+            "declare a text[]; begin for i in 1..40 loop a[i] := repeat('y', i); raise notice '%', a[i]; end loop; a := '{}'; raise notice '%', a; end"
+            "declare x int[]; begin foreach x slice 1 in array array[[1, 2], [3, 4], [5, 6]] loop raise notice '%', x; end loop; end"
+            "begin for i in 1..30 loop begin raise notice '%', i; insert into t values (i, 'taken'); exception when unique_violation then raise notice '%', sqlerrm; end; end loop; end"
+            "begin for i in 1..5 loop begin for j in 1..5 loop raise notice '%', j; if j = 3 then raise exception 'all %', repeat('z', 5000); end if; end loop; exception when others then raise notice '%', length(sqlerrm); end; end loop; end"
+            "declare r t; q t%rowtype; begin select * into r from t where a = 300; raise notice '%', r.b; select * into q from t where a = 299; raise notice '%', q.b; execute 'select a, b from t where a = $1' into r using 5; raise notice '%', r.b; end"
+            "<<o>> declare j int; begin for i in 1..3 loop for j in select a from t loop raise notice '%', j; exit o when i = 2; continue when j < 5; exit; end loop; end loop; end"
+            "begin execute 'do ' || quote_literal('declare s text := repeat(''x'', 9000); begin for i in 1..5 loop raise notice ''in''; end loop; end'); raise notice 'out'; end"
+        ]
+        let before: u64 = 0
+        for round in 0..3 {
+            for text in all {
+                let _ = c.run("begin")?
+                let turns = turns_of(mut c, "do $$$$ $text $$$$") catch { e => {
+                    std.test.assert_eq("$text: ${e.code} ${e.message}", true, false)
+                    0
+                } }
+                std.test.assert_eq("$text took $turns", turns > 3, true)
+                let _ = c.take_notices()
+                let _ = c.run("rollback")?
+            }
+            let left = db.memory_used()
+            if round == 0 { before = left }
+            std.test.assert_eq("round $round: $left, and $before after the first", left <= before + 65536, true)
+        }
+    }
+}

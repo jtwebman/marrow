@@ -3,8 +3,10 @@
 -- and writes stock_views.blood. Those without a query have no rows, because Marrow has nothing that they could show.
 
 -- pg_catalog.pg_available_extension_versions
+select 'plpgsql', '1.0', true, true, true, false, 'pg_catalog', null, '$system', 'PL/pgSQL procedural language'
 
 -- pg_catalog.pg_available_extensions
+select 'plpgsql', '1.0', '1.0', '$system', 'PL/pgSQL procedural language'
 
 -- pg_catalog.pg_group
 select rolname, oid, array(select m.member from pg_auth_members m where m.roleid = g.oid)
