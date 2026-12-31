@@ -542,12 +542,21 @@ The user's test (2026-12-27): why does anyone have a database, what do they buil
 - done when: the full set passes with the new pin, and Blood's own tests fail nowhere where they didn't with the old one.
 
 ### S0-O Follow Blood's `dev`
-- status: doing
+- status: done
 - deps: S0-I, S0-N
 - do: as `plan.md` says, "After 0.2.0 we follow Blood's `dev` branch". A commit whose tests passed, our fixes on it, those that upstream has by now dropped, and Blood's old tests that our fixes made wrong corrected. Then the pin, the docs and `AGENTS.md`'s "Upgrading".
 - landed (2026-12-30): Marrow is built with Blood's `dev` at a84a30506 and our fixes that it lacks, the fork's `marrow` branch at 79c247fe5. The released 0.0.28 builds it, so that one has to be installed. Blood's tests that our fixes reach pass on Linux (293 files), after three faults of ours were fixed that only showed there. Marrow's 1,460 tests pass on Windows, Linux (both builds) and the Mac, and none needs the interpreter by itself any more. ARM Linux wasn't tested.
 - must know: a package has to declare every package it uses itself, also one that comes in through another. The next pin brings keepalive for S4-1o, reading a `Mutex` through a pattern (anomalyco/blood#4407) and a fix in `pkg/tls`, both for TLS.
-- left: the instructions and the size, before and after.
+- measured (2026-12-30, Callgrind on Linux, the same Marrow with the old and the new Blood, two runs each, in instructions for each statement):
+
+  | | old | new | |
+  |---|---|---|---|
+  | `select 1` | 28,300 | 27,600 | 3% less |
+  | lookup by key | 41,600 | 40,100 | 3% less |
+  | update by key | 119,100 | 114,100 | 4% less |
+  | the program | 13.18 MB | 11.77 MB | 11% smaller |
+
+  Instructions only: how long they take wasn't measured.
 - done when: Blood's tests for what our fixes touch fail nowhere where plain `dev` passes, Marrow's own tests pass on Windows and Linux, and the instructions for a lookup, an update and `select 1` and the program's size are compared.
 
 ### S0-P Say `pub` where we mean it
@@ -1395,6 +1404,12 @@ After step 6. No benchmarks and no connection tests before it.
 - to know: Blood opens files on Windows so that they can still be deleted, and on NTFS the name is gone at once. Where a disk can't do that, such as exFAT, the name stays until the last handle is closed, so making a file of the same name again could fail. On every system a deleted file keeps its disk space until then, so close the handle before deleting, or space that was given back isn't there. `trim_temp` may cut through the same handle, but no helper may be writing past the end at that time (`TempList.cut` sees to that; history has `cut_history`). A handle that failed must be opened again.
 - done when: a sort of 18 MB with little memory takes about as long on Windows as on Linux, files are deleted and cut as before on Windows and Linux, also while a helper writes and when the database closes, and the tests with crashes and full disks pass.
 - note: measured 2026-12-29 on this PC. A `GROUP BY` on 864 rows with texts of 9,000 characters takes 4.2 s, of which the processor works 0.8 s; on Linux 0.17 s, stock Postgres there 0.08 s. Without Marrow, 18 MB in blocks of 64 KB: 1.2 to 1.5 s when the file is opened for each, 0.01 s with one handle.
+
+### S2-8n A repeatable read and tables that others change: what's left
+- status: todo
+- deps: S2-8j
+- do: rule R57 (`docs/storage.md`) holds, and a8094's review couldn't break it. Three smaller things from that review. 1. Nothing holds a caller of `Store.lock_as_it_is` to the reason it gives, above all `.AsksLater`: let the type force it, so that `Change` can't begin its tasks without having asked. 2. `40001` though the table is the same, because the other transaction only held it strongly and changed something else: `LOCK TABLE t IN SHARE MODE` and then `CREATE TABLE`, `ADD COLUMN IF NOT EXISTS` of a column that's there, or an index that was undone with a savepoint. 3. Another transaction makes a schema after the snapshot, and this one makes a table in it. That works, but the table can't be found until the `COMMIT`: it should work or give `40001`.
+- done when: a caller that forgets the check doesn't compile or fails at once, and tests show that none of these gives `40001` without need or a table that can't be found.
 
 ### S2-8m Open a database whose log lost a region's headers
 - status: todo (after 0.2.0)
