@@ -236,10 +236,30 @@ LISTS = [
     "select (select t.tableoid from pg_class limit 1) = 't'::regclass, id from t order by id", "select x.tableoid from (select 1 as id) x", "select 1 from pg_constraint c join pg_depend d on d.classid = c.tableoid and d.objid = c.oid where false",
 ]
 
+# What someone without any rights may ask. Stock hides 26 settings from them, and we have none of those.
+NOBODY = [
+    LISTS[:2] + ["create role ann", "create view v as select id from t", "comment on table t is 'about t'", "alter table t alter a set default 'secret'", "set role ann"] + LISTS[2:] + [
+        "show search_path", "select count(*) from pg_settings where name in ('config_file', 'data_directory', 'hba_file', 'shared_preload_libraries')", "select current_setting('work_mem')",
+        "set work_mem = '1MB'", "set fsync = off", "select set_config('fsync', 'off', false)", "select castsource::regtype from pg_cast where casttarget = 20 and castsource in (21, 23, 1700) order by 1", "select tableoid::regclass, count(*) from pg_class where relname = 't' group by 1", "select tableoid::regclass from pg_settings limit 1",
+        "select count(*) from pg_statio_all_tables where relname = 't'", "select count(*) from pg_seclabels", "select obj_description('t'::regclass)", "select pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid = 't'::regclass",
+        "select rolname, rolpassword from pg_roles where rolname = 'ann'", "select rolpassword from pg_authid", "select passwd from pg_shadow", "select usename, passwd from pg_user where usename = 'ann'"],
+    ["create role ann", "create table t (id int primary key, a int)", "create table u (id int primary key, a int)", "insert into t values (1, 1), (2, 2)", "insert into u values (1, 1), (3, 3)",
+     "create view seen as select tableoid::regclass as home, id from t", "create view own with (security_invoker) as select tableoid::regclass as home, id from t", "grant select on u, seen, own to ann", "grant select (id, a), insert (id, a), update (a) on t to ann", "grant delete on t to ann", "set role ann"] + (ROWS_HOME := [
+        "select id from t order by id", "select tableoid > 0 from t", "select t.tableoid::regclass, id from t", "select id from t where tableoid = 't'::regclass order by 1", "select id from t order by tableoid, id", "select count(*) from t group by tableoid", "select count(*) from t having min(tableoid) > 0",
+        "select u.id, t.id from u join t using (id)", "select u.tableoid::regclass, t.id from u join t using (id)", "select u.id, t.tableoid::regclass from u join t using (id)", "select u.id from u left join t on t.id = u.id and t.tableoid = 5 order by 1", "select u.id, t.tableoid is null from u left join t using (id) order by 1", "select id from u where exists (select from t where t.tableoid <> u.tableoid) order by 1",
+        "select id from u where tableoid = (select tableoid from t limit 1)", "select id, (select t.tableoid::regclass from t where t.id = u.id) from u order by 1", "with w as (select tableoid from t) select 1 from u, w", "with w as (select tableoid from t) select count(*) from w", "select home, id from seen order by id", "select home, id from own order by id", "select id from own order by id", "select tableoid from seen",
+        "begin", "insert into t values (7, 7) returning id", "rollback", "begin", "insert into t values (7, 7) returning tableoid::regclass", "rollback", "begin", "insert into t values (1, 7) on conflict (id) do update set a = excluded.a where t.tableoid is not null", "rollback", "begin", "update t set a = 5 where id = 1", "rollback", "begin", "update t set a = 5 where tableoid is not null", "rollback", "begin", "update t set a = 5 returning tableoid::regclass", "rollback",
+        "begin", "delete from t where id = 1 returning id", "rollback", "begin", "delete from t where tableoid is null", "rollback", "begin", "delete from t using u where u.id = t.id and u.tableoid is not null", "rollback", "begin", "merge into t using u on t.id = u.id when matched and t.tableoid is not null then delete", "rollback", "begin", "merge into t using u on t.id = u.id when matched then update set a = 9 returning t.tableoid::regclass", "rollback",
+        "prepare p as select tableoid::regclass from t limit 1", "execute p", "select x.tableoid from (select * from t) x", "select tableoid::regclass from (t join u using (id))", "select id from t where id in (select id from u where tableoid is null)"])
+     + ["reset role", "grant select on t to ann", "set role ann"] + ROWS_HOME[:-3] + ["execute p"] + ROWS_HOME[-2:]
+     + ["reset role", "revoke select on t from ann", "alter table u enable row level security", "create policy one on u using (tableoid = 'u'::regclass and id < 3)", "create policy two on u for insert with check (tableoid is not null)", "set role ann", "select id from u", "select id, tableoid::regclass from u",
+        "reset role", "drop policy one on u", "create policy one on u using (exists (select from t where t.tableoid is not null and t.id = u.id))", "set role ann", "select id from u", "reset role", "grant select on t to ann", "set role ann", "select id from u"],
+]
+
 CHOSEN = [
     LISTS,
     *ROW_TYPE_CHANGES,
-    SETTINGS, SIZES, ACCESS,
+    SETTINGS, SIZES, ACCESS, *NOBODY,
     OWNED + SEES + EVERYONE + GIVEN + SEES + EVERYONE + TAKEN + EVERYONE + LEFT + EVERYONE,
     MADE + QUESTIONS,
     MADE + [TYPED] + LINKED + SEEN + VIEWS,
