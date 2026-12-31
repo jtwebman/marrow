@@ -75,7 +75,7 @@ The user wants to hear of each of these when it's made, and can change any of th
   - There are no client certificates (`cert` logins) and no session tickets.
   - **With a certificate, other computers must use TLS,** unless `--allow-plain` says otherwise. That's stricter than Postgres, where one has to write it into `pg_hba.conf`. Most drivers try TLS and quietly go on without it if that fails (`sslmode=prefer`), so a mistake would mean a connection in the open that nobody notices. Programs on this computer may do without.
   - **Logins are bound to their TLS connection** (`SCRAM-SHA-256-PLUS`) if the client can, by the certificate's hash (`tls-server-end-point`), because that's the only way libpq has, also with TLS 1.3.
-  - A proxy in front stays the answer for whoever needs audited TLS, and the docs show one (tried with stock Postgres behind it so far). With it, Marrow sees every client as one from the proxy's computer, and channel binding can't work.
+  - A proxy in front stays the answer for whoever needs audited TLS, and the docs show one that we tested. With it, Marrow sees every client as one from the proxy's computer, and channel binding can't work.
   - AWS-LC, a library that is audited, isn't taken for now: Blood has a package for it (`tls.awslc`), but it's C code in the same process, which our rules don't allow, and as packaged it speaks only TLS 1.3 too. Our calls to TLS stay in one package, so that it can take its place.
 - **Nobody needs `VACUUM`,** it only gives back nearly empty pages, and `VACUUM FULL` is refused.
 - **One file is one database,** and other names are refused.
