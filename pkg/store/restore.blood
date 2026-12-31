@@ -37,21 +37,26 @@ pub fn BackupFile.give_up(move f: BackupFile) needs { std.sys.Fs } {
     if (try std.sys.Fs.remove(building)).is_err() { return }
 }
 
-/// A whole backup, locked, that a database can be made of. `has_log` is whether an earlier try already took its log out.
-pub linear struct FoundBackup { priv file: DbFile, priv end: BackupEnd, priv pieces: Vec<Piece>, priv has_log: bool }
+/// A whole backup, locked, that a database can be made of.
+pub linear struct FoundBackup { priv file: DbFile, priv end: BackupEnd, priv pieces: Vec<Piece> }
 
 pub fn FoundBackup.stamp(b: FoundBackup) -> Vec<u8> { b.file.stamp.clone() }
 
 pub fn FoundBackup.close(move b: FoundBackup) needs { std.sys.Fs } {
-    let FoundBackup { file, end: _, pieces: _, has_log: _ } = move b
+    let FoundBackup { file, end: _, pieces: _ } = move b
     file.close()
 }
 
 /// Checks all of a backup but its pages, and changes nothing. Nothing if someone else has just made a database of it.
-pub fn find_backup(path: str, memory: Memory) -> Option<FoundBackup> needs { std.sys.Fs } fails { Error } {
+pub fn find_backup(path: str, memory: Memory, named: bool = false) -> Option<FoundBackup> needs { std.sys.Fs } fails { Error } {
     let fd = io("open the backup", try std.sys.Fs.open(path, .ReadWrite))?
-    match try check_backup(fd, path, memory) {
-        .Ok(.Some(k)) => .Some(check_lists(opened(move fd, k.end.header.clone(), 0, 0), k)?)
+    match try check_backup(fd, memory) {
+        .Ok(.Some(k)) => {
+            let b = check_lists(opened(move fd, k.end.header.clone(), 0, 0), k)?
+            errdefer b.close()
+            let _ = b.check_destination(path, named)?
+            .Some(move b)
+        }
         .Ok(.None) => {
             std.sys.close_quiet(move fd)
             .None
@@ -63,9 +68,9 @@ pub fn find_backup(path: str, memory: Memory) -> Option<FoundBackup> needs { std
     }
 }
 
-priv struct Checked { priv end: BackupEnd, priv pieces: Vec<Piece>, priv has_log: bool }
+priv struct Checked { priv end: BackupEnd, priv pieces: Vec<Piece> }
 
-priv fn check_backup(fd: std.os.Fd, path: str, memory: Memory) -> Option<Checked> needs { std.sys.Fs } fails { Error } {
+priv fn check_backup(fd: std.os.Fd, memory: Memory) -> Option<Checked> needs { std.sys.Fs } fails { Error } {
     lock_file(fd)?
     let a = read_part(fd, HEADER_AT[0], HEADER_LEN)?
     let b = read_part(fd, HEADER_AT[1], HEADER_LEN)?
@@ -83,29 +88,27 @@ priv fn check_backup(fd: std.os.Fd, path: str, memory: Memory) -> Option<Checked
         let _ = read_piece(fd, at, p)?
         at += p.len
     }
-    let log_at = log_path(path)
-    let has_log = holds_data(log_at)?
-    if has_log && !is_log_of(log_at, pieces)? { fail .LogWithoutDatabase }
-    .Some(Checked { end, pieces, has_log })
+    .Some(Checked { end, pieces })
 }
 
 priv fn check_lists(move o: Opened, k: Checked) -> FoundBackup needs { std.sys.Fs } fails { Error } {
     let Opened { file, writer: _ } = move o
     errdefer file.close()
     if !is_txn_list(read_lists(file, k.end.header)?.txns) { fail .HeaderDamaged }
-    FoundBackup { file: move file, end: k.end.clone(), pieces: k.pieces.clone(), has_log: k.has_log }
+    FoundBackup { file: move file, end: k.end.clone(), pieces: k.pieces.clone() }
 }
 
 /// Turns the backup at `path` into an ordinary database: takes its log and history out, and only then puts the header
 /// in place. A crash anywhere before that leaves the backup as it was.
 pub fn FoundBackup.unpack(move b: FoundBackup, path: str, named: bool = false) needs { std.sys.Fs } fails { Error } {
-    let FoundBackup { file, end, pieces, has_log } = move b
+    let ready = b.check_destination(path, named) catch { e => { b.close(); fail e } }
+    let FoundBackup { file, end, pieces } = move b
     defer file.close()
     let name = root_name(path, named)?
-    if named { check_entry(file.fd, path)? }
+    let base = sidecar_base(path, file.database, named)
     let from = end.pieces_at()
-    if !has_log { unpack_log(file.fd, path, pieces, from)? }
-    unpack_history(file.fd, path, pieces, from, history_block(end.header.page_size))?
+    if !ready { unpack_log(file.fd, path, base, pieces, from)? }
+    unpack_history(file.fd, base, pieces, from, history_block(end.header.page_size))?
     sync_folder_of(path)?
     // Until now the backup itself may have been only in memory.
     io("flush the backup", try std.sys.Fs.sync(file.fd, .Stable))?
@@ -140,16 +143,18 @@ priv fn read_piece(fd: std.os.Fd, at: u64, p: Piece) -> std.bytes.Bytes needs { 
 }
 
 /// The log appears whole or not at all.
-priv fn unpack_log(fd: std.os.Fd, path: str, pieces: Vec<Piece>, from: u64) needs { std.sys.Fs } fails { Error } {
+priv fn unpack_log(fd: std.os.Fd, path: str, base: str, pieces: Vec<Piece>, from: u64) needs { std.sys.Fs } fails { Error } {
     let log_at = log_path(path)
-    let building = new_path(log_at)
+    let building = new_path(log_path(base))
     write_log(fd, building, pieces, from)?
     io("name the log", try std.sys.Fs.rename(building, log_at))?
 }
 
 priv fn write_log(fd: std.os.Fd, building: str, pieces: Vec<Piece>, from: u64) needs { std.sys.Fs } fails { Error } {
-    let out = io("create the log", try std.sys.Fs.open(building, .ReadWriteCreate))?
+    let exists = io("look for the temporary log", try std.sys.Fs.exists(building))?
+    let out = io("create the log", try std.sys.Fs.open(building, if exists { .ReadWriteNoFollow } else { .ReadWriteCreateNew }))?
     defer std.sys.close_quiet(move out)
+    check_entry(out, building)?
     io("empty the log", try std.sys.Fs.truncate(out, 0))?
     let at: u64 = 0
     for p in pieces {
@@ -162,15 +167,106 @@ priv fn write_log(fd: std.os.Fd, building: str, pieces: Vec<Piece>, from: u64) n
 }
 
 priv fn is_log_of(log_at: str, pieces: Vec<Piece>) -> bool needs { std.sys.Fs } fails { Error } {
-    let fd = io("open the log", try std.sys.Fs.open(log_at, .Read))?
+    let fd = io("open the log", try std.sys.Fs.open(log_at, .ReadNonBlockNoFollow))?
     defer std.sys.close_quiet(move fd)
+    check_entry(fd, log_at)?
     let at: u64 = 0
     for p in pieces {
         if p.block.is_some() { continue }
-        if std.hash.xxh64(read_part(fd, at, p.len)?, 0) != p.checksum { return false }
+        let bytes = read_part(fd, at, p.len)?
+        if bytes.len() != p.len || std.hash.xxh64(bytes, 0) != p.checksum { return false }
         at += p.len
     }
     io("measure the log", try std.sys.Fs.size(fd))? == at
+}
+
+/// Standalone history without its log can be replaced, but another name
+/// may still need the same file. Check once per file before touching the WAL.
+priv fn FoundBackup.check_history_links(b: FoundBackup, path: str) needs { std.sys.Fs } fails { Error } {
+    let size = history_block(b.end.header.page_size)
+    let last = 0u64
+    for piece in b.pieces {
+        let .Some(block) = piece.block else { continue }
+        let file = place_in(block, 0, size).file
+        if file == last { continue }
+        last = file
+        let old = history_path(path, file)
+        let fd = std.sys.Fs.open(old, .ReadNonBlockNoFollow) catch {
+            error => {
+                if error.kind is .NotFound { continue }
+                fail .Io { doing: "inspect old rows", error }
+            }
+        }
+        defer std.sys.close_quiet(move fd)
+        check_entry(fd, old)?
+    }
+}
+
+/// Check both at inspection and immediately before the first write. The
+/// database lock protects Marrow writers, including delayed restore attempts.
+priv fn FoundBackup.check_destination(b: FoundBackup, path: str, named: bool) -> bool needs { std.sys.Fs } fails { Error } {
+    check_entry(b.file.fd, path)?
+    let wal = log_path(path)
+    if !named {
+        b.check_history_links(path)?
+        let present = holds_data(wal)?
+        if present && !is_log_of(wal, b.pieces)? { fail .LogWithoutDatabase }
+        return present
+    }
+    let base = sidecar_base(path, b.file.database, true)
+    check_neighbours(path, .Restoring { database: b.file.database })?
+    // Even a log with no changes can belong to someone else.
+    let present = io("look for the backup log", try std.sys.Fs.exists(wal))?
+    if present && !is_log_of(wal, b.pieces)? { fail .UnverifiedFile { path: wal } }
+    let staged = new_path(log_path(base))
+    if io("look for the temporary log", try std.sys.Fs.exists(staged))? && (present || !is_log_of(staged, b.pieces)?) {
+        fail .UnverifiedFile { path: staged }
+    }
+    b.check_old_blocks(base)?
+    present
+}
+
+priv fn FoundBackup.check_old_blocks(b: FoundBackup, base: str) needs { std.sys.Fs } fails { Error } {
+    // Old blocks in a backup are sorted by file and offset. Walk both lists once.
+    let files = history_files_of(base)?
+    files.sort()
+    let size = history_block(b.end.header.page_size)
+    let next: u64 = 0
+    for file in files {
+        while next < b.pieces.len() {
+            if b.pieces[next].block is .Some(block) && place_in(block, 0, size).file >= file { break }
+            next += 1
+        }
+        let old = history_path(base, file)
+        if !is_history_of(old, file, size, b.pieces[next..])? { fail .UnverifiedFile { path: old } }
+    }
+}
+
+/// A previous restore may have stopped after any whole block. Check the gaps
+/// that write_block filled with zeros too. No other bytes may be discarded.
+priv fn is_history_of(path: str, file: u64, size: u64, pieces: [Piece]) -> bool needs { std.sys.Fs } fails { Error } {
+    let fd = io("open old rows", try std.sys.Fs.open(path, .ReadNonBlockNoFollow))?
+    defer std.sys.close_quiet(move fd)
+    check_entry(fd, path)?
+    let len = io("measure old rows", try std.sys.Fs.size(fd))?
+    let end: u64 = 0
+    for p in pieces {
+        let .Some(block) = p.block else { break }
+        let at = place_in(block, 0, size)
+        let start = at.offset.to_u64()
+        if at.file != file || start < end || p.len == 0 || start + p.len > len { return false }
+        while end < start {
+            let n = std.num.min(size, start - end)
+            let gap = read_part(fd, end, n)?
+            if gap.len() != n || !all_zero(gap) { return false }
+            end += n
+        }
+        let bytes = read_part(fd, start, p.len)?
+        if bytes.len() != p.len || std.hash.xxh64(bytes, 0) != p.checksum { return false }
+        end += p.len
+        if end == len { return true }
+    }
+    false
 }
 
 priv fn unpack_history(fd: std.os.Fd, path: str, pieces: Vec<Piece>, from: u64, size: u64) needs { std.sys.Fs } fails { Error } {

@@ -22,27 +22,58 @@ priv fn find_new_file(path: str) -> Opened needs { std.sys.Fs } fails { Error } 
     opened(move fd, header, 0, 0)
 }
 
-/// The only possible neighbours before publication are the staging file and log.
-/// Reject other files even if their names differ only in case.
-priv fn check_pair(path: str) needs { std.sys.Fs } fails { Error } {
+/// The primary file and WAL have stable names. History, redo and temporary
+/// files belong to a particular lifetime of a database, even if its name is reused.
+priv fn sidecar_base(path: str, database: u64, named: bool) -> str {
+    if named { "$path-$database" } else { path.clone() }
+}
+
+priv fn is_sidecar(base: str, name: str) -> bool {
+    if name == temp_path(base) { return true }
+    let prefix = "$base-history-"
+    if !name.starts_with(prefix) { return false }
+    let end = if name.ends_with(REDO) { name.len() - REDO.len() } else { name.len() }
+    if end <= prefix.len() { return false }
+    let number = file_number(name[prefix.len()..end]) ?? return false
+    number > 0 && number <= MAX_HISTORY && (name == history_path(base, number) || name == redo_path(base, number))
+}
+
+@derive(Copy)
+priv enum Neighbours { Empty, Staged, Active { database: u64 }, Restoring { database: u64 } }
+
+/// Validate all reserved names under the database lock before recovery can
+/// delete or recycle anything. This also applies to opens by full path.
+priv fn check_neighbours(path: str, how: Neighbours) needs { std.sys.Fs } fails { Error } {
     let folder = folder_of(path)
     let name = name_of(path)
+    if name != std.text.ascii_lower_str(name) { fail .UnverifiedFile { path: path.clone() } }
     let prefix = "$name-"
     let count: u64 = 0
     for entry in io("list the database root", try std.sys.Fs.list(if folder.is_empty() { "." } else { folder }))? {
         let lower = std.text.ascii_lower_str(entry.name)
         if lower != name && !lower.starts_with(prefix) { continue }
-        if !(entry.kind is .File) || entry.name != new_path(name) && entry.name != log_path(name) {
-            fail .UnverifiedFile { path: std.path.join(folder, entry.name) }
+        let file = std.path.join(folder, entry.name)
+        let allowed = match how {
+            .Empty => false
+            .Staged => lower == new_path(name) || lower == log_path(name)
+            .Active { database } => lower == name || lower == log_path(name) || is_sidecar(sidecar_base(name, database, true), lower)
+            .Restoring { database } => {
+                let base = sidecar_base(name, database, true)
+                lower == name || lower == log_path(name) || lower == new_path(log_path(base)) ||
+                    is_sidecar(base, lower) && lower != temp_path(base) && !lower.ends_with(REDO)
+            }
         }
+        if !allowed || lower != entry.name || !(entry.kind is .File) { fail .UnverifiedFile { path: file } }
+        let info = io("inspect a database file", try std.sys.Fs.stat(file))?
+        if !(info.kind is .File) || info.nlink > 1 { fail .UnverifiedFile { path: file } }
         count += 1
     }
-    if count != 2 { fail .UnverifiedFile { path: path.clone() } }
+    if how is .Staged && count != 2 { fail .UnverifiedFile { path: path.clone() } }
 }
 
 priv fn initial_image(fd: std.os.Fd, path: str) -> Header needs { std.sys.Fs } fails { Error } {
     let building = new_path(path)
-    check_pair(path)?
+    check_neighbours(path, .Staged)?
     check_entry(fd, building)?
     let bytes = std.bytes.Bytes.new()
     let _ = io("read the new database", try std.sys.Fs.read_at(fd, 0, SLOTS_AT + 1, mut bytes))?

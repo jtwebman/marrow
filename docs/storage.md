@@ -4,7 +4,7 @@ How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this s
 
 ## The short version
 
-- A database is `app.db` (pages) and `app.db-wal` (the log). Beside them are `app.db-history-1`, `-2` and so on (old row versions, and room for more), and while it's open maybe `app.db-temp` (rows that a statement holds but that don't fit in memory).
+- A database is `app.db` (pages) and `app.db-wal` (the log). While it is open it may use files for old row versions and rows that don't fit in memory. For a standalone database these are `app.db-history-1`, `-2` and so on, and `app.db-temp`. Named databases include their database ID in those paths.
 - Pages have a **number** that never changes and a **slot** in the file that does. Writing a page always uses a free slot, and a **page map** says which slot holds which page.
 - A **checkpoint** is a page map that's safely on disk. Nothing it points to is overwritten until the next checkpoint has fully replaced it, so a crash always finds a whole tree.
 - A commit is safe once its log records are flushed. After a crash we load the last checkpoint, replay the log, then undo whatever didn't commit.
@@ -72,6 +72,10 @@ SQLite's 2010 to 2026 corruption bug was a checkpoint and a writer disagreeing a
 A creator locks `app.db-new` before making the WAL. It flushes the WAL and the directory before writing the data headers. It flushes the new data file before renaming it to `app.db`, then flushes the directory. A standalone creator can reuse an empty log. It leaves a staging file with a valid named header alone.
 
 In a root, a retry with creation enabled can publish an unfinished pair. Only `app.db-new` and `app.db-wal` may occupy that name. Marrow locks the staging file and checks the exact initial image, including the two checksummed headers, filename and zero padding. Every WAL region must have its original two headers and an empty body. After checking the catalog stamp Marrow verifies both files again under the same lock. The first header was flushed before writing the second, so a retry rewrites and flushes the second first. No additional identity file is needed. Partial or ambiguous pairs stay in place.
+
+After publication the database ID separates files left by different uses of the same name. For example, a database with ID 99 can use `app.db-99-history-1`, `app.db-99-history-1-redo` and `app.db-99-temp`. Opening by full path uses the same names. Before recovery, Marrow checks the reserved names under the file lock and refuses unexpected files, alternative spellings and links. The directory must stay private while the database is open.
+
+During restore the temporary WAL uses `app.db-99-wal-new`. Before resuming, Marrow checks the WAL against the backup and checks previously restored history blocks and their zero padding. If a file cannot be verified, the restore stops and leaves it intact.
 
 Every start is the same, crash or not. **R43. Whatever is refused stays as it was, byte for byte,** with every file beside it: first come all the checks, and only then the first write. So `find_store` does steps 1 to 4 and changes nothing, and `begin` does the rest. In between, whoever uses the store looks at its **stamp**, up to 1 KB in the header that's given when the database is made and never changes. It can't be kept in a table, because after a crash that may be only in the log. A backup is checked the same way before it's unpacked, except for its pages.
 

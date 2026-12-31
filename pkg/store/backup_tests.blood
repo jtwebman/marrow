@@ -340,6 +340,168 @@ test "a slow backup keeps neither the log nor the file from being used again, wh
     }
 }
 
+priv fn restore_directly(from: str, to: str) needs { std.sys.Fs } fails { Error } {
+    let .Some(b) = find_backup(from, .Frames { frames: MIN_FRAMES })? else { fail .NotMarrow }
+    b.unpack(to)?
+}
+
+test "unpacking a backup cannot replace the log of a different destination" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let x = sample_backup()?
+        write_backup(COPY_PATH, x.bytes)?
+        let path = "shop.db"
+        let means = Means { memory: .Frames { frames: MIN_FRAMES }, reserve: .Nothing, named: true }
+        let tree = {
+            let OpenStore { store: s, writer: pw } = create_store_with(path, NewFile { database: 42, ..NEW_FILE }, means, 2)?
+            defer s.close()
+            let t = s.create_tree(7)?
+            put_rows(s, mut pw, t, 0, 3)?
+            s.flush()?
+            t
+        }
+        let log = std.sys.Fs.read(log_path(path))?
+        faultdisk.Control.trace(true)
+        let got = try restore_directly(COPY_PATH, path)
+        std.test.assert_eq("the other database keeps its WAL", std.sys.Fs.read(log_path(path))? == log, true)
+        assert got is .Err(.InUse) && faultdisk.Control.ops().is_empty()
+        assert std.sys.Fs.read(COPY_PATH)? == x.bytes
+        faultdisk.Control.power_off(1)
+        let OpenStore { store: s, writer: pw } = open_store_with(path, means, 3)?
+        defer s.close()
+        assert count_rows(s, mut pw, tree)? == 3
+        restore_directly(COPY_PATH, COPY_PATH)?
+        assert opened_shows(COPY_PATH, x.t, x.rows)? == .None
+    }
+}
+
+test "standalone restore refuses linked history before writing the log" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let x = sample_backup()?
+        let old = history_path(COPY_PATH, sample_history(x)?)
+        let kept = Vec.filled<u8>(512, 9)
+        std.sys.Fs.write("kept", kept)?
+        write_backup(COPY_PATH, x.bytes)?
+        faultdisk.Control.save(1)
+        for hard in [true, false] {
+            for delayed in [true, false] {
+                assert faultdisk.Control.restore(1)
+                let got = try {
+                    if delayed {
+                        let .Some(b) = find_backup(COPY_PATH, .Frames { frames: MIN_FRAMES })? else { fail Error.NotMarrow }
+                        let linked = try link_history(old, hard)
+                        faultdisk.Control.trace(true)
+                        let unpacked = try b.unpack(COPY_PATH)
+                        linked?
+                        unpacked?
+                    } else {
+                        link_history(old, hard)?
+                        faultdisk.Control.trace(true)
+                        find_store(COPY_PATH, .Frames { frames: MIN_FRAMES })?.close()
+                    }
+                }
+                assert std.sys.Fs.read("kept")? == kept && std.sys.Fs.read(COPY_PATH)? == x.bytes
+                assert got.is_err() && faultdisk.Control.ops().is_empty()
+                assert !std.sys.Fs.exists(log_path(COPY_PATH))?
+                std.sys.Fs.remove(old)?
+                restore_directly(COPY_PATH, COPY_PATH)?
+                faultdisk.Control.power_off(5)
+                assert opened_shows(COPY_PATH, x.t, x.rows)? == .None
+            }
+        }
+    }
+}
+
+priv fn link_history(path: str, hard: bool) needs { std.sim.Disk } fails { Error } {
+    let op: std.sim.SimOp = if hard { .Link { from: "kept", to: path.clone() } } else { .Symlink { target: "kept", link: path.clone() } }
+    let _ = io("link history", try std.sim.Disk.run(op))?
+}
+
+test "a named backup leaves unverified files alone even when the backup itself belongs here" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let means = Means { memory: .Frames { frames: MIN_FRAMES }, reserve: .Nothing, named: true }
+        let OpenStore { store: s, writer: pw } = create_store_with(TREE_PATH, NEW_FILE, means, 7)?
+        defer s.close()
+        let b = s.begin_backup(mut pw)?
+        let backup = rest_of(s, mut b)?
+        write_backup(COPY_PATH, backup)?
+        let wal = log_path(COPY_PATH)
+        let history = history_path(COPY_PATH, 1)
+        let base = sidecar_base(COPY_PATH, NEW_FILE.database, true)
+        faultdisk.Control.save(1)
+        for path in [new_path(log_path(base)), new_path(wal), temp_path(COPY_PATH), "$history-redo", history.clone(), wal.clone(), temp_path(base), redo_path(base, 1), history_path(base, 1)] {
+            assert faultdisk.Control.restore(1)
+            if path == wal {
+                // This log has no records yet. Its headers still identify a different owner.
+                let OpenLog { log, writer: _, replay: _ } = create_log(wal, LogOf { database: 17, page_size: 4096, bare: true }, 4)?
+                log.close()
+            } else { std.sys.Fs.write(path, [1, 2, 3])? }
+            let before = std.sys.Fs.read(path)?
+            faultdisk.Control.trace(true)
+            let got = try {
+                let OpenStore { store: copy, writer: _ } = open_store_with(COPY_PATH, means, 8)?
+                copy.close()
+            }
+            std.test.assert_eq(path, std.sys.Fs.exists(path)?, true)
+            assert std.sys.Fs.read(path)? == before && std.sys.Fs.read(COPY_PATH)? == backup
+            std.test.assert_eq(path, got is .Err(.UnverifiedFile { path: bad }) && bad == path, true)
+            assert faultdisk.Control.ops().is_empty()
+        }
+    }
+}
+
+test "a named backup resumes with its own staged log or restored history after a crash" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let x = sample_backup()?
+        let .Some(note) = Note.either(x.bytes, []) else { assert false; return }
+        write_backup(COPY_PATH, x.bytes)?
+        let means = Means { memory: .Frames { frames: MIN_FRAMES }, reserve: .Nothing, named: true }
+        let log = new_path(log_path(sidecar_base(COPY_PATH, note.database, true)))
+        let old = history_path(sidecar_base(COPY_PATH, note.database, true), sample_history(x)?)
+        faultdisk.Control.save(1)
+        faultdisk.Control.trace(true)
+        {
+            let OpenStore { store: s, writer: _ } = open_store_with(COPY_PATH, means, 8)?
+            s.close()
+        }
+        let ops = faultdisk.Control.ops()
+        let (rename, header): (u64, u64) = (0, 0)
+        let flushed = false
+        for i in 0..ops.len() {
+            if ops[i].path == log && ops[i].what is .Flush { flushed = true }
+            if flushed && ops[i].path == log && ops[i].what is .Name { rename = i + 1 }
+            if ops[i].path == COPY_PATH && ops[i].what is .Write { header = i + 1; break }
+        }
+        assert rename > 0 && header > rename
+        for (at, file, fault) in [(rename, log, faultdisk.Fault.Kill), (header, old, .CutBefore)] {
+            assert faultdisk.Control.restore(1)
+            faultdisk.Control.arm(fault, at, 0)
+            let got = try {
+                let OpenStore { store: s, writer: _ } = open_store_with(COPY_PATH, means, 8)?
+                s.close()
+            }
+            assert got is .Err(.Io { .. })
+            if fault is .Kill { faultdisk.Control.kill() } else { faultdisk.Control.power_off(5) }
+            assert std.sys.Fs.read(COPY_PATH)? == x.bytes && std.sys.Fs.exists(file)?
+            faultdisk.Control.save(2)
+            // The same filename with a different last byte is no longer ours to replace.
+            let bytes = std.sys.Fs.read(file)?
+            bytes[bytes.len() - 1] ^= 1
+            std.sys.Fs.write(file, bytes)?
+            faultdisk.Control.trace(true)
+            assert (try { find_store_with(COPY_PATH, means)?.close() }) is .Err(.UnverifiedFile { path }) && path == file
+            assert faultdisk.Control.ops().is_empty()
+            assert faultdisk.Control.restore(2)
+            {
+                let OpenStore { store: s, writer: pw } = open_store_with(COPY_PATH, means, 9)?
+                defer s.close()
+                assert look_at(s, mut pw, x.t, x.rows)?.wrong.is_none()
+            }
+            faultdisk.Control.power_off(7)
+            assert opened_shows(COPY_PATH, x.t, x.rows)? == .None
+        }
+    }
+}
+
 test "a backup binds to its destination in a root and stays movable outside it" {
     provide { std.sys.MemFs } {
         let means = Means { memory: .Frames { frames: MIN_FRAMES }, reserve: .Nothing, named: true }

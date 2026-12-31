@@ -615,6 +615,7 @@ Before step 5, because everything should work before we test connections and spe
 - Creation and backup hold the temporary file lock while handling the WAL and cleanup. A named create retry can finish a complete, verified staging file and empty WAL. Tests cover a competing creator, mismatched files, failed flushes and a second power cut. Incomplete pairs stay untouched.
 - `has_database_privilege` checks the selected database OID before granting privileges, including for superusers. Tests use independent grants in two databases.
 - A named database rejects a WAL with a valid region header from another database before recovery writes. The same check applies when opening the full path. A torn header can still be recovered from the other copy.
+- Named history, redo and temporary files include the database ID. Opening and restoring reject stale names and links before cleanup. Interrupted restores verify both WAL and history. Development roots with the previous temporary filenames require fresh files. No format bump.
 - EF Core matches PostgreSQL on 44 of 45 steps. The remaining step calls `EnsureDeleted()` and stops at `DROP DATABASE` with `0A000`.
 - next: durable create/drop, authorization and lifecycle management, login routing with shared resources, and SQL and system tables. The listener still serves one file.
 - done when: cross-database isolation and recovery tests pass, and Prisma, EF Core, Django and Rails can create and remove test databases on one server.
