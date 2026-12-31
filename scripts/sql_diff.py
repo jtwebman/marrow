@@ -1147,22 +1147,6 @@ def holds_what_it_passed_over(before, script):
     return bool(held - {session(lines[-1])})
 
 
-def key_share_met_a_commit(a, b, before, script):
-    """Whether a FOR KEY SHARE that waited has other rows, and someone it didn't wait for has changed some since it began."""
-    lines = script.split("\n")
-    ends = session(lines[-1])
-    for who, x in who_waits(before, script).items():
-        if not re.search(r"\bfor key share\b", x):
-            continue
-        mine = [re.search(r"\t%s\t(ok\t.*?)(?=\t@\d\t|$)" % who, y) for y in (a, b)]
-        if not all(mine) or mine[0][1] == mine[1][1] or a.replace(mine[0][1], "") != b.replace(mine[1][1], ""):
-            continue
-        began = max(i for i, y in enumerate(lines) if session(y) == who)
-        if any(re.match(r"(@\d )?update ", y) and session(y) not in (who, ends) for y in lines[began + 1:]):
-            return True
-    return False
-
-
 def keeps_its_snapshot(script, who=None):
     lines = script.split("\n")
     begun = [x for x in lines if session(x) == (who or session(lines[-1])) and re.match(r"(@\d )?begin", x)]
@@ -1398,8 +1382,6 @@ def allowed(statement, a, b, before, script):
         return "a query that can't give rows isn't looked at any further"
     if "nullable side of an outer join" in a and b.startswith("ok\tSELECT") and re.search(r"\blateral \(select [^()]* where ", statement):
         return "the WHERE of a LATERAL query leaves no row that an outer join filled up"
-    if key_share_met_a_commit(a, b, before, script):
-        return "FOR KEY SHARE gives the newest row, though it didn't have to wait for it"
     if a.startswith("err") and b.startswith("err") and any(re.match(r"err\t0A000\tFOR [A-Z ]+ (is not allowed with|cannot be applied to) ", x) for x in (a, b)):
         return "another mistake than that it can't lock"
     # heap_lock_updated_tuple goes on to the row's newer versions and waits there, whatever the clause says.
