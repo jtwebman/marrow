@@ -122,30 +122,84 @@ priv fn Binder.json_access(mut b: Binder, value: u32, steps: sql.List<sql.Step>,
     id
 }
 
-/// `SET a[2] = value`: the whole new array. `before` is what an assignment to another part of the column made of it.
+/// `SET a[2].x = value`: the whole new column. Another assignment to a part of it may have changed it already.
 pub fn Binder.put_part(mut b: Binder, before: Option<Bound>, column: Column, place: Place, steps: sql.List<sql.Step>, at: u32, value: Bound) -> Bound fails { Error } {
     b.open(.Set)
-    let sliced = b.is_slice(steps, at)?
-    let item = b.item_of(.Some(column.of), at)?
     // Nobody sees what the rest of it is, so changing it takes no right to read.
     let was = std.mem.replace(mut b.is_quiet, true)
     let whole = if before is .Some(x) { x.node } else { b.column_node(place, at) }
     b.is_quiet = was
+    let made = b.replace_part(whole, column.name, steps, at, value.node)?
+    b.close(made)
+}
+
+/// Descend through fields and runs of subscripts. Keep each old value once while changing what's inside it.
+priv fn Binder.replace_part(mut b: Binder, whole: u32, column: str, steps: sql.List<sql.Step>, at: u32, value: u32) -> u32 fails { Error } {
+    let n = b.node(whole)
+    let of = n.of ?? .Text
+    let first = b.ast.step(b.ast.item(steps, 0))
+    if first is .Star { fail b.error("0A000", "row expansion via \"*\" is not supported here", at) }
+    if first is .Field(text) {
+        let name = b.ast.text(text).to_owned()
+        let fields = b.fields_of(of)
+        let .Some(i) = b.env.field_named(fields, name) else {
+            let what = "cannot assign to field \"$name\" of column \"$column\""
+            if !of.is_row() { fail b.error("42804", "$what because its type ${b.name_of(of)} is not a composite type", at) }
+            fail b.error("42703", "$what because there is no such column in data type ${b.name_of(of)}", at)
+        }
+        let f = fields[i]
+        let old = b.keep(whole)
+        let given = if steps.len > 1 {
+            let part = b.field_at(b.reuse(old), i, at)?
+            b.replace_part(part, column, sql.List { start: steps.start + 1, len: steps.len - 1 }, at, value)?
+        } else {
+            let fit = b.coerce(value, f.of, f.typmod, .Assignment, sql.NOWHERE)? ?? {
+                let message = "subfield \"$name\" is of type ${b.name_of(declared(f.of, f.domain))} but expression is of type ${b.shown_of(value)}"
+                fail hinted(b.error("42804", message, at), "You will need to rewrite or cast the expression.")
+            }
+            b.as_domain(fit, f.domain, false, sql.NOWHERE)?
+        }
+        let index = put_const(mut b.now.all, .Int4(i.to_i32()), .Some(.Int4), at)
+        let args = put_ids(mut b.now.all, [b.reuse(old), index, given])
+        let kind = Kind.Call { function: number_of("(.)="), args, strict: false, fixed: true }
+        let id = put(mut b.now.all, Node { kind, of: n.of, typmod: n.typmod, start: at })
+        return b.release(old, b.as_domain(id, n.domain, false, at)?)
+    }
+    let end: u32 = 1
+    while end < steps.len && b.ast.step(b.ast.item(steps, end)) is .Index(_) | .Slice { .. } { end += 1 }
+    let indices = sql.List { len: end, ..steps }
+    let sliced = b.is_slice(indices, at)?
+    let item = b.item_of(n.of, at)?
     let args: Vec<u32> = [whole]
-    b.subscripts(steps, sliced, at, mut args)?
-    let to = if sliced { column.of } else { item }
-    let items = b.items_of(column.domain)
+    b.subscripts(indices, sliced, at, mut args)?
+    let to = if sliced { of } else { item }
+    let items = b.items_of(n.domain)
     let domain = if sliced { items } else { item_domain(items) }
-    let given = b.coerce(value.node, to, column.typmod, .Assignment, sql.NOWHERE)? ?? {
-        let message = "subscripted assignment to \"${column.name}\" requires type ${b.name_of(declared(to, domain))} but expression is of type ${b.shown_of(value.node)}"
-        fail hinted(b.error("42804", message, b.at(value.node)), "You will need to rewrite or cast the expression.")
+    let kept: Vec<Kept> = []
+    let given = if end < steps.len {
+        // Reading and replacing the element must use the very same subscripts, even for nextval().
+        for i in 0..args.len() {
+            let k = b.keep(args[i])
+            kept.push(k)
+            args[i] = b.reuse(k)
+        }
+        let read = put_ids(mut b.now.all, args)
+        let get = Kind.Call { function: number_of(if sliced { "[:]" } else { "[]" }), args: read, strict: !sliced, fixed: true }
+        let part = put(mut b.now.all, Node { kind: get, of: .Some(to), typmod: n.typmod, domain, start: at })
+        b.replace_part(part, column, sql.List { start: steps.start + end, len: steps.len - end }, at, value)?
+    } else {
+        b.coerce(value, to, n.typmod, .Assignment, sql.NOWHERE)? ?? {
+            let message = "subscripted assignment to \"$column\" requires type ${b.name_of(declared(to, domain))} but expression is of type ${b.shown_of(value)}"
+            fail hinted(b.error("42804", message, b.at(value)), "You will need to rewrite or cast the expression.")
+        }
     }
     args.push(b.as_domain(given, domain, false, sql.NOWHERE)?)
     let list = put_ids(mut b.now.all, args)
     let kind = Kind.Call { function: number_of(if sliced { "[:]=" } else { "[]=" }), args: list, strict: false, fixed: true }
-    let id = put(mut b.now.all, Node { kind, of: .Some(column.of), typmod: column.typmod, domain: items, start: at })
-    let made = b.as_domain(id, column.domain, false, at)?
-    b.close(made)
+    let id = put(mut b.now.all, Node { kind, of: n.of, typmod: n.typmod, domain: items, start: at })
+    let made = b.as_domain(id, n.domain, false, at)?
+    while (try kept.pop()) is .Ok(k) { made = b.release(k, made) }
+    made
 }
 
 priv fn Binder.is_slice(b: Binder, steps: sql.List<sql.Step>, at: u32) -> bool fails { Error } {
