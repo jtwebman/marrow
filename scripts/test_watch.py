@@ -58,7 +58,7 @@ class WatchTests(unittest.TestCase):
     def test_replay_and_duplicate_reports(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(watch, "STATE", Path(folder)), \
                 patch.object(watch, "TREE", dev.ROOT), patch.object(watch, "compiler", return_value="blood"), \
-                patch.object(watch, "execute", return_value=(1, "assert mismatch at a.blood:45 seed=8 bt1_TEST")) as run:
+                patch.object(watch, "execute", return_value=(1, "assert mismatch at a.blood:45 seed=8\n  original: bt1_TEST")) as run:
             result = watch.batch(0, "a" * 40)
             self.assertEqual(result["result"], "failed")
             self.assertTrue(result["reproduced"])
@@ -67,6 +67,18 @@ class WatchTests(unittest.TestCase):
             reports = list((Path(folder) / "failures").glob("*.json"))
             self.assertEqual(len(reports), 1)
             self.assertEqual(json.loads(reports[0].read_text())["commit"], "a" * 40)
+
+    def test_fuzzer_replays_exact_reduced_tape_with_engine(self):
+        tape = "bt1_60_plpgsql.blocks with a few tokens changed are read or refused_0_12_z2_7_0"
+        frame = "  stack:\n  plpgsql:plpgsql.Reader.query"
+        first = (f"  original: bt1_60_plpgsql.blocks with a few tokens changed_0_1\r\n"
+                 f"  reduced: {tape}\r\n  rerun: blood test --replay '{tape}' --engine vm\r\n{frame}")
+        with tempfile.TemporaryDirectory() as folder, patch.object(watch, "STATE", Path(folder)), \
+                patch.object(watch, "TREE", dev.ROOT), patch.object(watch, "compiler", return_value="blood"), \
+                patch.object(watch, "execute", side_effect=[(1, first), (1, frame)]) as run:
+            result = watch.batch(0, "a" * 40)
+            self.assertTrue(result["reproduced"])
+            self.assertEqual(run.call_args.args[0], ["blood", "--no-color", "test", "--replay", tape, "--engine", "vm"])
 
     def test_no_reproduction_if_second_run_passes(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(watch, "STATE", Path(folder)), \

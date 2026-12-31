@@ -138,7 +138,7 @@ def execute(cmd, seconds):
 
 def failure_key(name, output):
     lines = [line for line in output.splitlines() if re.search(
-        r"(?i)assert|trap|panic|\.blood:\d+|mismatch|^difference|^error|^  (stock|ours):", line)]
+        r"(?i)assert|trap|panic|\.blood:\d+|mismatch|^difference|^error|^  (stock|ours):|^  \w+:\w+\.", line)]
     signature = "\n".join(lines[:3]) or output.split("seed=")[0][-500:]
     stable = re.sub(r"bt1_\S+|0x[\da-fA-F]+|\d+", "#", signature)
     return name + "-" + hashlib.sha256(stable.encode()).hexdigest()[:16]
@@ -191,8 +191,16 @@ def batch(slot, commit):
         return {**record, "result": "pass", "output": output[-500:]}
     if name == "postgres" and not status and re.search(r"\b[1-9]\d* statements took too long", output):
         return {**record, "result": "incomplete", "reason": "PostgreSQL skipped timed-out statements"}
-    token = re.search(r"\bbt1_[A-Za-z0-9_-]+", output)
-    replay = [cmd[0], "--no-color", "test", "--replay", token[0]] if token else cmd
+    # Blood embeds the full test name in the tape. Keep it as one argument and
+    # prefer the minimized case. Never execute a command copied from a log.
+    token = (re.search(r"(?m)^ *reduced: (bt1_[^\r\n]+)", output)
+             or re.search(r"(?m)^ *original: (bt1_[^\r\n]+)", output)) if record["seed"] is None else None
+    replay = cmd
+    if token:
+        replay = [cmd[0], "--no-color", "test", "--replay", token[1].strip()]
+        engine = re.search(r"(?m)^ *rerun: .* --engine (vm|native)\b", output)
+        if engine:
+            replay.extend(["--engine", engine[1]])
     # Only call it reproduced when the same case fails again with the same diagnostic.
     confirmed = False
     if status and (token or record["seed"] is not None):
