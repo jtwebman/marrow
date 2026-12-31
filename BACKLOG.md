@@ -62,7 +62,7 @@ Along with the full checks in `docs/building.md`, run the following once a relea
 - **Release review** The catalog adds attribute records, links from row types to tables and a row type number on each table. Named values retain attribute positions. Composite types reserve numbers from 2^30 to 2^31 − 1 formerly available to enums and domains. Review format numbers when preparing a requested release. During development use fresh files and leave format 8 unchanged.
 - Remaining checks on new databases
   - Fuzz the binary and the text form of rows for a long time, with rows in arrays in rows: nesting has an end, and memory is counted before it is taken.
-  - Check SQL-level exhaustion of object and composite IDs. Expect `54000` and verify that operations needing no new ID still work.
+  - SQL tests now cover an occupied composite ID, lookup after reopening and `54000` when object IDs run out, with updates still working. Exercise exhaustion of the entire composite search window separately.
   - Numbers of types are given again only after all others: two that make types at once never get the same one, a crash or a rollback neither loses a place nor gives it twice, kept plans, prepared statements and cursors never take a new type for an old one with its number, and an older snapshot never sees the new one.
   - Extend recovery coverage to other attribute changes, nested dependencies and additional fault modes. Compare random statements against stock. Reserve full package and driver runs for release work.
 
