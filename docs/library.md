@@ -12,6 +12,22 @@ marrow app.db "copy t from stdin (format csv)" < rows.csv
 marrow app.db "copy t to stdout" > rows.txt
 ```
 
+## Named databases in a directory
+
+The shell and library can open separate databases in an existing private directory. For example, after making a directory named `data`, run
+
+```sh
+marrow --root data shop "create table items (id int primary key)"
+marrow --root data shop_test "select current_database()"
+marrow --root data shop "select * from items"
+```
+
+The library calls are `marrow.open_in("data", "shop", options)` and `marrow.open_in("data", "shop_test", options)`. Each handle has its own memory budget, transactions and file lock. Set `options.create` to `false` to require an existing database. A missing name then gives `3D000`.
+
+Use 1 to 63 lowercase ASCII letters, digits, underscores or hyphens. A leading hyphen and Windows device names are reserved. Use a directory under your control. Nobody else should be able to replace its files or links while Marrow is using it.
+
+The two databases use `shop.db` and `shop_test.db`. Each has its own `-wal` and may create history or temporary files. Keep those names for Marrow. Copying a live `.db` file alone can lose commits. See [storage and recovery](storage.md). The server still serves a single file per listener.
+
 ## marrow schema
 What's in a database, for people and for an AI that has to learn it without asking the system tables one question after another. It changes nothing.
 

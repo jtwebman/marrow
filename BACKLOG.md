@@ -5,13 +5,13 @@ Status is `todo`, `doing` (begun), `built` (on `main` and through `blood check`,
 
 ## Where we are (2026-12-30)
 - **Development resumed.** Focused checks during development and a separate continuous tester. Data loss, corruption or wrong answers take priority. No release requested.
-- **Released:** 0.0.1 and 0.2.0. 0.2.1, which fixes that 0.2.0 can lose data when tables change beside a `REPEATABLE READ` transaction, is finished and tested on `release/0.2.1`, and stays unpublished (the user's call). Its fixes are on `main`.
+- **Released** 0.0.1 and 0.2.0. The fix for 0.2.0 losing rows during certain concurrent schema changes and repeatable reads is on `main`. No further release has been requested.
 - **On `main` since 0.2.0:** TLS 1.3, `EXPLAIN`, `pg_stat_activity`, keepalive, memory that's paid before a statement starts, unique keys held at the row, and what Rails, Hibernate and others ask as they connect. All of it passes `blood check` together. Lint and tests haven't run since the parts were joined.
-- **Begun, not on `main`:** TLS 1.2, `DO` and composite types, all on the local branch `with-composite`.
+- **In local integration** TLS 1.2, `DO` and composite types are together on `integrate/claude`. Its workspace check and lint passed. The original `with-composite` worktree retains its uncommitted work.
 
 ## What comes first
 **Development order (2026-12-30).** Finish one change at a time, including its focused tests. After the work already begun, prioritize storage invariants (S2-8g, S2-8n), multiple databases (S6-14f), memory and disk limits (S4-1p, S2-8e, S4-4), then serializable transactions (S6-12). Continue with the remaining items below.
-1. **What's begun:** S6-13e (TLS 1.2), S6-14d (`DO`) and the composite types of S6-10h, joined and merged. Then Blood's newest `dev`: the local branch `pin3-dev` of our Blood clone has our fixes on their 25e5aa212, without TLS 1.2, and isn't built or tested yet.
+1. **What's begun** Finish validating S6-13e, S6-14d and S6-10h in `integrate/claude`. Verify the catalog compatibility boundary before merging. Keep Blood upgrades on a separate branch.
 2. **Types:** the ranges of S6-10h.
 3. **Functions and tools:** S6-14k, S6-14g, S6-14h, S6-14i.
 4. **Types:** S6-10f, S6-10d.
@@ -45,30 +45,30 @@ Along with the full checks in `docs/building.md`, run the following once a relea
 ## Begun
 
 ### S6-13e TLS
-- status: doing (TLS 1.3 is on `main`; 1.2 is on the local branch `with-composite`)
+- status: doing (TLS 1.3 on `main`, optional 1.2 on `integrate/claude`)
 - deps: S6-13
 - decided (2026-12-30): Blood's own, off until there's a certificate (`plan.md`, "Decided without asking"), and with TLS 1.2, which we add to it.
 - built (2026-12-30): TLS 1.3 in the event loop, with channel binding (`docs/server.md`). `scripts/tls-check.sh` on Linux: `psql`, psycopg, node-postgres and Npgsql with `verify-full`, with an ECDSA and an RSA key, and what must fail does. 1,000 logins with an RSA key, 50 at once, held up others by a millisecond at most in 99% of cases. Not tested again since it was joined with the rest of `main`.
-- left: TLS 1.2 for servers in Blood (anomalyco/blood#4160) is **not in our pin** yet, but on our fork's branch `tls12-pinned` (47dcbe86b), which is the pin with it on top. `with-composite` needs that, so move `scripts/blood.pin` first. A helper that didn't write it read it. In Marrow it's off unless `--tls-min 1.2` is given. Before it's on by default: all of `pkg/tls` and the http tests, Linux, the comparisons with OpenSSL and BoringSSL, and .NET on the Mac, which only knows 1.2 by itself.
+- left: `integrate/claude` aligns `scripts/blood.pin` and the dependencies at `47dcbe86b`. TLS 1.2 remains opt-in with `--tls-min 1.2`. Before changing that default check Blood's TLS and HTTP tests, Linux, OpenSSL, BoringSSL and .NET on macOS.
 - done when: `psql`, psycopg, node-postgres and Npgsql connect with `sslmode=verify-full`, also with TLS 1.2, and a client that can't is told why. 1,000 logins at once with an RSA key don't hold up others.
 
 ### S6-14d `DO` with PL/pgSQL
-- status: doing (on the local branch `with-composite`)
+- status: doing (on `integrate/claude`)
 - deps: S6-14
 - do: anonymous blocks in PL/pgSQL, properly: variables, IF, loops, PERFORM, INTO, EXECUTE, RAISE, blocks with EXCEPTION, each a savepoint. Nothing that only knows one tool's text. Until then `DO` is `0A000`.
 - decided: a real one that grows, of which this is the first part (`plan.md`, "Decided without asking"). It changes no file format.
 - note: `dotnet ef database update` and `Migrate()` of Entity Framework Core (Npgsql) send one before the first migration, in a transaction that has begun with READ COMMITTED, so no migration of theirs runs without it: `DO $EFHistory$ BEGIN IF pg_catalog.to_regclass('"__EFMigrationsHistory"') IS NULL THEN BEGIN CREATE TABLE IF NOT EXISTS "__EFMigrationsHistory" (migration_id character varying(150) NOT NULL, product_version character varying(32) NOT NULL, CONSTRAINT pk___ef_migrations_history PRIMARY KEY (migration_id)); EXCEPTION WHEN duplicate_schema OR duplicate_table OR duplicate_object OR unique_violation THEN NULL; END; PERFORM 1 FROM pg_catalog.pg_class LIMIT 1; END IF; END $EFHistory$`.
 - also: what it doesn't know is `0A000` when the block is read. Behaviour is read in Postgres and Ferrogres, but the design is our own, for steps that stop and go on.
-- state (2026-12-30): written, with `docs/plpgsql.md`, `plpgsql` in the system tables and `CREATE EXTENSION IF NOT EXISTS plpgsql`, which Rails and others ask for. It never had a whole `blood check` together with `main`. Then lint, a review, and it can be merged.
+- state (2026-12-30) The integrated code passes the named PL/pgSQL block test. EF Core migrations and broader cancellation and resource tests remain.
 - done when: the 11 steps of `compat/efcore` that wait for it give the same as stock, and so does the script of `migrations script --idempotent`; a set of blocks and random ones give the same as stock; its parser has a fuzz test; and a block that never ends, one that calls itself through `EXECUTE`, one that builds a huge text and a cancel in the middle each end as they should while other clients go on.
 
 ### S6-10h Composite types and ranges
-- status: doing (composite types on the local branch `with-composite`; ranges not begun)
+- status: doing (composite types on `integrate/claude`, ranges not begun)
 - deps: S6-10
 - do: `CREATE TYPE .. AS (..)` as the type of columns, parameters and arrays, and the ranges, also with `CREATE TYPE .. AS RANGE`. Both are `0A000` until then. The type of a table's rows is in the system tables already, but has no array type of its own.
 - done when: the step "composite types and ranges" of `compat/pgx`, `npgsql`, `tokio-postgres` and `sqlx` gives the same as stock, and random values do too.
-- left of composite types (2026-12-30): `blood check` stops at two functions called `Table.needs`; then setting a single field, `COPY`, definitions as text, the docs, lint and a review.
-- to test before any release (put off on 2026-12-30, when the user stopped all test runs until the features are finished; until then this has only been through `blood check`):
+- progress (2026-12-30) Fixed the conflicting `Table.needs` methods, the invalid comment conversion and a catalog field width mismatch that made `CREATE TYPE` fail with `XX001`. A nested type round trip through definitions, text and binary `COPY` passes. Verify setting individual fields, schema descriptions and the remaining cases below.
+- Compatibility risk before merge. The branch assigns composite IDs starting at 2^30, a range formerly available to enums and domains, while both use catalog format 8. Prove old and new readers fail safely or explicitly separate formats before files are shared. Remaining checks follow.
   - Files that 0.2.0 and 0.2.1 open after a newer version made composite types in them, with the real build and type numbers of all 8 remainders: nothing changes and nothing traps. A trial with a throwaway build showed that statements that touch such a type or table fail with "the catalog is damaged", and so do a dump and a `VACUUM` of everything.
   - Fuzz the binary and the text form of rows for a long time, with rows in arrays in rows: nesting has an end, and memory is counted before it is taken.
   - The object counter close to its end, and no free place for a type of rows: a clear `54000`, and all that needs no new number goes on.
@@ -611,10 +611,11 @@ Before step 5, because everything should work before we test connections and spe
 - done when: random queries that call random functions give the same as stock, one that waits or never ends holds up nobody else, and a query without them is as fast as before.
 
 ### S6-14f `CREATE DATABASE` and `DROP DATABASE`
-- status: todo
+- status: doing
 - deps: S6-14
 - decided (2026-12-30) one file and WAL per database, with an explicit server root. Keep standalone mode. See [the design](plan.md#several-databases-in-one-directory).
-- do first: controlled names and independent physical stores. Then durable create/drop, authorization and lifecycle management, login routing with shared resources, and SQL and system tables.
+- built: `marrow --root DIR NAME` and `marrow.open_in` open independent stores. Focused tests cover two databases with the same table, rollback, reopening, file names and orphaned logs.
+- next: durable create/drop, authorization and lifecycle management, login routing with shared resources, and SQL and system tables. The listener still serves one file.
 - done when: cross-database isolation and recovery tests pass, and Prisma, EF Core, Django and Rails can create and remove test databases on one server.
 
 ### S6-14k `pg_cancel_backend` and `pg_terminate_backend`
