@@ -1,0 +1,589 @@
+/// Clients that use TLS, or should.
+namespace front
+
+/// A client of its own, and what's between it and the network.
+priv linear struct Secret {
+    c: Client
+    v: veilkit.Client
+    /// Encrypted, and still to be sent.
+    wire: std.bytes.Bytes
+    /// It asked for TLS and waits for the answer until this is so.
+    is_let: bool
+}
+
+/// `asks`: it sends an SSLRequest first, and otherwise begins with TLS.
+priv fn Secret.new(fd: i32, asks: bool, trust: veilkit.Trust, name: str, seed: u64) -> Secret {
+    let bytes: [u8; 32] = [0; 32]
+    let r = std.rand.seeded(seed)
+    for i in 0u64..32 { bytes[i] = r.below(256).to_u8() }
+    let wire = std.bytes.Bytes.new()
+    if asks { wire.push_bytes(ASK) }
+    Secret { c: Client.new(fd, 0, ME), v: veilkit.Client.new(trust, name, ["postgresql"], bytes), wire, is_let: !asks }
+}
+
+priv const ASK: [u8; 8] = [0, 0, 0, 8, 4, 210, 22, 47]
+
+priv fn Secret.free(move s: Secret) {
+    let Secret { v, .. } = move s
+    v.free()
+}
+
+/// Sends a little of what's encrypted. False if nobody is there.
+priv fn Secret.send(mut s: Secret, most: u64) -> bool needs { std.sys.Net } {
+    if s.is_let { s.wire.push_bytes(s.v.sends().view_of()) }
+    if s.is_let && s.v.is_open() && s.c.said < s.c.says.len() {
+        s.v.say(s.c.says.view_of()[s.c.said..])
+        s.c.said = s.c.says.len()
+        s.wire.push_bytes(s.v.sends().view_of())
+    }
+    if s.wire.is_empty() { return true }
+    let some = std.bytes.Bytes.new()
+    some.push_bytes(s.wire.view_of()[..std.num.min(most, s.wire.len())])
+    let fd = std.os.from_raw(s.c.fd)
+    let got = try std.sys.Net.send_from(fd, some, 0)
+    let _ = std.os.into_raw(move fd)
+    match got {
+        .Ok(n) => {
+            s.wire.consume(n)
+            true
+        }
+        .Err(error) => error.kind is .WouldBlock
+    }
+}
+
+priv fn Secret.listen(mut s: Secret, most: u64) needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    let fd = std.os.from_raw(s.c.fd)
+    match try std.sys.Net.recv_upto(fd, mut got, most) {
+        .Ok(n) => s.c.is_over = n == 0
+        .Err(error) => s.c.is_over = !(error.kind is .WouldBlock)
+    }
+    let _ = std.os.into_raw(move fd)
+    if !s.is_let && !got.is_empty() {
+        s.is_let = got.view_of()[0] == 'S'
+        // Whatever comes instead isn't encrypted.
+        if !s.is_let { s.c.heard.push_bytes(got.view_of()) } else { s.v.hear(got.view_of()[1..]) }
+    } else { s.v.hear(got.view_of()) }
+    s.c.heard.push_bytes(s.v.heard.view_of())
+    s.v.heard.clear()
+    s.c.read()
+}
+
+/// Says a little, or listens a little.
+priv fn Secret.act(mut s: Secret, mut r: std.rand.Rng) needs { std.sys.Net } {
+    if s.c.is_over { return }
+    if r.below(2) == 0 {
+        let _ = s.send(1 + r.below(if r.below(2) == 0 { 20 } else { 9000 }))
+    } else { s.listen(1 + r.below(20_000)) }
+}
+
+/// One loop's turn, and maybe a helper's.
+priv fn Town.round(mut t: Town, f: Front, mut r: std.rand.Rng) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    t.turn(f, mut r)?
+    if r.below(3) == 0 && f.shake_one(false) is .Some { room, who } { f.posts.wake(room, server.ConnId.of(who)) }
+}
+
+/// Runs `text`, or logs in if there's none.
+priv fn Town.tell(mut t: Town, f: Front, mut s: Secret, text: str) -> Answer needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let r = std.rand.seeded(1)
+    let before = s.c.answers.len()
+    if text.len() > 0 { s.c.ask(text) }
+    for _ in 0u64..200_000 {
+        if s.c.answers.len() > before || s.c.is_over { break }
+        t.round(f, mut r)?
+        s.act(mut r)
+    }
+    if s.c.answers.len() > before { s.c.answers[s.c.answers.len() - 1].clone() } else { std.mem.replace(mut s.c.now, Answer.new()) }
+}
+
+/// Lets time pass.
+priv fn Town.go_round(mut t: Town, f: Front, rounds: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let r = std.rand.seeded(4)
+    for _ in 0..rounds { t.round(f, mut r)? }
+}
+
+/// From here on, everyone who is there seems to be on another computer. The simulated network has only one.
+priv fn Town.move_away(mut t: Town, f: Front) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    t.go_round(f, 40)?
+    for h in 0..t.hosts.len() {
+        for i in 0..t.hosts[h].seats.len() { t.hosts[h].seats[i].ends.there = .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x0A090807), 4000)) }
+    }
+}
+
+/// Nothing of any connection is left, neither what it held nor what was counted for it.
+priv fn Town.is_clear(mut t: Town, f: Front, used: u64, what: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { std.sys.IoError } {
+    t.go_round(f, 200)?
+    for _ in 0u64..200 { let _ = f.shake_one(false) }
+    std.test.assert_eq("$what: open", f.posts.open(), 0)
+    std.test.assert_eq("$what: shaking", f.shaking.load(.Acquire), 0)
+    if f.veils is .Some(v) { std.test.assert_eq("$what: veils", v.count(), 0) }
+    check_left(f, mut t, used, what)?
+}
+
+// ---- stories ----
+
+@derive(Copy, Show)
+priv enum Scene { ComesIn, Smuggles, FarAway { is_allowed: bool }, Password, Dawdles, Throng, NewPapers, Noise { seed: u64 }, Odd, Leaves }
+
+priv fn with_veils(seed: u64, scene: Scene) needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.TapeCtrl, std.sim.NetCtrl, std.sim.ClockCtrl, std.test.Asserts } fails { expr.Error, std.sys.IoError, tls.Error } {
+    std.sim.Env.seed(seed)
+    let trust = veilkit.Trust.new()?
+    std.sys.Fs.write("cert.pem", std.bytes.of_str(veilkit.CERT))?
+    std.sys.Fs.write("key.pem", std.bytes.of_str(veilkit.KEY))?
+    let (renewal, veils) = Renewal.begin(Files { cert: "cert.pem", key: "key.pem" }, 2, std.sys.Clock.now())?
+    let helpers: Option<session.Helpers> = .None
+    let house = try session.open("app.db", session.OpenHow { create: true, memory_mb: session_memory(), places: 2 }, mut helpers)
+    match move house {
+        .Ok(h) => {
+            let f = Front.new(move h, "app", 2, 200, 3600 * SECOND, false, [7; 32], .Some(veils), scene is .FarAway { is_allowed: true })
+            if scene is .Dawdles { f.login_time = 200_000_000 }
+            let writer: Option<desk.Writer> = .None
+            let done = try run_scene(f, std.mem.take(mut helpers), trust, mut renewal, scene, mut writer)
+            f.close(writer)
+            done?
+        }
+        .Err(e) => {
+            veils.free()
+            fail e
+        }
+    }
+}
+
+priv fn run_scene(f: Front, move helpers: Option<session.Helpers>, trust: veilkit.Trust, mut renewal: Renewal, scene: Scene, mut writer: Option<desk.Writer>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { std.sys.IoError } {
+    let .Some(x) = helpers else { assert false; return }
+    let t = Town.new(f, x)?
+    t.settle(f)?
+    let used = f.house.store.memory_used()
+    match scene {
+        .ComesIn => comes_in(f, mut t, trust)?
+        .Smuggles => smuggles(f, mut t, trust)?
+        .FarAway { is_allowed } => far_away(f, mut t, trust, is_allowed)?
+        .Password => asks_password(f, mut t, trust)?
+        .Dawdles => dawdles(f, mut t, trust)?
+        .Throng => throng(f, mut t, trust)?
+        .NewPapers => new_papers(f, mut t, trust, mut renewal)?
+        .Noise { seed } => noise(f, mut t, trust, seed)?
+        .Odd => odd_ones(f, mut t, trust)?
+        .Leaves => leaves(f, mut t, trust)?
+    }
+    t.is_clear(f, used, "$scene")?
+    t.end(f)?
+    writer = .Some(t.writer)
+}
+
+priv fn comes_in(f: Front, mut t: Town, trust: veilkit.Trust) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { std.sys.IoError } {
+    // Someone on the same computer needn't use it.
+    let plain = visitor(mut t, f, 0, ME)?
+    assert plain.welcomed
+    for asks in [true, false] {
+        let s = Secret.new(dial() ?? -1, asks, trust, "db.test", 3)
+        defer s.free()
+        std.test.assert_eq("asks $asks: in", t.tell(f, mut s, "")?.status, 'I')
+        std.test.assert_eq("asks $asks: a row", t.tell(f, mut s, "select 1 + 1")?.rows == ["2"], true)
+        // It's far more than the network takes at once, both ways.
+        let long = std.text.repeat("abcdefghij", 8_000)
+        let as_plain = t.answer(f, mut plain, "select '$long'")?
+        let far = t.tell(f, mut s, "select '$long'")?
+        std.test.assert_eq("asks $asks: a long one: ${far.rows.len()} ${far.codes} ${as_plain.codes} ${s.c.is_over} ${s.c.said} ${s.wire.len()} ${s.c.heard.len()}", far.rows == [long.clone()] && as_plain.rows == [long.clone()], true)
+        std.test.assert_eq("asks $asks: many", t.tell(f, mut s, "select a from generate_series(1, 20000) as x (a)")?.rows.len(), 20_000)
+        assert t.tell(f, mut s, "select 1/0")?.codes == ["22012"]
+        push_message(mut s.c.says, 'X', b"")
+        let r = std.rand.seeded(2)
+        for _ in 0u64..400 { if !s.c.is_over { t.round(f, mut r)?; s.act(mut r) } }
+        std.test.assert_eq("asks $asks: it ends as TLS wants", s.v.is_ended && s.v.fault is .None, true)
+        hang_up(s.c.fd)
+    }
+    hang_up(plain.fd)
+    std.test.assert_eq("nothing to tell: ${f.take_lines()}", f.take_lines().is_empty(), true)
+}
+
+/// Someone between them could add something before the encryption starts.
+priv fn smuggles(f: Front, mut t: Town, trust: veilkit.Trust) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { std.sys.IoError } {
+    for extra in ["Q", "\x16\x03\x01"] {
+        let s = Secret.new(dial() ?? -1, true, trust, "db.test", 3)
+        defer s.free()
+        s.wire.push_str(extra)
+        let _ = s.send(100)
+        let got = t.tell(f, mut s, "")?
+        std.test.assert_eq("after an SSLRequest: ${got.codes}", !s.is_let && !s.c.welcomed && s.c.is_over && s.v.heard.is_empty(), true)
+        hang_up(s.c.fd)
+    }
+}
+
+/// From another computer.
+priv fn far_away(f: Front, mut t: Town, trust: veilkit.Trust, is_allowed: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { std.sys.IoError } {
+    let plain = Client.new(dial() ?? -1, 0, ME)
+    t.move_away(f)?
+    let got = t.answer(f, mut plain, "")?
+    if is_allowed { assert plain.welcomed } else {
+        std.test.assert_eq("refused: ${got.codes}", got.codes == ["28000"] && !plain.welcomed && plain.is_over, true)
+        let said = std.text.from_utf8_lossy(plain.heard.view_of())
+        std.test.assert_eq(said, said.contains("connections from other computers must use TLS") && said.contains("TLS 1.3"), true)
+    }
+    hang_up(plain.fd)
+    for asks in [true, false] {
+        let s = Secret.new(dial() ?? -1, asks, trust, "db.test", 8)
+        defer s.free()
+        t.move_away(f)?
+        std.test.assert_eq("with TLS", t.tell(f, mut s, "")?.status, 'I')
+        assert t.tell(f, mut s, "select 5")?.rows == ["5"]
+        hang_up(s.c.fd)
+    }
+}
+
+/// The password goes through it, and so does a request to cancel.
+priv fn asks_password(f: Front, mut t: Town, trust: veilkit.Trust) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { std.sys.IoError } {
+    let owner = visitor(mut t, f, 0, ME)?
+    assert t.answer(f, mut owner, "create user ann superuser password 'a'")?.codes.is_empty()
+    let tries: Vec<(str, Trick, str)> = [("a", .Nothing, ""), ("a", .NoResponse, ""), ("a", .DoesNotBind, ""), ("b", .Nothing, "28P01"), ("a", .WasFooled, "28000"), ("a", .Binds, "28000")]
+    for (password, trick, want) in tries {
+        let s = Secret.new(dial() ?? -1, true, trust, "db.test", 9)
+        defer s.free()
+        s.c.says.clear()
+        push_startup(mut s.c.says, 0, ["user", "ann", "database", "app"])
+        s.c.password = password.clone()
+        s.c.trick = trick
+        s.c.end_point = .Some(std.enc.hex_decode_vec(veilkit.END_POINT) ?? [])
+        let got = t.tell(f, mut s, "")?
+        std.test.assert_eq("with $password, $trick", std.text.join(got.codes, ","), want.clone())
+        assert s.c.welcomed == want.is_empty()
+        if s.c.welcomed {
+            s.c.ask("select pg_sleep(100000)")
+            let r = std.rand.seeded(6)
+            for _ in 0u64..300 { t.round(f, mut r)?; s.act(mut r) }
+            assert s.c.waits
+            let z = Secret.new(dial() ?? -1, false, trust, "db.test", 10)
+            defer z.free()
+            z.c.says.clear()
+            z.c.says.push_u32_be(12 + s.c.key.len().to_u32())
+            z.c.says.push_u32_be(80877102)
+            z.c.says.push_u32_be(s.c.process)
+            z.c.says.push_bytes(s.c.key)
+            let _ = t.tell(f, mut z, "")?
+            hang_up(z.c.fd)
+            for _ in 0u64..20_000 { if s.c.waits { t.round(f, mut r)?; s.act(mut r) } }
+            std.test.assert_eq("cancelled", s.c.answers[s.c.answers.len() - 1].codes == ["57014"], true)
+        }
+        hang_up(s.c.fd)
+    }
+    assert t.answer(f, mut owner, "drop user ann")?.codes.is_empty()
+    hang_up(owner.fd)
+}
+
+/// Whoever doesn't get to the end of the handshake in time is cut off, wherever it stops.
+priv fn dawdles(f: Front, mut t: Town, trust: veilkit.Trust) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { std.sys.IoError } {
+    for (asks, most) in [(true, 8u64), (true, 9), (true, 60), (false, 1), (false, 5), (false, 100), (false, 10_000)] {
+        let s = Secret.new(dial() ?? -1, asks, trust, "db.test", 11)
+        defer s.free()
+        let _ = s.send(std.num.min(most, 8))
+        let r = std.rand.seeded(12)
+        for _ in 0u64..60 { t.round(f, mut r)?; if !s.is_let { s.listen(1) } }
+        if most > 8 { let _ = s.send(most - 8) }
+        t.go_round(f, 60)?
+        std.test.assert_eq("asks $asks, $most: not yet", f.posts.open(), 1)
+        for _ in 0u64..100_000 { if f.posts.open() > 0 { t.round(f, mut r)? } }
+        std.test.assert_eq("asks $asks, $most: cut off", f.posts.open(), 0)
+        std.test.assert_eq("asks $asks, $most: and nothing counts", f.shaking.load(.Acquire), 0)
+        s.listen(20_000)
+        s.listen(20_000)
+        std.test.assert_eq("asks $asks, $most: it knows", s.c.is_over || s.v.fault is .Some(_), true)
+        hang_up(s.c.fd)
+    }
+}
+
+/// Strangers can't take the memory of those who are in.
+priv fn throng(f: Front, mut t: Town, trust: veilkit.Trust) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { std.sys.IoError } {
+    let first = Secret.new(dial() ?? -1, true, trust, "db.test", 1)
+    defer first.free()
+    assert t.tell(f, mut first, "")?.status == 'I'
+    let fits = f.most_shaking() / veil.SHAKING_COST
+    std.test.assert_eq("room for $fits", fits > 4 && fits < 150, true)
+    let fds: Vec<i32> = []
+    for _ in 0..fits {
+        let fd = dial() ?? -1
+        fds.push(fd)
+        send_raw(fd, ASK)
+    }
+    t.go_round(f, 2000)?
+    let one_more = Secret.new(dial() ?? -1, true, trust, "db.test", 2)
+    defer one_more.free()
+    let got = t.tell(f, mut one_more, "")?
+    std.test.assert_eq("one more: ${got.codes}", one_more.c.is_over && !one_more.is_let, true)
+    std.test.assert_eq("it's told why: ${std.slice.to_vec(one_more.c.heard.view_of())}", got.codes == ["53200"], true)
+    let direct = Secret.new(dial() ?? -1, false, trust, "db.test", 2)
+    defer direct.free()
+    let _ = t.tell(f, mut direct, "")?
+    std.test.assert_eq("one that doesn't ask first: over ${direct.c.is_over}, open ${direct.v.is_open()} ${direct.v.fault} ${f.shaking.load(.Acquire)} ${f.posts.open()}", direct.c.is_over && !direct.v.is_open(), true)
+    let seven = t.tell(f, mut first, "select 7")?
+    std.test.assert_eq("the first goes on: ${seven.rows} ${seven.codes} ${first.c.is_over} ${first.v.fault} of ${f.house.store.shares().limit}, ${f.house.store.memory_used()} used", seven.rows == ["7"], true)
+    for fd in fds { hang_up(fd) }
+    t.go_round(f, 2000)?
+    let later = Secret.new(dial() ?? -1, true, trust, "db.test", 2)
+    defer later.free()
+    assert t.tell(f, mut later, "")?.status == 'I'
+    for fd in [first.c.fd, one_more.c.fd, direct.c.fd, later.c.fd] { hang_up(fd) }
+}
+
+priv fn send_raw(raw: i32, bytes: [u8]) needs { std.sys.Net } {
+    let some = std.bytes.Bytes.new()
+    some.push_bytes(bytes)
+    let fd = std.os.from_raw(raw)
+    let _ = try std.sys.Net.send_from(fd, some, 0)
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Whether a client that wants to talk to `name` gets in.
+priv fn gets_in(f: Front, mut t: Town, trust: veilkit.Trust, name: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let s = Secret.new(dial() ?? -1, true, trust, name, 21)
+    defer s.free()
+    let _ = t.tell(f, mut s, "")?
+    let is_in = s.c.welcomed
+    // What it still has to say, such as why it leaves.
+    for _ in 0u64..20 { let _ = s.send(1000) }
+    t.go_round(f, 60)?
+    hang_up(s.c.fd)
+    t.go_round(f, 60)?
+    is_in
+}
+
+priv fn new_papers(f: Front, mut t: Town, trust: veilkit.Trust, mut renewal: Renewal) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { std.sys.IoError } {
+    let old = Secret.new(dial() ?? -1, true, trust, "db.test", 20)
+    defer old.free()
+    assert t.tell(f, mut old, "")?.status == 'I'
+    assert gets_in(f, mut t, trust, "db.test")? && !gets_in(f, mut t, trust, "other.test")?
+    let said = std.text.join(f.take_lines(), "; ")
+    std.test.assert_eq(said, said.contains("127.0.0.1") && said.contains("it doesn't trust the certificate"), true)
+
+    let now = std.sys.Clock.now() + RENEW_EVERY
+    f.renew(mut renewal, now)
+    assert f.take_lines().is_empty()
+    // Only one of the two is there yet, which isn't worth a word.
+    std.sys.Fs.write("cert.pem", std.bytes.of_str(veilkit.OTHER_CERT))?
+    f.renew(mut renewal, now + 1)
+    f.renew(mut renewal, now + RENEW_EVERY)
+    assert f.take_lines().is_empty() && gets_in(f, mut t, trust, "db.test")?
+    std.sys.Fs.write("key.pem", std.bytes.of_str(veilkit.OTHER_KEY))?
+    f.renew(mut renewal, now + 2 * RENEW_EVERY)
+    assert std.text.join(f.take_lines(), "; ") == "new connections get the certificate that's now in cert.pem"
+    assert gets_in(f, mut t, trust, "other.test")? && !gets_in(f, mut t, trust, "db.test")?
+    let _ = f.take_lines()
+    // Whoever is in stays in.
+    assert t.tell(f, mut old, "select 4")?.rows == ["4"]
+
+    // One that stays wrong is told of once.
+    std.sys.Fs.write("cert.pem", std.bytes.of_str("nothing"))?
+    f.renew(mut renewal, now + 3 * RENEW_EVERY)
+    assert f.take_lines().is_empty()
+    f.renew(mut renewal, now + 4 * RENEW_EVERY)
+    let told = std.text.join(f.take_lines(), "; ")
+    std.test.assert_eq(told, told.starts_with("the new certificate can't be used, so the old one stays: "), true)
+    f.renew(mut renewal, now + 5 * RENEW_EVERY)
+    std.sys.Fs.remove("cert.pem")?
+    f.renew(mut renewal, now + 6 * RENEW_EVERY)
+    f.renew(mut renewal, now + 7 * RENEW_EVERY)
+    let gone = std.text.join(f.take_lines(), "; ")
+    std.test.assert_eq(gone, gone.contains("can't read cert.pem") && !gone.contains("; "), true)
+    assert gets_in(f, mut t, trust, "other.test")?
+    std.sys.Fs.write("cert.pem", std.bytes.of_str(veilkit.CERT))?
+    std.sys.Fs.write("key.pem", std.bytes.of_str(veilkit.KEY))?
+    f.renew(mut renewal, now + 8 * RENEW_EVERY)
+    assert gets_in(f, mut t, trust, "db.test")?
+    hang_up(old.c.fd)
+}
+
+/// Requests in an order that nobody needs.
+/// Whoever doesn't like the certificate says so and is gone, before a helper has read it.
+priv fn leaves(f: Front, mut t: Town, trust: veilkit.Trust) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { std.sys.IoError } {
+    let r = std.rand.seeded(40)
+    let s = Secret.new(dial() ?? -1, true, trust, "other.test", 40)
+    defer s.free()
+    for _ in 0u64..10_000 {
+        if s.v.is_over() { break }
+        t.round(f, mut r)?
+        s.act(mut r)
+    }
+    assert s.v.is_over() && f.posts.open() == 1
+    while f.shake_one(false) is .Some { room, who } { f.posts.wake(room, server.ConnId.of(who)) }
+    let _ = s.send(9000)
+    hang_up(s.c.fd)
+    for _ in 0u64..200 { t.turn(f, mut r)? }
+    std.test.assert_eq("a helper has yet to look: ${f.take_lines()}", f.posts.open(), 1)
+    t.go_round(f, 200)?
+    let said = std.text.join(f.take_lines(), "; ")
+    std.test.assert_eq(said, said.contains("it doesn't trust the certificate") && f.posts.open() == 0, true)
+
+    // With nothing to wait for, it's gone at once.
+    let quiet = dial() ?? -1
+    send_raw(quiet, ASK)
+    for _ in 0u64..200 { t.turn(f, mut r)? }
+    assert f.posts.open() == 1
+    hang_up(quiet)
+    for _ in 0u64..200 { t.turn(f, mut r)? }
+    std.test.assert_eq("one that said nothing: ${f.take_lines()}", f.posts.open(), 0)
+}
+
+priv fn odd_ones(f: Front, mut t: Town, trust: veilkit.Trust) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { std.sys.IoError } {
+    // Encryption with Kerberos first, which there isn't, and then TLS, as libpq does.
+    let s = Secret.new(dial() ?? -1, true, trust, "db.test", 30)
+    defer s.free()
+    send_raw(s.c.fd, [0, 0, 0, 8, 4, 210, 22, 48])
+    t.go_round(f, 100)?
+    let no = std.bytes.Bytes.new()
+    let fd = std.os.from_raw(s.c.fd)
+    let _ = try std.sys.Net.recv_upto(fd, mut no, 10)
+    let _ = std.os.into_raw(move fd)
+    assert no.view_of() == std.bytes.of_str("N").view_of()
+    assert t.tell(f, mut s, "")?.status == 'I'
+    hang_up(s.c.fd)
+    // Within TLS it can't be asked for again, nor begin once more.
+    for (asks, first) in [(true, ASK[..]), (false, ASK[..]), (true, [22, 3, 1, 0, 100, 1]), (false, [22, 3, 1, 0, 100, 1])] {
+        let x = Secret.new(dial() ?? -1, asks, trust, "db.test", 31)
+        defer x.free()
+        x.c.says.clear()
+        x.c.says.push_bytes(first)
+        let _ = t.tell(f, mut x, "")?
+        std.test.assert_eq("again, asks $asks: ${x.c.heard.len()}", x.c.is_over && !x.c.welcomed, true)
+        hang_up(x.c.fd)
+    }
+}
+
+/// Nothing that anyone sends in place of a handshake, or in it, stops the server or bothers others.
+priv fn noise(f: Front, mut t: Town, trust: veilkit.Trust, seed: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { std.sys.IoError } {
+    let r = std.rand.seeded(seed)
+    let good = Secret.new(dial() ?? -1, true, trust, "db.test", seed)
+    defer good.free()
+    assert t.tell(f, mut good, "")?.status == 'I'
+    for i in 0u64..40 {
+        let s = Secret.new(dial() ?? -1, r.below(2) == 0, trust, "db.test", seed ^ i)
+        defer s.free()
+        let (steps, rate) = (r.below(300), 1 + r.below(12))
+        for _ in 0..steps {
+            if s.c.is_over { break }
+            t.round(f, mut r)?
+            if r.below(2) == 0 {
+                s.listen_wild(1 + r.below(5000))
+                continue
+            }
+            if s.is_let { s.wire.push_bytes(s.v.sends().view_of()) }
+            if r.below(rate) == 0 { spoil(mut s.wire, mut r) }
+            if !s.send(1 + r.below(2000)) { break }
+        }
+        hang_up(s.c.fd)
+        if i % 8 == 0 { std.test.assert_eq("seed $seed, $i", t.tell(f, mut good, "select $i")?.rows == ["$i"], true) }
+    }
+    hang_up(good.c.fd)
+    let _ = f.take_lines()
+}
+
+/// As `listen`, but what it hears may make no sense.
+priv fn Secret.listen_wild(mut s: Secret, most: u64) needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    let fd = std.os.from_raw(s.c.fd)
+    match try std.sys.Net.recv_upto(fd, mut got, most) {
+        .Ok(n) => s.c.is_over = n == 0
+        .Err(error) => s.c.is_over = !(error.kind is .WouldBlock)
+    }
+    let _ = std.os.into_raw(move fd)
+    if got.is_empty() { return }
+    let skip = if !s.is_let && got.view_of()[0] == 'S' { 1u64 } else { 0 }
+    s.is_let = true
+    s.v.hear(got.view_of()[skip..])
+    s.v.heard.clear()
+}
+
+/// Changes, adds, repeats or leaves out something.
+priv fn spoil(mut b: std.bytes.Bytes, mut r: std.rand.Rng) {
+    let all: Vec<u8> = b.view_of().to_vec()
+    let at = r.below(all.len() + 1)
+    let out = std.bytes.Bytes.new()
+    match r.below(5) {
+        0 if at < all.len() => {
+            all[at] = all[at] ^ (1 + r.below(255)).to_u8()
+            out.push_bytes(all)
+        }
+        1 => {
+            out.push_bytes(all[..at])
+            for _ in 0..1 + r.below(300) { out.push_byte(r.below(256).to_u8()) }
+            out.push_bytes(all[at..])
+        }
+        2 => {
+            out.push_bytes(all[..at])
+            out.push_bytes(all)
+        }
+        3 => out.push_bytes(all[..at])
+        _ => {
+            // Records of every kind and length, with nothing in them that's right.
+            out.push_bytes(all)
+            for _ in 0..1 + r.below(4) {
+                let len = r.below(if r.below(3) == 0 { 17_000 } else { 60 })
+                out.push_byte([20u8, 21, 22, 23, 24, 0][r.below(6)])
+                out.push_byte(3)
+                out.push_byte(r.below(5).to_u8())
+                out.push_u16_be(len.to_u16())
+                for _ in 0..len { out.push_byte(if r.below(2) == 0 { 0 } else { r.below(256).to_u8() }) }
+            }
+        }
+    }
+    b = out
+}
+
+test "clients with TLS come in, whether they ask first or not, and get right answers" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_veils(1, .ComesIn)? }
+}
+
+test "what was added in the open before TLS began is never taken for the client's" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_veils(1, .Smuggles)? }
+}
+
+test "from another computer nobody comes in without TLS, unless that was allowed" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } {
+        with_veils(1, .FarAway { is_allowed: false })?
+    }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } {
+        with_veils(1, .FarAway { is_allowed: true })?
+    }
+}
+
+test "which connections stay on the same computer" {
+    for (here, there, want) in [
+        ("127.0.0.1", "127.0.0.1", true), ("10.1.2.3", "10.1.2.3", true), ("10.1.2.3", "10.1.2.4", false), ("::1", "::1", true), ("fe80::1", "fe80::1", true), ("fe80::1", "fe80::2", false)
+        ("::ffff:10.1.2.3", "10.1.2.3", true), ("::ffff:10.1.2.3", "::ffff:10.1.2.4", false), ("::ffff:127.0.0.1", "::ffff:127.0.0.1", true), ("10.0.0.1", "172.17.0.1", false)
+    ] {
+        let ends = server.Ends { here: .Some(address(here)?), there: .Some(address(there)?) }
+        std.test.assert_eq("$here from $there", is_same_computer(ends), want)
+    }
+    assert !is_same_computer(server.Ends { here: .None, there: .None })
+    assert !is_same_computer(server.Ends { here: .None, there: .Some(address("10.1.2.3")?) })
+}
+
+priv fn address(text: str) -> std.sys.SocketAddr fails { std.Malformed } {
+    if text.contains(":") { std.sys.SocketAddr.v6(std.sys.Ipv6Addr.parse(text)?, 7) } else { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse(text)?, 7) }
+}
+
+test "passwords and requests to cancel go through TLS" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_veils(1, .Password)? }
+}
+
+test "a handshake that isn't done in time is ended, wherever it stops" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_veils(1, .Dawdles)? }
+}
+
+test "handshakes get only so much memory, and those who are in don't notice" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_veils(1, .Throng)? }
+}
+
+test "a new certificate counts without a restart, and a bad one changes nothing" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_veils(1, .NewPapers)? }
+}
+
+test "TLS can't be asked for twice, nor begin within itself" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_veils(1, .Odd)? }
+}
+
+test "a client that leaves at once is still understood" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_veils(1, .Leaves)? }
+}
+
+test "broken handshakes harm only whoever sends them" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_veils(seed, .Noise { seed })? }
+}

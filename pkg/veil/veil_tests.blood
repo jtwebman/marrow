@@ -1,0 +1,490 @@
+namespace veil
+
+priv fn bytes(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+priv fn veils(rooms: u64) -> Veils fails { Fault } { Veils.new(rooms, bytes(veilkit.CERT).view_of(), bytes(veilkit.KEY).view_of())? }
+
+priv fn client(trust: veilkit.Trust, name: str, protocols: Vec<str>, seed: u64) -> veilkit.Client {
+    let all: [u8; 32] = [7; 32]
+    for i in 0u64..8 { all[i] = ((seed >> (i * 8)) & 255).to_u8() }
+    veilkit.Client.new(trust, name, protocols, all)
+}
+
+/// A client, its connection, and what's on the way between them.
+priv linear struct Talk {
+    priv ticket: Ticket
+    priv client: veilkit.Client
+    priv up: std.bytes.Bytes
+    priv down: std.bytes.Bytes
+    /// What the client said and the server got, and the other way.
+    priv said: std.bytes.Bytes
+    priv got: std.bytes.Bytes
+    priv told: std.bytes.Bytes
+    priv state: State
+    priv trouble: Option<Trouble>
+    priv is_damaged: bool
+    priv has_ended: bool
+}
+
+priv fn Talk.new(v: Veils, room: u64, who: u64, is_direct: bool, move client: veilkit.Client) -> Talk {
+    Talk { ticket: v.enter(room, who, is_direct), client, up: std.bytes.Bytes.new(), down: std.bytes.Bytes.new(), said: std.bytes.Bytes.new(), got: std.bytes.Bytes.new(), told: std.bytes.Bytes.new(), state: .Shaking, trouble: .None, is_damaged: false, has_ended: false }
+}
+
+priv fn Talk.end(move x: Talk, v: Veils) {
+    v.leave(x.ticket)
+    let Talk { client, .. } = move x
+    client.free()
+}
+
+/// The first `n` bytes, taken off.
+priv fn cut(mut b: std.bytes.Bytes, n: u64) -> Vec<u8> {
+    let n = std.num.min(n, b.len())
+    let piece = std.slice.to_vec(b.view_range(0, n))
+    b.consume(n)
+    piece
+}
+
+priv fn Talk.collect(mut x: Talk) { x.up.push_bytes(x.client.sends().view_of()) }
+
+priv fn Talk.send_up(mut x: Talk, v: Veils, n: u64) {
+    x.collect()
+    let piece = cut(mut x.up, if x.state is .Full { 0 } else { n })
+    let was = x.state
+    let got = v.take(x.ticket, piece.view_of(), mut x.got, mut x.down)
+    x.state = got.state
+    if x.trouble is .None { x.trouble = got.trouble }
+    assert was is .Shaking | .Full || !(got.state is .Shaking | .Full)
+    assert !(was is .Over) || got.state is .Over
+}
+
+priv fn Talk.send_down(mut x: Talk, n: u64) {
+    let piece = cut(mut x.down, n)
+    x.client.hear(piece.view_of())
+}
+
+priv fn Talk.client_says(mut x: Talk, text: [u8]) {
+    if !x.client.is_open() || x.has_ended { return }
+    x.client.say(text)
+    x.said.push_bytes(text)
+}
+
+priv fn Talk.server_says(mut x: Talk, v: Veils, text: [u8]) {
+    if !(x.state is .Open) { return }
+    assert v.give(x.ticket, text, false, mut x.down)
+    x.told.push_bytes(text)
+}
+
+/// Everything that's on its way arrives, and helpers do all they can.
+priv fn Talk.settle(mut x: Talk, v: Veils) needs { std.sys.Random } {
+    for _ in 0..20 {
+        x.send_up(v, std.u64.MAX)
+        while !(v.help(false) is .None) {}
+        x.send_up(v, 0)
+        x.send_down(std.u64.MAX)
+    }
+}
+
+priv fn is_start(part: std.bytes.Bytes, whole: std.bytes.Bytes) -> bool { part.len() <= whole.len() && part.view_of() == whole.view_range(0, part.len()) }
+
+priv fn room_left(v: Veils, room: u64) -> (u64, u64, u64) {
+    let rooms: [std.sync.Mutex<Room>] = v.rooms.view_linear()
+    rooms[room].with { mut r => (r.all.len(), r.shakes.len(), r.sessions.len()) }
+}
+
+priv fn one_talk(name: str, protocols: Vec<str>, is_direct: bool) -> (State, Option<Trouble>, Option<tls.Error>) needs { std.sys.Random } fails { Fault, tls.Error } {
+    let trust = veilkit.Trust.new()?
+    let v = veils(1)?
+    let x = Talk.new(v, 0, 5, is_direct, client(trust, name, protocols, 1))
+    x.settle(v)
+    if x.state is .Open {
+        x.client_says(bytes("hello").view_of())
+        x.server_says(v, bytes("good day").view_of())
+        x.settle(v)
+        assert x.got.view_of() == bytes("hello").view_of() && x.client.heard.view_of() == bytes("good day").view_of()
+    }
+    let how = (x.state, x.trouble, x.client.fault.clone())
+    x.end(v)
+    assert room_left(v, 0) == (0, 0, 0)
+    v.free()
+    how
+}
+
+test "a client that trusts the certificate is let in, whether it asked first or not" {
+    provide { std.sys.Random.Live } {
+        assert one_talk("db.test", ["postgresql"], false)? == (State.Open, .None, .None)
+        assert one_talk("localhost", ["postgresql"], true)? == (State.Open, .None, .None)
+        assert one_talk("db.test", [], false)? == (State.Open, .None, .None)
+    }
+}
+
+test "one that begins with TLS must say that it's for Postgres" {
+    provide { std.sys.Random.Live } {
+        let (state, trouble, _) = one_talk("db.test", [], true)?
+        assert (state, trouble) == (State.Over, .Some(Trouble.Stranger))
+        for is_direct in [true, false] {
+            let (state, trouble, _) = one_talk("db.test", ["http/1.1"], is_direct)?
+            std.test.assert_eq_str("direct: $is_direct", "$state $trouble", "State.Over Option.Some { value: Trouble.Stranger }")
+        }
+    }
+}
+
+test "a client that finds another name in the certificate says so" {
+    provide { std.sys.Random.Live } {
+        let (state, trouble, fault) = one_talk("else.test", ["postgresql"], false)?
+        assert (state, trouble) == (State.Over, .Some(Trouble.Distrust))
+        assert fault is .Some(tls.Error.Cert { .. })
+    }
+}
+
+test "a client that says in the clear that it doesn't know the authority, as OpenSSL does, is understood" {
+    provide { std.sys.Random.Live } {
+        let trust = veilkit.Trust.new()?
+        let v = veils(1)?
+        let c = client(trust, "db.test", ["postgresql"], 1)
+        let (plain, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let t = v.enter(0, 9, false)
+        let _ = v.take(t, c.sends().view_of(), mut plain, mut out)
+        let _ = v.help(false)
+        assert v.take(t, [], mut plain, mut out).state is .Shaking
+        assert out.len() > 500
+        // An alert, fatal: unknown_ca.
+        let _ = v.take(t, [21, 3, 3, 0, 2, 2, 48], mut plain, mut out)
+        let _ = v.help(false)
+        let got = v.take(t, [], mut plain, mut out)
+        assert (got.state, got.trouble) == (State.Over, .Some(Trouble.Distrust))
+        c.free()
+        v.leave(t)
+        v.free()
+    }
+}
+
+/// What a client that knows only TLS 1.2 begins with.
+priv fn old_hello() -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(0x0303)
+    for i in 0u8..32 { body.push_byte(i) }
+    body.push_byte(0)
+    body.push_u16_be(4)
+    body.push_u16_be(0xC02B)
+    body.push_u16_be(0xC02F)
+    body.push_byte(1)
+    body.push_byte(0)
+    let extensions: Vec<u8> = [0, 10, 0, 4, 0, 2, 0, 23, 0, 11, 0, 2, 1, 0, 0, 13, 0, 6, 0, 4, 4, 3, 8, 4, 0, 23, 0, 0]
+    body.push_u16_be(extensions.len().to_u16())
+    body.push_bytes(extensions.view_of())
+    let all = std.bytes.Bytes.new()
+    all.push_byte(22)
+    all.push_u16_be(0x0301)
+    all.push_u16_be((body.len() + 4).to_u16())
+    all.push_byte(1)
+    all.push_byte(0)
+    all.push_u16_be(body.len().to_u16())
+    all.push_bytes(body.view_of())
+    all
+}
+
+test "a client that knows only TLS 1.2 is told that it's too old" {
+    provide { std.sys.Random.Live } {
+        let v = veils(1)?
+        let t = v.enter(0, 9, false)
+        let (plain, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        assert v.take(t, old_hello().view_of(), mut plain, mut out).state is .Shaking
+        assert v.help(false) == Helped.Some { room: 0, who: 9 }
+        let got = v.take(t, [], mut plain, mut out)
+        assert (got.state, got.trouble) == (State.Over, .Some(Trouble.Old))
+        // An alert, fatal: protocol_version.
+        let alert: Vec<u8> = [21, 3, 3, 0, 2, 2, 70]
+        assert out.view_of() == alert.view_of()
+        assert plain.is_empty()
+        v.leave(t)
+        v.free()
+    }
+}
+
+test "bytes that aren't TLS end it, and so does a client that never comes to the point" {
+    provide { std.sys.Random.Live } {
+        let v = veils(1)?
+        let (plain, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let t = v.enter(0, 1, false)
+        let _ = v.take(t, bytes("GET / HTTP/1.1\r\n\r\n").view_of(), mut plain, mut out)
+        let _ = v.help(false)
+        let got = v.take(t, [], mut plain, mut out)
+        assert (got.state, got.trouble) == (State.Over, .Some(Trouble.Broken))
+        v.leave(t)
+
+        // Each record says that the hello goes on.
+        let t = v.enter(0, 2, false)
+        let start: Vec<u8> = [22, 3, 1, 0, 100, 1, 0, 255, 255]
+        let piece = std.bytes.Bytes.from_vec(start)
+        while piece.len() < 105 { piece.push_byte(0) }
+        let next = std.bytes.Bytes.from_vec([22, 3, 1, 0, 100])
+        while next.len() < 105 { next.push_byte(0) }
+        let sent: u64 = 0
+        let state: State = .Shaking
+        while state is .Shaking | .Full && sent < 10 * MOST_HEARD {
+            let now = if sent == 0 { piece.clone() } else { next.clone() }
+            state = v.take(t, now.view_of(), mut plain, mut out).state
+            sent += now.len()
+            let _ = v.help(false)
+            if state is .Shaking | .Full { state = v.take(t, [], mut plain, mut out).state }
+        }
+        assert state is .Over && sent <= MOST_HEARD + 105
+        assert plain.is_empty()
+        v.leave(t)
+        assert room_left(v, 0) == (0, 0, 0)
+        v.free()
+    }
+}
+
+test "what a client says right behind its handshake waits until that's done" {
+    provide { std.sys.Random.Live } {
+        let trust = veilkit.Trust.new()?
+        let v = veils(1)?
+        let x = Talk.new(v, 0, 1, true, client(trust, "db.test", ["postgresql"], 5))
+        x.send_up(v, std.u64.MAX)
+        assert x.state is .Shaking && v.help(false) is .Some { .. }
+        x.send_up(v, 0)
+        x.send_down(std.u64.MAX)
+        let long = std.bytes.Bytes.new()
+        for i in 0u64..100_000 { long.push_byte((i % 251).to_u8()) }
+        x.client_says(long.view_of())
+        x.send_up(v, std.u64.MAX)
+        assert x.state is .Full && x.got.is_empty()
+        assert v.help(false) is .Some { .. }
+        x.send_up(v, 0)
+        assert x.state is .Open && x.got.view_of() == long.view_of()
+        x.end(v)
+        v.free()
+    }
+}
+
+test "the last thing said arrives, and then the client knows that it was the last" {
+    provide { std.sys.Random.Live } {
+        let trust = veilkit.Trust.new()?
+        let v = veils(1)?
+        let x = Talk.new(v, 0, 1, false, client(trust, "db.test", ["postgresql"], 3))
+        x.settle(v)
+        assert v.give(x.ticket, bytes("bye").view_of(), true, mut x.down)
+        assert !v.give(x.ticket, bytes("more").view_of(), false, mut x.down)
+        x.send_down(std.u64.MAX)
+        assert x.client.heard.view_of() == bytes("bye").view_of() && x.client.is_ended
+        assert room_left(v, 0) == (1, 0, 0)
+        x.end(v)
+        v.free()
+    }
+}
+
+test "a new certificate is for new connections, and one that's no good changes nothing" {
+    provide { std.sys.Random.Live } {
+        let trust = veilkit.Trust.new()?
+        let v = veils(1)?
+        let first = Talk.new(v, 0, 1, false, client(trust, "db.test", ["postgresql"], 1))
+        first.settle(v)
+        let half = Talk.new(v, 0, 2, false, client(trust, "db.test", ["postgresql"], 2))
+        half.send_up(v, std.u64.MAX)
+        let _ = v.help(false)
+
+        let wrong = try v.renew(bytes(veilkit.OTHER_CERT).view_of(), bytes(veilkit.KEY).view_of())
+        assert wrong is .Err(Fault { message: "the key doesn't belong to the certificate" })
+        assert (try v.renew([], bytes(veilkit.KEY).view_of())) is .Err(_)
+        let still = Talk.new(v, 0, 3, false, client(trust, "db.test", ["postgresql"], 3))
+        still.settle(v)
+        assert still.state is .Open
+
+        assert (try v.renew(bytes(veilkit.OTHER_CERT).view_of(), bytes(veilkit.OTHER_KEY).view_of())).is_ok()
+        first.client_says(bytes("still here").view_of())
+        first.settle(v)
+        assert first.got.view_of() == bytes("still here").view_of()
+        half.settle(v)
+        assert half.state is .Open
+        let next = Talk.new(v, 0, 4, false, client(trust, "other.test", ["postgresql"], 4))
+        next.settle(v)
+        assert next.state is .Open
+        first.end(v)
+        half.end(v)
+        still.end(v)
+        next.end(v)
+        v.free()
+    }
+}
+
+test "what's wrong with a certificate or key is said in words" {
+    let cases: Vec<(str, str, str)> = [
+        ("", veilkit.KEY, "the certificate file has no certificate in it")
+        (veilkit.KEY, veilkit.KEY, "the certificate or key file isn't PEM, or has something else in it")
+        (veilkit.OTHER_CERT, veilkit.KEY, "the key doesn't belong to the certificate")
+        (veilkit.CERT, "", "the certificate or key file isn't PEM, or has something else in it")
+    ]
+    for (chain, key, wanted) in cases {
+        match move (try Veils.new(1, bytes(chain).view_of(), bytes(key).view_of())) {
+            .Ok(v) => {
+                v.free()
+                std.test.fail_msg("it was taken, not: $wanted")
+            }
+            .Err(e) => std.test.assert_eq_str("what it says", e.message, wanted)
+        }
+    }
+}
+
+/// Several clients at once, with what they send cut up, and leaving, helpers and new certificates at any moment.
+priv fn try_crowd(mut t: std.Tape, is_damaged: bool) needs { std.sys.Random } fails { Fault, tls.Error } {
+    let trust = veilkit.Trust.new()?
+    let v = veils(2)?
+    let talks = std.SlotMap.new<Talk>()
+    let keys: Vec<std.SlotMap.Key<Talk>> = []
+    let is_other = false
+    for i in 0..20 + t.pick(60) {
+        if keys.is_empty() || keys.len() < 4 && t.pick(8) == 0 {
+            let who = i
+            keys.push(talks.insert(Talk.new(v, t.pick(2), who, t.bool(), client(trust, "db.test", ["postgresql"], t.pick_any()))))
+            continue
+        }
+        if t.pick(12) == 0 {
+            is_other = !is_other
+            let (cert, key) = if is_other { (veilkit.RSA_CERT, veilkit.RSA_KEY) } else { (veilkit.CERT, veilkit.KEY) }
+            assert (try v.renew(bytes(cert).view_of(), bytes(key).view_of())).is_ok()
+            continue
+        }
+        let at = t.pick(keys.len())
+        if t.pick(20) == 0 {
+            let key = keys[at]
+            let _ = try keys.remove(at)
+            if talks.remove(key) is .Some(x) { x.end(v) }
+            continue
+        }
+        talks.update(keys[at], { mut x => act(mut x, v, mut t, is_damaged) }) ?? ()
+    }
+    // Every helper that's asked for finds its connection, or that it's gone.
+    for key in keys {
+        talks.update(key, { mut x => finish(mut x, v) }) ?? ()
+        if talks.remove(key) is .Some(x) { x.end(v) }
+    }
+    while !(v.help(false) is .None) {}
+    assert room_left(v, 0) == (0, 0, 0) && room_left(v, 1) == (0, 0, 0)
+    std.Vec.drain_with(talks.into_values()) { move x => x.end(v) }
+    v.free()
+}
+
+priv fn act(mut x: Talk, v: Veils, mut t: std.Tape, is_damaged: bool) needs { std.sys.Random } {
+    match t.pick(9) {
+        0 => x.client_says(t.bytes(300).view_of())
+        1 => x.server_says(v, t.bytes(300).view_of())
+        2 | 3 => x.send_up(v, t.pick(2000))
+        4 => x.send_down(t.pick(2000))
+        5 => { let _ = v.help(false) }
+        6 => x.send_up(v, 0)
+        7 => if is_damaged {
+            x.collect()
+            if !x.up.is_empty() {
+                let all = std.slice.to_vec(x.up.view_of())
+                let at = t.pick(all.len())
+                all[at] = all[at] ^ (1 + t.pick(255)).to_u8()
+                x.up = std.bytes.Bytes.from_vec(all)
+                x.is_damaged = true
+            }
+        }
+        _ => if t.pick(6) == 0 && x.client.is_open() {
+            x.client.end()
+            x.has_ended = true
+        }
+    }
+    assert is_start(x.got, x.said) && is_start(x.client.heard, x.told)
+}
+
+priv fn finish(mut x: Talk, v: Veils) needs { std.sys.Random } {
+    x.settle(v)
+    assert is_start(x.got, x.said) && is_start(x.client.heard, x.told)
+    if x.is_damaged { return }
+    assert x.trouble is .None && x.client.fault is .None
+    assert x.got.view_of() == x.said.view_of()
+    if x.has_ended { assert x.state is .Over } else {
+        assert x.state is .Open && x.client.is_open()
+        assert x.client.heard.view_of() == x.told.view_of()
+    }
+}
+
+test "many clients at once, cut up in any way, hear and are heard" (seed: u64) {
+    verify.property(seed: seed * 1_000_000, trials: 4) { mut t =>
+        provide { std.sys.Random.Live } { try { try_crowd(mut t, false)? } catch { _ => assert false } }
+        true
+    }
+}
+
+test "damaged bytes are never taken for something the client said" (seed: u64) {
+    verify.property(seed: seed * 1_000_000 + 1, trials: 4) { mut t =>
+        provide { std.sys.Random.Live } { try { try_crowd(mut t, true)? } catch { _ => assert false } }
+        true
+    }
+}
+
+/// A client that sends and gets `rounds` messages, on the thread of its loop.
+priv fn chat(v: Veils, trust: veilkit.Trust, room: u64, seed: u64, rounds: u64, bell: std.sync.Semaphore) -> str {
+    let x = Talk.new(v, room, seed, seed % 2 == 0, client(trust, "db.test", ["postgresql"], seed))
+    while x.state is .Shaking | .Full {
+        x.send_up(v, std.u64.MAX)
+        x.send_down(std.u64.MAX)
+        // Whoever is woken for nothing looks again.
+        if x.state is .Shaking | .Full && !x.client.is_open() { bell.acquire(1) }
+        if x.state is .Shaking | .Full { x.send_up(v, 0) }
+    }
+    for i in 0..rounds {
+        x.client_says(bytes("message $i").view_of())
+        x.send_up(v, std.u64.MAX)
+        x.server_says(v, bytes("answer $i").view_of())
+        x.send_down(std.u64.MAX)
+    }
+    let is_right = x.got.view_of() == x.said.view_of() && x.client.heard.view_of() == x.told.view_of() && x.got.len() > rounds
+    let wrong = if is_right { "" } else { "room $room, client $seed: ${x.state} ${x.trouble} ${x.client.fault}" }
+    x.end(v)
+    wrong
+}
+
+test "helpers on their own threads shake hands for loops on theirs, while certificates change" {
+    provide { std.tasks.PoolTasks, std.sys.Random.Live } {
+        let trust = veilkit.Trust.new()?
+        let v = veils(3)?
+        let bells: Vec<std.sync.Semaphore> = [std.sync.Semaphore.new(0), std.sync.Semaphore.new(0), std.sync.Semaphore.new(0)]
+        let left = std.sync.Atomic.new<u64>(3)
+        let all_of_them = crew.Crew.new(6)
+        let done = std.tasks.for_n_bounded(6, 6, { job =>
+            all_of_them.gather()
+            if job < 3 {
+                let wrong = ""
+                for i in 0..8 { wrong.push(chat(v, trust, job, job * 100 + i, 20, bells[job])) }
+                if left.fetch_sub(1, .AcqRel) == 1 { v.stop(2) }
+                return wrong
+            }
+            if job == 5 {
+                while left.load(.Acquire) > 0 { if (try v.renew(bytes(veilkit.CERT).view_of(), bytes(veilkit.KEY).view_of())) is .Err(e) { return e.message } }
+                return ""
+            }
+            loop {
+                match v.help(true) {
+                    .Some { room, .. } => bells[room].release(1)
+                    .Gone => {}
+                    .None => return "nothing to do, though it should have waited"
+                    .Over => return ""
+                }
+            }
+        })
+        for wrong in done { std.test.assert_eq_str("what went wrong", wrong, "") }
+        for room in 0u64..3 { assert room_left(v, room) == (0, 0, 0) }
+        v.free()
+    }
+}
+
+/// Made by OpenSSL, and hashed by Python.
+test "a certificate is known by its hash, with the function that its signature used" {
+    for (name, certificate, want) in [
+        ("sha1", "MIIBSzCB86ADAgECAhQ9C12euvDAyeONLMYQkN8p2AuI7DAJBgcqhkjOPQQBMAwxCjAIBgNVBAMMAXQwIBcNMjYxMjMxMDA1ODIzWhgPMjEyNjEyMDcwMDU4MjNaMAwxCjAIBgNVBAMMAXQwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATgaMvs1PyCBInqr51orczGEQA4J0fV19DK5Jn6INwm+8JL9ytDSLazcr6K7fOTudmiFHK6uTyVQffJaV2JfHEuozIwMDAdBgNVHQ4EFgQUwRxjqczrvunOAX+2C9eHW6QFm+8wDwYDVR0TAQH/BAUwAwEB/zAJBgcqhkjOPQQBA0gAMEUCIQDp2O7pyb/BO67doIhb3CNpKGqcWD5EKTkkV/TNiIwv9QIgWGai8zxqVA692uviYXba3zcqhIrsnizqoIwBsE1FcIg=", "f86031f4016cf6c2ed4083c9b7702eb1091c6904ab45f2bc1a2dd92bc6019585")
+        ("sha256", "MIIBTTCB9KADAgECAhQTMCE/qPg7SecY8AsA2U4clCs+IDAKBggqhkjOPQQDAjAMMQowCAYDVQQDDAF0MCAXDTI2MTIzMTAwNTgyM1oYDzIxMjYxMjA3MDA1ODIzWjAMMQowCAYDVQQDDAF0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEqkW+w3iJdvQtA+2unMRHieQzOTBxDGuW4YyE4LuqnDz65RayDdykQ0GZNGz9bVNq+2TI6spWWcn1bpFadVHQJKMyMDAwHQYDVR0OBBYEFFz3nJOXMtwuvJMK7B+cMW9Mb2w7MA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIgDxXTMByWkl+QppTFYhFiwRZccn5HTWaEsd49iunzjD8CIQChSG3+AoRe/OIXo9OiNd5//luyQ+EY9B/ROM5smFftSw==", "412a2040b26354b86a1bd26d1bfb33f11e35240e3af66a8461e4a820069896a9")
+        ("sha384", "MIIBTTCB9KADAgECAhQXWQzay3ItVRBdx54vLCcwWA3CIDAKBggqhkjOPQQDAzAMMQowCAYDVQQDDAF0MCAXDTI2MTIzMTAwNTgyM1oYDzIxMjYxMjA3MDA1ODIzWjAMMQowCAYDVQQDDAF0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEumLuBT6vxxQgFIZ0yCDA47TA0hcKLLzBxHwr1yTX0tTzzom+lnBc96RaZHfo/DaeIkuqfv8GnZKd8nkbHLb1QqMyMDAwHQYDVR0OBBYEFK7fF1Uma3qbU2P97ZexvGakPGHzMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwMDSAAwRQIhAJRnHmVpEhQG553xQ8u+2kLDPpzNsdI6epuT/7BZM3S1AiAPDnb8hypszA/jix6juY/hlHeLNbXjCWbTSr7XtzOcfw==", "0c26f2b9f999ffd1babf7e1edf1b37e56f1fc2603e8bd621b14a00dbc75bc5a886186a899fe72513f07ae60599c2dc5a")
+        ("sha512", "MIIBTjCB9KADAgECAhRNYzgf5n+swVDZPeJeU2tgytAgOjAKBggqhkjOPQQDBDAMMQowCAYDVQQDDAF0MCAXDTI2MTIzMTAwNTgyM1oYDzIxMjYxMjA3MDA1ODIzWjAMMQowCAYDVQQDDAF0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE6P58qby1rox5TR0mQj61/2Duc8tyyFNStuGDMd4umZvdz/wHI15qGWljSxK3hoHfcArG1Yt67sbl43HXvASBxaMyMDAwHQYDVR0OBBYEFBzutlbzRxaoLPPkUSCcPERfBFrUMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwQDSQAwRgIhAO3dV0lCtDveXEXoGIF41rcJezfMmQt2oPCC9jwPfWodAiEApyhx3mQkpQb8/SdLDGc78CzGjjsv6kgT7fXBFZFrEU8=", "1ddf3fa13b9a97062a5105f3f5884ad2f73504eb0b90e3e476f703bb737196175d4748eedd4e42c658c95cddba33bef21611e7f771c56fd51924bd4652df52de")
+        ("ed", "MIIBDTCBwKADAgECAhQdRg5gdKPwpnpPI9pqIhCV4So4ijAFBgMrZXAwDDEKMAgGA1UEAwwBdDAgFw0yNjEyMzEwMDU4MjNaGA8yMTI2MTIwNzAwNTgyM1owDDEKMAgGA1UEAwwBdDAqMAUGAytlcAMhAPOltmd774P3P44Hwg8qXPtJvYAFK8UGCEiHAUuzGUwEozIwMDAdBgNVHQ4EFgQUupyRFJ+aQq/xUGuYSLJ0qukiy00wDwYDVR0TAQH/BAUwAwEB/zAFBgMrZXADQQBKFvYuFGWcBdPDDbMCUjA3Gd+8AzfMOuUfIIH8EUCkr8GotJ+p4FMepwaKC1h7sGKuHSjV4gRH3Vf1z5gr4DgB", "")
+    ] {
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(certificate), .Standard)?
+        let got = if end_point_of(bytes) is .Some(x) { std.text.to_hex(x) } else { "" }
+        std.test.assert_eq(name, got, want)
+    }
+    assert end_point_of(b"nothing") is .None
+}

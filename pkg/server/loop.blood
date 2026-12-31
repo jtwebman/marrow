@@ -36,7 +36,29 @@ pub trait Engine<W: ?Discard> {
     /// If any of it is left, the connection is closed.
     fn no_room(mut e: Self, w: W, id: ConnId, at: Moment, input: [u8], mut out: std.bytes.Bytes) -> Took
     fn let_go(mut e: Self, w: W, id: ConnId, bytes: u64)
+    /// Bytes arrived on a connection that's encrypted since `Next.Veil`, or none, and it got a turn. Adds what the client
+    /// says to `plain`, and what must go out as it is to `out`.
+    fn unveil(mut e: Self, w: W, id: ConnId, input: [u8], mut plain: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Veil
+    /// The client has left. Whether someone still works on its handshake, and will `Posts.wake` it then.
+    fn is_shaken(mut e: Self, w: W, id: ConnId) -> bool
+    /// Adds `plain` to `out`, encrypted, which adds at most `veil_most` to it. If it `ends`, nothing follows. False if it
+    /// can't.
+    fn veil(mut e: Self, w: W, id: ConnId, plain: [u8], ends: bool, mut out: std.bytes.Bytes) -> bool
 }
+
+@derive(Copy, Eq, Show)
+pub enum Veil {
+    /// Both still have to agree on keys. `Posts.wake` it when it can go on without new bytes.
+    Shaking
+    /// As before, but nothing more is read until it's woken.
+    Full
+    Open
+    /// Close it.
+    Over
+}
+
+/// How long `bytes` can become when they're encrypted.
+pub fn veil_most(bytes: u64) -> u64 { bytes + bytes / 512 + 64 }
 
 /// If it `ends`, its next turn closes the connection, and nobody waits for a client that doesn't read.
 @derive(Copy, Eq, Show)
@@ -57,6 +79,8 @@ pub enum Next {
     More
     /// Waits for something else, which will `Posts.wake` it.
     Park
+    /// Once the client has what's in `out`, everything is encrypted, what it didn't use of the input too.
+    Veil
     /// Close it once the client has everything.
     Close
 }
@@ -83,12 +107,17 @@ priv struct Conn {
     priv is_queued: bool
     /// Its input is full, so the poller doesn't watch for more.
     priv is_deaf: bool
+    /// The client left during the handshake. What it said last may still tell why.
+    priv has_left: bool
     /// Don't bother the engine with less than this.
     priv need: u64
     priv inbox: Vec<u8>
     /// How much its inbox can take, which is what it has memory for.
     priv room: u64
+    /// As it goes out, so it may be encrypted.
     priv outbox: Vec<u8>
+    /// Nothing if it isn't encrypted.
+    priv veil: Option<Veil>
 }
 
 /// How much is read, or answered, at a time.
@@ -122,6 +151,9 @@ pub struct Loop {
     priv ready: Vec<std.sys.PollEvent>
     priv input: std.bytes.Bytes
     priv out: std.bytes.Bytes
+    /// What came in and goes out on encrypted connections.
+    priv plain: std.bytes.Bytes
+    priv wire: std.bytes.Bytes
 }
 
 /// Loop `me` of `posts`. Only one may have the listener, which must not block.
@@ -132,7 +164,7 @@ pub fn Loop.new(posts: Posts, me: u64, listener: Option<i32>) -> Loop needs { st
     Loop {
         me, poll, listener, alarm: .None, is_full: false, conns: [], free: [], open: 0, gone: 0, is_new: true, ends: .None, again: []
         ready: Vec.with_capacity<std.sys.PollEvent>(std.sys.Poll.batch_capacity())
-        input: std.bytes.Bytes.with_capacity(CHUNK), out: std.bytes.Bytes.with_capacity(CHUNK)
+        input: std.bytes.Bytes.with_capacity(CHUNK), out: std.bytes.Bytes.with_capacity(CHUNK), plain: std.bytes.Bytes.new(), wire: std.bytes.Bytes.new()
     }
 }
 
@@ -324,8 +356,8 @@ priv fn ends_of(raw: i32) -> Ends needs { std.sys.Net } {
 
 priv fn Conn.new() -> Conn {
     Conn {
-        fd: -1, turn: 0, is_open: false, is_parked: false, is_blocked: false, is_closing: false, knows: false, is_queued: false, is_deaf: false
-        need: 0, inbox: [], room: 0, outbox: []
+        fd: -1, turn: 0, is_open: false, is_parked: false, is_blocked: false, is_closing: false, knows: false, is_queued: false, is_deaf: false, has_left: false
+        need: 0, inbox: [], room: 0, outbox: [], veil: .None
     }
 }
 
@@ -369,27 +401,82 @@ priv fn Loop.on_event<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, ev
             l.drop_conn(w, mut e, id)
             return
         }
-        if !l.watch(id, reading()) { l.drop_conn(w, mut e, id) } else if !l.conns[at].is_parked { l.serve(w, mut e, id) }
+        let goes_on = if l.conns[at].veil is .Some(.Full) { l.read_ahead(w, mut e, id, .Full) } else { l.watch(id, reading()) }
+        if !goes_on { l.drop_conn(w, mut e, id) } else if !l.conns[at].is_parked { l.serve(w, mut e, id) }
         return
     }
     if !ev.readable && !ev.hangup && !ev.error { return }
     l.input.clear()
     match read_some(l.conns[at].fd, mut l.input) {
         .Nothing => ()
-        .Gone => l.drop_conn(w, mut e, id)
+        .Gone => l.on_gone(w, mut e, id)
         .Some => {
             let input = std.mem.take(mut l.input)
-            let at = id.at.to_u64()
-            let is_busy = l.conns[at].is_parked || l.conns[at].is_queued
-            let missing = l.conns[at].need.saturating_sub(l.conns[at].inbox.len())
-            if !is_busy && !l.conns[at].inbox.is_empty() && missing > 0 && missing < input.len() {
-                // What's behind the message may not fit with it.
-                l.on_input(w, mut e, id, input.view_of()[..missing])
-                if l.has(id) { l.on_input(w, mut e, id, input.view_of()[missing..]) }
-            } else { l.on_input(w, mut e, id, input) }
+            if l.conns[id.at.to_u64()].veil is .Some(_) { l.unveil(w, mut e, id, input) } else { l.feed(w, mut e, id, input) }
             l.input = input
         }
     }
+}
+
+priv fn Loop.on_gone<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, id: ConnId) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let at = id.at.to_u64()
+    if !(l.conns[at].veil is .Some(.Shaking | .Full)) { return l.drop_conn(w, mut e, id) }
+    l.conns[at].has_left = true
+    l.deafen(id)
+    l.unveil(w, mut e, id, [])
+}
+
+/// Stops reading from it.
+priv fn Loop.deafen(mut l: Loop, id: ConnId) needs { std.sys.Poll } {
+    let at = id.at.to_u64()
+    if l.conns[at].is_deaf { return }
+    l.conns[at].is_deaf = true
+    std.sys.Poll.deregister(mut l.poll, l.conns[at].fd) ?? ()
+}
+
+/// Handles what came from the network on an encrypted connection.
+priv fn Loop.unveil<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, id: ConnId, input: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let at = id.at.to_u64()
+    let was = l.conns[at].veil
+    let plain = std.mem.take(mut l.plain)
+    plain.clear()
+    l.out.clear()
+    let now = e.unveil(w, id, input, mut plain, mut l.out)
+    l.conns[at].veil = .Some(now)
+    let is_shaking = now is .Shaking | .Full
+    if !(was is .Some(.Open)) { l.conns[at].is_parked = is_shaking }
+    if l.conns[at].has_left {
+        if !(is_shaking && e.is_shaken(w, id)) { l.drop_conn(w, mut e, id) }
+    } else if l.send_raw(w, mut e, id) && l.read_ahead(w, mut e, id, now) {
+        if !plain.is_empty() { l.feed(w, mut e, id, plain) }
+        if now is .Over && l.has(id) { l.drop_conn(w, mut e, id) }
+    }
+    l.plain = plain
+}
+
+/// Reads no more while it's full, and goes on after that. False if the connection is gone.
+priv fn Loop.read_ahead<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, id: ConnId, now: Veil) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let at = id.at.to_u64()
+    if l.conns[at].is_blocked || l.conns[at].is_deaf == (now is .Full) { return true }
+    if now is .Full {
+        l.deafen(id)
+        return true
+    }
+    // One that's open may be deaf because it's busy.
+    if l.conns[at].inbox.len() >= CHUNK || l.watch(id, reading()) { return true }
+    l.drop_conn(w, mut e, id)
+    false
+}
+
+/// Gives the engine what the client said, or keeps it until that's possible.
+priv fn Loop.feed<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, id: ConnId, input: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let at = id.at.to_u64()
+    let is_busy = l.conns[at].is_parked || l.conns[at].is_queued || l.conns[at].is_blocked
+    let missing = l.conns[at].need.saturating_sub(l.conns[at].inbox.len())
+    if is_busy || l.conns[at].inbox.is_empty() || missing == 0 || missing >= input.len() { return l.on_input(w, mut e, id, input) }
+    // What's behind the message may not fit with it.
+    l.on_input(w, mut e, id, input[..missing])
+    if l.has(id) { l.on_input(w, mut e, id, input[missing..]) }
 }
 
 priv fn Loop.on_input<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, id: ConnId, input: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -436,6 +523,7 @@ priv fn Loop.keep<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, id: Co
 /// Goes on with what's in its inbox, if it's enough.
 priv fn Loop.serve<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, id: ConnId) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let at = id.at.to_u64()
+    if l.conns[at].veil is .Some(.Shaking | .Full) { return l.unveil(w, mut e, id, []) }
     if l.conns[at].inbox.len() < l.conns[at].need { return }
     let input = std.mem.take(mut l.conns[at].inbox)
     let room = std.mem.replace(mut l.conns[at].room, 0)
@@ -460,7 +548,7 @@ priv fn Loop.answer<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, id: 
     }
     l.conns[at].need = 0
     let need: u64 = if next is .Read { need } { need } else { 0 }
-    if used < input.len() && !(next is .Close) && !l.keep(w, mut e, id, input[used..], need) {
+    if used < input.len() && !(next is .Close | .Veil) && !l.keep(w, mut e, id, input[used..], need) {
         let t = e.no_room(w, id, this_moment(), input[used..], mut l.out)
         used += t.used
         next = t.next
@@ -470,7 +558,7 @@ priv fn Loop.answer<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, id: 
         }
     }
     let rest = input[used..]
-    if !l.send_out(w, mut e, id) { return }
+    if !l.send_out(w, mut e, id, next is .Close) { return }
     if l.conns[at].is_deaf && (next is .Read { .. } || rest.len() < CHUNK) && !l.watch(id, reading()) {
         l.drop_conn(w, mut e, id)
         return
@@ -484,14 +572,63 @@ priv fn Loop.answer<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, id: 
             l.conns[at].is_queued = true
             l.again.push(id)
         }
+        .Veil => {
+            l.conns[at].veil = .Some(.Shaking)
+            l.conns[at].is_parked = true
+            if rest.is_empty() { return }
+            if is_sent { l.unveil(w, mut e, id, rest) } else { l.drop_conn(w, mut e, id) }
+        }
         .Close => if is_sent { l.drop_conn(w, mut e, id) } else { l.conns[at].is_closing = true }
     }
 }
 
 priv fn this_moment() -> Moment needs { std.sys.Clock } { Moment { wall: std.sys.Clock.wall().ns, clock: std.sys.Clock.now() } }
 
-/// Sends what's in `out`, and keeps what the client can't take yet. False if the connection is gone.
-priv fn Loop.send_out<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, id: ConnId) -> bool needs { std.sys.Net, std.sys.Poll } {
+/// Sends what's in `out`, encrypted if the connection is, and keeps what the client can't take yet. False if the
+/// connection is gone.
+priv fn Loop.send_out<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, id: ConnId, is_last: bool) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !(l.conns[id.at.to_u64()].veil is .Some(.Open)) { return l.send_raw(w, mut e, id) }
+    if l.out.is_empty() && !is_last { return true }
+    let out = std.mem.take(mut l.out)
+    let is_alive = l.send_veiled(w, mut e, id, out, is_last)
+    if !is_alive { l.drop_conn(w, mut e, id) }
+    l.out = out
+    l.shrink()
+    is_alive
+}
+
+/// Encrypts and sends bit by bit, so that a big answer isn't there twice. False if the connection is of no use any more.
+priv fn Loop.send_veiled<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, id: ConnId, plain: [u8], is_last: bool) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let at = id.at.to_u64()
+    let done: u64 = 0
+    loop {
+        let to = std.num.min(done + CHUNK, plain.len())
+        l.wire.clear()
+        if !e.veil(w, id, plain[done..to], is_last && to == plain.len(), mut l.wire) { return false }
+        done = to
+        let .Some(sent) = send_some(l.conns[at].fd, l.wire, 0) else { return false }
+        if sent < l.wire.len() { return l.hold_back(w, mut e, id, sent, plain[done..], is_last) }
+        if done == plain.len() { return true }
+    }
+}
+
+/// Keeps what's in `wire` after the first `sent`, and then `plain`.
+priv fn Loop.hold_back<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, id: ConnId, sent: u64, plain: [u8], is_last: bool) -> bool needs { std.sys.Poll } {
+    let rest = l.wire.view_of()[sent..]
+    let most = rest.len() + if plain.is_empty() { 0 } else { veil_most(plain.len()) }
+    if !e.may_hold(w, id, most) { return false }
+    let kept = std.bytes.Bytes.with_capacity(most)
+    kept.push_bytes(rest)
+    let is_whole = plain.is_empty() || e.veil(w, id, plain, is_last, mut kept)
+    assert kept.len() <= most
+    e.let_go(w, id, most - kept.len())
+    l.conns[id.at.to_u64()].outbox = std.bytes.Bytes.into_vec(move kept)
+    l.conns[id.at.to_u64()].is_blocked = true
+    is_whole && l.watch(id, std.sys.Interest.of(.Writable))
+}
+
+/// Sends what's in `out` as it is.
+priv fn Loop.send_raw<W: ?Discard, E: Engine<W>>(mut l: Loop, w: W, mut e: E, id: ConnId) -> bool needs { std.sys.Net, std.sys.Poll } {
     if l.out.is_empty() { return true }
     let at = id.at.to_u64()
     let .Some(sent) = send_some(l.conns[at].fd, l.out, 0) else {

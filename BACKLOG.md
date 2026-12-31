@@ -1169,10 +1169,17 @@ Before step 5, because everything should work before we test connections and spe
 - decided (2026-12-30): Blood's own, off until there's a certificate (`plan.md`, "Decided without asking"), and with TLS 1.2, which we add to it.
 - parts, in this order:
   1. done: Blood reads the certificate and key files that OpenSSL writes (anomalyco/blood#13084 and #12953, branch `tls-certs` of our fork).
-  2. TLS 1.3 in the event loop: after `SSLRequest`, and direct as in Postgres 17. Handshakes run in threads of their own. Files loaded again without a restart. `--allow-plain`.
-  3. TLS 1.2 for servers in Blood (anomalyco/blood#4160), read by someone who didn't write it.
-  4. Channel binding (`SCRAM-SHA-256-PLUS`), and a tested proxy in the docs.
+  2. on `main` (2026-12-30), but not done: TLS 1.3 in the event loop, after `SSLRequest`, and direct as in Postgres 17. Handshakes run in threads of their own. Files loaded again without a restart. Other computers must use it, unless `--allow-plain`. The nearest tests pass on Windows. Real clients haven't been tried with this version, nor has Linux: that's `scripts/tls-check.sh`, which needs Docker. An earlier state let in `psql`, psycopg and node-postgres.
+  3. TLS 1.2 for servers in Blood (anomalyco/blood#4160), branch `tls12` of our fork, read by a helper that didn't write it. To do: all of `pkg/tls` and the http tests, Linux, and the comparisons with OpenSSL and BoringSSL on 870f52a8a. Then the pin after 360ab5062 takes it, and Marrow turns it on (written, with `--tls-min 1.3` to turn it off).
+  4. on `main` (2026-12-30), but not done: channel binding (`SCRAM-SHA-256-PLUS`), not tried with real clients either. The docs show stunnel in front, tried with stock Postgres behind it so far, not with Marrow.
+  5. .NET on the Mac, which only knows TLS 1.2 by itself, and 1,000 logins with an RSA key while others work.
 - done when: `psql`, psycopg, node-postgres and Npgsql connect with `sslmode=verify-full`, also with TLS 1.2, and a client that can't is told why. 1,000 logins at once with an RSA key don't hold up others.
+
+### S6-13g TLS keys leave no copies in memory
+- status: todo
+- deps: S6-13e
+- do: Blood wipes the keys of a connection where they are, but a move can leave the bytes at the old place on the stack. A review saw such copies in the compiled code of the TLS 1.2 server, on the way of a handshake that succeeds and in `srv12_abort`, and TLS 1.3 in the same package is written the same way. Nobody gets in through that alone: it takes a second bug that shows memory, and then the connection's data can be read. Keep the secrets of a handshake and of a session in one allocation that moves only as a pointer, so that one wipe reaches all of them, for 1.2 and 1.3. Fix it in our fork, with an issue at `anomalyco/blood`.
+- done when: a test looks through the stack and the heap after handshakes that succeed, fail and are given up, and finds none of the keys. The optimised code was looked at too. Logins cost no more than before.
 
 ### S6-13b Who sees which rows and columns
 - status: doing (row-security)

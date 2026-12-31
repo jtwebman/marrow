@@ -1,7 +1,7 @@
 # The server
 
 ```
-marrow serve app.db [--port 5432] [--listen ADDRESS] [--memory MB] [--temp MB] [--reserve MB] [--connections N] [--loops N] [--collation NAME]
+marrow serve app.db [--port 5432] [--listen ADDRESS] [--memory MB] [--temp MB] [--reserve MB] [--connections N] [--loops N] [--collation NAME] [--tls-cert FILE --tls-key FILE [--allow-plain]]
 psql -h 127.0.0.1 app
 ```
 
@@ -36,7 +36,7 @@ psql "host=192.168.1.20 dbname=app user=ann"
 - **Only a `SUPERUSER` may do everything.** Others get what they're given, see [Rights](#rights).
 - **The first statement about users writes down the owner** too, by the name that you're connected with. From then on, names that don't exist are refused.
 - **Passwords go through SCRAM-SHA-256,** as in Postgres: neither the network nor the file has the password itself. A wrong password, a name that doesn't exist, a user without a password and one that's expired all look the same from outside (`28P01`). A login may take a minute.
-- **The connection isn't encrypted.** Everything but the password can be read, and changed, on the way. Between computers, put it in a private network, a tunnel (SSH, WireGuard) or behind a proxy that does TLS.
+- **The connection isn't encrypted unless you turn on [TLS](#tls).** Without it, everything but the password can be read, and changed, on the way.
 - **Not yet, `0A000`:** passwords with letters beyond ASCII, those that are already scrambled with MD5, and `ALTER ROLE .. SET` for `session_authorization` and `transaction_read_only` and its like, which do nothing in Postgres either. Use `default_transaction_read_only`.
 - **`marrow dump` leaves out users**, as `pg_dump` does, and also who owns what and the settings kept for a user or the database. It warns of that.
 - **Whoever makes a table, sequence, schema or type owns it.** `OWNER TO`, `REASSIGN OWNED` and `DROP OWNED` work as in Postgres, and a user who still owns something can't be dropped (`2BP01`).
@@ -51,6 +51,63 @@ psql "host=192.168.1.20 dbname=app user=ann"
   - Two sessions that change the rights on one object wait for each other. In Postgres the second one can fail with `tuple concurrently updated`.
 - **`scripts/grant_scripts.py`** compares all of that with stock Postgres 19: `KIND=grants scripts/sql-diff.sh 1 1500`.
 - **`scripts/login-check.sh`** logs in with `psql` and psycopg, with right and wrong passwords.
+
+## TLS
+
+```
+marrow serve app.db --listen '*' --tls-cert server.crt --tls-key server.key
+psql "host=db.example.com dbname=app user=ann sslmode=verify-full sslrootcert=system"
+```
+
+The files are PEM, as OpenSSL and Let's Encrypt make them: the certificate first and then those that lead to its authority, and a key without a password.
+
+- **It's new on `main`, and real clients haven't been tried with this version yet.** Our own tests pass on Windows. An earlier state of it let in `psql`, psycopg and node-postgres with TLS 1.3, to a server on Windows and from the same computer only. Still to come: binding logins to the connection with real clients, clients on another computer, Npgsql, and servers on Linux and Macs.
+- **Know what you get.** The TLS is Blood's own. Nobody independent has checked it or the cryptography below it, and TLS code is easy to get wrong. It should keep others from reading and changing what's sent, and our tests found nothing that breaks it, but tests aren't an audit. If you need audited TLS, put a proxy that does it in front, or a tunnel such as WireGuard.
+- **It's off until you give both files.** From then on **other computers must use it:** without TLS they get `28000`, `connections from other computers must use TLS`. Programs on the same computer may do without. That's stricter than Postgres, because most drivers try TLS and quietly go on without it if that fails (`sslmode=prefer`), and nobody would notice. `--allow-plain` lets them.
+- **In Docker,** a program on the host that connects through a mapped port counts as another computer.
+- **Use `sslmode=verify-full`.** Only then does the client check that it talks to your server. `require` encrypts too, but whoever sits between them can pretend to be the server.
+- **Only TLS 1.3 works for now.** 1.2 is next. Until then these can't connect with TLS, and get the error above:
+  - **.NET on Macs** (Npgsql), all versions, unless you turn on Apple's newer TLS with `DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK=1`, which .NET 10 brought.
+  - **.NET, and other programs that use the system's TLS, on Windows 10, Windows Server 2016 and Windows Server 2019.** Windows 11 and Server 2022 have 1.3.
+  - **Rust programs with `native-tls`** on the same systems. Those with `rustls` work.
+  - **Java 8 before 8u341,** and OpenJDK before 8u352.
+  - **`psql`, psycopg and whatever else uses OpenSSL** before 1.1.1, which is from 2018.
+
+  We took that from what the makers of these write and haven't tried each of them.
+- **A login is bound to its TLS connection** (`SCRAM-SHA-256-PLUS`), as in Postgres. `psql` and psycopg should do that by themselves, and node-postgres with `enableChannelBinding: true`. Someone in between with a certificate of their own then can't pass the login on, even with `sslmode=require`. `channel_binding=require` makes sure of it. It can't work through a proxy that ends TLS, nor with a certificate signed with Ed25519.
+- **A new certificate** needs no restart: the server looks at the files every 10 seconds, and new connections get what's there. If the two don't belong together or can't be read, the log says so and the old ones stay.
+- **ECDSA keys are much faster than RSA.** On our test PC a login costs the server 0.06 ms with a P-256 key, 1.8 with RSA-2048 and 13 with RSA-4096. Two threads do nothing else, so a crowd that logs in doesn't hold up those who are in.
+- **Strangers can't take all memory:** all handshakes together get an eighth of what sessions share, and one that isn't done within a minute is ended.
+- **A connection that began with TLS,** without asking first (`sslnegotiation=direct`, since Postgres 17), works too.
+- **`scripts/tls-check.sh`** is what we try real clients with: it connects `psql`, psycopg, node-postgres and Npgsql with `verify-full`, from the same computer and from another, and also in ways that must fail.
+- **Not there:** client certificates, and encryption with Kerberos.
+
+### With a proxy
+
+A proxy on the same computer can do the TLS instead, for instance [stunnel](https://www.stunnel.org), which uses OpenSSL. It also lets in clients that only know TLS 1.2. Marrow then listens on this computer only and needs no certificate:
+
+```
+marrow serve app.db --port 5433
+```
+
+```
+; stunnel.conf
+sslVersionMin = TLSv1.2
+
+[marrow]
+accept = 5432
+connect = 127.0.0.1:5433
+protocol = pgsql
+cert = /etc/marrow/server.crt
+key = /etc/marrow/server.key
+```
+
+- **Give your users passwords first.** Marrow sees every client as one from this computer, because that's where the proxy is, and as long as nobody has a password, it lets in all programs on this computer. Through the proxy that would be everyone.
+- **Keep Marrow's own port closed to others.** Without `--listen` it is.
+- **Without TLS nobody gets in:** the proxy closes the connection.
+- **Not through the proxy:** channel binding (`channel_binding=require`) and TLS without asking first (`sslnegotiation=direct`).
+
+We tried this configuration with `psql` and stock Postgres 19 behind it, not yet with Marrow. `scripts/tls-check.sh proxy` does that.
 
 ## Rights
 
