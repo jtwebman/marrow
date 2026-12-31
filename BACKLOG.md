@@ -3,11 +3,11 @@
 What's done and what's next. How to work through it: `AGENTS.md`. Why we're doing it: `plan.md`.
 Status is `todo`, `doing` (begun), `built` (on `main` and through `blood check`, not tested yet), `done` or `blocked (why)`. Task IDs start with their step in `plan.md`. Later steps are rough on purpose; split them when we get there. A finished task becomes one line under **Done**.
 
-## Where we are (2026-12-30)
+## Where we are (2026-12-31)
 - **Development resumed.** Focused checks during development and a separate continuous tester. Data loss, corruption or wrong answers take priority. No release requested.
 - **Released** 0.0.1 and 0.2.0. The fix for 0.2.0 losing rows during certain concurrent schema changes and repeatable reads is on `main`. No further release has been requested.
-- **On local `main` since 0.2.0** Anonymous PL/pgSQL blocks, named databases in the shell and library, TLS 1.3, `EXPLAIN`, activity views, keepalive, memory reserved before a statement starts, and unique keys held at the row.
-- **In local integration** TLS 1.2 and composite types remain on `integrate/claude`. The original `with-composite` worktree retains its uncommitted work.
+- **On local `main` since 0.2.0** Named composite types, anonymous PL/pgSQL blocks, named databases in the shell and library, TLS 1.3, `EXPLAIN`, activity views, keepalive, memory reserved before a statement starts, and unique keys held at the row.
+- **In local integration** TLS 1.2 remains on `integrate/claude`. The original `with-composite` worktree retains its uncommitted work.
 
 ## What comes first
 **Development order (2026-12-30).** Finish one change at a time, including its focused tests. After the work already begun, prioritize storage invariants (S2-8g, S2-8n), multiple databases (S6-14f), memory and disk limits (S4-1p, S2-8e, S4-4), then serializable transactions (S6-12). Continue with the remaining items below.
@@ -53,17 +53,18 @@ Along with the full checks in `docs/building.md`, run the following once a relea
 - done when: `psql`, psycopg, node-postgres and Npgsql connect with `sslmode=verify-full`, also with TLS 1.2, and a client that can't is told why. 1,000 logins at once with an RSA key don't hold up others.
 
 ### S6-10h Composite types and ranges
-- status: doing (composite types on `integrate/claude`, ranges not begun)
+- status: doing (composite types on local `main`, ranges not begun)
 - deps: S6-10
-- do: `CREATE TYPE .. AS (..)` as the type of columns, parameters and arrays, and the ranges, also with `CREATE TYPE .. AS RANGE`. Both are `0A000` until then. The type of a table's rows is in the system tables already, but has no array type of its own.
+- do: finish validating named composites with drivers and add ranges, including `CREATE TYPE .. AS RANGE`.
 - done when: the step "composite types and ranges" of `compat/pgx`, `npgsql`, `tokio-postgres` and `sqlx` gives the same as stock, and random values do too.
-- progress (2026-12-30) Fixed the conflicting `Table.needs` methods, the invalid comment conversion and a catalog field width mismatch that made `CREATE TYPE` fail with `XX001`. A nested type round trip through definitions, text and binary `COPY` passes. Verify setting individual fields, schema descriptions and the remaining cases below.
-- **Release review** Composite types reserve numbers from 2^30 to 2^31 − 1 formerly available to enums and domains. Review the catalog format bump when preparing a release that includes them. During development use fresh files and leave format 8 unchanged.
+- progress (2026-12-31) Integrated the named type and dump work separately from TLS. Added nested field targets in `INSERT`, `UPDATE` and `ON CONFLICT`, including array elements. Fixed missing row OIDs in library output and a planner crash building a row from constants. Checked catalog attributes, domain checks, same-build reopening, definitions and both `COPY` formats.
+- **Recovery** The focused test in `pkg/marrow/row_type_tests.blood` interrupts a sequence of create, add attribute with an update, and cascading drop. It compares the catalog, table and transaction marker after reopening. The object counter test in `pkg/store/trees_tests.blood` checks replay across the reserved block and exhaustion.
+- **Release review** The catalog adds attribute records, links from row types to tables and a row type number on each table. Named values retain attribute positions. Composite types reserve numbers from 2^30 to 2^31 − 1 formerly available to enums and domains. Review format numbers when preparing a requested release. During development use fresh files and leave format 8 unchanged.
 - Remaining checks on new databases
   - Fuzz the binary and the text form of rows for a long time, with rows in arrays in rows: nesting has an end, and memory is counted before it is taken.
-  - The object counter close to its end, and no free place for a type of rows: a clear `54000`, and all that needs no new number goes on.
+  - Check SQL-level exhaustion of object and composite IDs. Expect `54000` and verify that operations needing no new ID still work.
   - Numbers of types are given again only after all others: two that make types at once never get the same one, a crash or a rollback neither loses a place nor gives it twice, kept plans, prepared statements and cursors never take a new type for an old one with its number, and an older snapshot never sees the new one.
-  - Crashes at every point of `CREATE TYPE`, `ALTER TYPE .. ATTRIBUTE` and `DROP TYPE .. CASCADE`, random values and statements beside stock, dump and load, and all tests of `pkg/types`, `sql`, `expr`, `store`, `catalog`, `run`, `front` and `marrow`, of which some still expect how it was before.
+  - Extend recovery coverage to other attribute changes, nested dependencies and additional fault modes. Compare random statements against stock. Reserve full package and driver runs for release work.
 
 ## Built, not tested yet
 

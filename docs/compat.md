@@ -54,7 +54,7 @@ The 23 steps that fail have five causes: `DO` and functions in PL/pgSQL (12 step
 - **Laravel: `php artisan db:show` fails,** because it counts the connections in `pg_stat_activity`. `migrate` with all its variants, `db:table`, `db:wipe` and `Schema::getTables()` and the like work.
 - **No library can use serializable transactions.** The error is `0A000`, never a weaker level instead. `READ COMMITTED` and `REPEATABLE READ` work.
 - **Postgres's `pg_dump` can't read from Marrow.** It stops at a system table that we don't have. `marrow dump` writes the whole database as SQL, and `marrow load` reads it. Postgres can read it too, as long as it has nothing that only Marrow takes.
-- **No types made of others:** `CREATE TYPE .. AS (..)` and ranges are `0A000`. Enums and domains work, also with drivers that look them up.
+- **Ranges** still return `0A000`. Development builds support [named composite types](types.md#composite-types). The driver results above cover composites and ranges together.
 
 Tools that read tables or columns without `ORDER BY` can list them in another order than with Postgres, which promises none either.
 

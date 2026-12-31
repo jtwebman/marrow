@@ -450,7 +450,7 @@ These get `0A000`:
 - `FOR UPDATE` on system tables.
 - `DEFERRABLE` for `UNIQUE` and `PRIMARY KEY`.
 - In `ALTER TABLE`: `ALTER CONSTRAINT`. `docs/altering.md` tells how the rest works.
-- Aggregates and `GROUPING` that belong to the query around the one they're in, `SEARCH` and `CYCLE`, whole rows of `old` and `new`, `name(t)` for `t.name`, columns and expressions of a table that are rows and serializable transactions.
+- Aggregates and `GROUPING` that belong to the query around the one they're in, `SEARCH` and `CYCLE`, whole rows of `old` and `new`, `name(t)` for `t.name` and serializable transactions.
 - `CREATE INDEX CONCURRENTLY`, and kinds of index other than `btree`.
 - `VIRTUAL` generated columns. **Write `STORED`:** Postgres 18 and later take a column without either word as virtual, so that's refused too.
 - Random numbers, UUIDs, the clock, sequences and `current_user` in `CHECK` (all work in `DEFAULT`), reading a sequence like a table (`SELECT last_value FROM s`), and temporary and unlogged ones.

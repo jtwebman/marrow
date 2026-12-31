@@ -2,7 +2,7 @@
 
 `CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')` makes a type for a column that takes one of a few words. Most ORMs make them. This is how they work inside, and where they differ from Postgres.
 
-**What works:** `CREATE TYPE .. AS ENUM`, `ALTER TYPE` (`ADD VALUE`, `RENAME VALUE`, `RENAME TO`, `SET SCHEMA` and `OWNER TO`) and `DROP TYPE`, enums and arrays of them in columns, defaults, checks, keys, indexes, parameters and `COPY`, comparing, sorting, `min` and `max`, casts, the `enum_` functions, `COMMENT ON TYPE`, `pg_type` and `pg_enum`, and dumps. [Domains](#domains) have everything too. **Not yet:** other kinds of types (rows, ranges). They get `0A000`.
+Marrow supports `CREATE TYPE .. AS ENUM`, `ALTER TYPE` (`ADD VALUE`, `RENAME VALUE`, `RENAME TO`, `SET SCHEMA` and `OWNER TO`) and `DROP TYPE`, enums and arrays of them in columns, defaults, checks, keys, indexes, parameters and `COPY`, comparing, sorting, `min` and `max`, casts, the `enum_` functions, `COMMENT ON TYPE`, `pg_type` and `pg_enum`, and dumps. See also [domains](#domains) and [composite types](#composite-types). Ranges remain unsupported.
 
 ## What a value is
 
@@ -23,7 +23,7 @@ A place is a number between 0 and 1, written in base 126 without zeros at its en
 
 `types.Type` is copied everywhere, so it stays small: an enum is `.Enum(id)`, and an array of one is `.Array(..)` with that number inside. The number is the type's OID, which clients see.
 
-**An OID says what kind of type it is,** so that a stored column needs no second look. Types that users make get a number that 4 divides. The array of that type has the next one. Numbers like that are found by skipping the few before them.
+**An OID says what kind of type it is.** An enum gets a multiple of four. A domain gets a number two above a multiple of four. The corresponding array gets the next number. The object counter skips the block from 2³⁰ through 2³¹ − 1 reserved for composite types, their arrays and future types. See [the OID layout](../pkg/types/numbers.blood).
 
 What the number stands for is an `EnumType`: its name, and each label with its place and OID. Whatever turns a value into text or back needs it, and finds it in `types.Env`, beside the time zone. It gets there with the tables:
 
@@ -56,6 +56,23 @@ A default is kept as its author wrote it: `'ok'::mood`. Both words may be rename
 **A new rule reads the rows that are there,** in every table with a column of the domain, or of one that's over it, and is refused if one breaks it. Those who change such a table wait meanwhile, and readers don't. With `NOT VALID` it only holds for values from then on. `VALIDATE CONSTRAINT` reads the rows later.
 
 A plan holds the domains that it uses, and is made anew when one changes. So a rule holds for every session and every prepared statement as soon as it's committed. A transaction that began before, at repeatable read, gets `40001` if it stores such a value.
+
+## Composite types
+
+A composite value groups named fields into one column. A field can itself hold another composite value or an array.
+
+```sql
+CREATE TYPE coordinates AS (x integer, y integer);
+CREATE TYPE address AS (label text, pos coordinates);
+CREATE TABLE places (id integer PRIMARY KEY, site address);
+INSERT INTO places (id, site.label, site.pos.x) VALUES (1, 'home', 3);
+UPDATE places SET site.pos.y = 4 WHERE id = 1;
+SELECT (site).label, (site).pos.x, (site).pos.y FROM places;
+```
+
+Use parentheses around the column when reading a field. Leave them off the assignment target. In this example the insert leaves `y` null. The update sets `y` and keeps `label` and `x`. A partial insert starts with null fields even when the column has a default. A full value can also be written as `ROW('home', ROW(3,4)::coordinates)::address`.
+
+When an attribute is dropped, its original position stays reserved. Reading a value written before an `ALTER TYPE` matches the surviving fields by position and supplies nulls for new attributes. A dump puts the nested types before the tables that use them. Both text and binary `COPY` support named composites.
 
 ## What depends on a type
 

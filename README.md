@@ -73,7 +73,7 @@ This is what's on `main`. The installers bring 0.2.0, which has all of it but wh
 - **[Views](docs/views.md)** that go on meaning the same when tables and columns are renamed or added. `INSERT`, `UPDATE`, `DELETE` and `MERGE` work through simple ones, also with `WITH CHECK OPTION`.
 - **Indexes** on columns and expressions, unique, partial and with `INCLUDE`. Queries, joins and changes pick the one that helps most. Paging with `(created_at, id) < ($1, $2)` starts right at the page.
 - **`SELECT`** with every kind of join, `WHERE`, `GROUP BY` (also `ROLLUP`, `CUBE` and `GROUPING SETS`), `HAVING`, `DISTINCT`, aggregates such as `count(DISTINCT ..)`, `string_agg(.. ORDER BY ..)`, `array_agg`, `json_agg`, `bool_or` and `stddev`, `UNION`, `INTERSECT`, `EXCEPT`, `ORDER BY` and `LIMIT`, `WITH` (also `RECURSIVE`), and subqueries in `FROM` (also `LATERAL`), `WHERE`, `IN`, `EXISTS`, `ANY` and anywhere else a value goes, also in statements that change rows, statements in `WITH` that change rows (`WITH gone AS (DELETE .. RETURNING ..) INSERT ..`), rows compared as in `(a, b) IN ((1, 2), (3, 4))`, whole rows as values (`json_agg(t)`, `row_to_json(t)`, `(t).name`), window functions with every frame (`rank() OVER (PARTITION BY ..)`, `lag`, running totals), functions that give rows (`unnest`, `generate_series`, `jsonb_array_elements`, `jsonb_to_recordset` ..); `INSERT` (also `ON CONFLICT`, with `DO SELECT` too), `UPDATE`, `DELETE`, `MERGE` and `RETURNING`.
-- **Types:** numbers, text, booleans, dates and times with time zones, intervals, `uuid`, `bytea`, `json` and `jsonb`, [network addresses](docs/queries.md#network-addresses) (`inet`, `cidr`, `macaddr`, `macaddr8`), enums that you make with `CREATE TYPE` and change with `ALTER TYPE`, and domains with their rules from `CREATE DOMAIN` ([how they work](docs/types.md)), and arrays of all of them, with about 450 of Postgres's functions, such as `to_char` with all its patterns, and their operators.
+- **Types** include numbers, text, booleans, dates and times with time zones, intervals, `uuid`, `bytea`, `json` and `jsonb`, [network addresses](docs/queries.md#network-addresses) (`inet`, `cidr`, `macaddr`, `macaddr8`), [enums and domains](docs/types.md), [named composite types](docs/types.md#composite-types) and arrays of all of them. Marrow supports about 450 of Postgres's functions, including `to_char` with all its patterns.
 - **UUIDs:** `uuidv7()`, which sort by time, `uuidv4()` and `gen_random_uuid()`, also as a column's default. [How they're made](docs/queries.md#uuids-random-numbers-and-the-clock).
 - **[Regular expressions](docs/regex.md)** as in Postgres: `~`, `~*`, `SIMILAR TO` and the `regexp_` functions.
 - **Text in the right order,** in every language: `Ä` beside `A`, and `b` before `C`. [How it sorts](docs/collations.md), and how to choose another order.
@@ -99,7 +99,7 @@ These features are on `main`. Development builds can change their file layout be
 
 ### Not yet
 
-Triggers, functions of your own, materialized views, additional extensions, serializable transactions, composite types and ranges, `CREATE DATABASE`, `CREATE TABLE .. AS`, `EXPLAIN ANALYZE`, `IGNORE NULLS` in window functions, and some of what tools ask the system tables. **It's also slower than Postgres** ([how much](#how-fast-is-it)). [The backlog](BACKLOG.md) has the order they're coming in.
+Triggers, functions of your own, materialized views, additional extensions, serializable transactions, ranges, `CREATE DATABASE`, `CREATE TABLE .. AS`, `EXPLAIN ANALYZE`, `IGNORE NULLS` in window functions, and some of what tools ask the system tables. **It's also slower than Postgres** ([how much](#how-fast-is-it)). [The backlog](BACKLOG.md) has the order they're coming in.
 
 ## How fast is it?
 
@@ -147,7 +147,7 @@ It isn't a port of Postgres or SQLite, and it uses its own file format. Tables a
 
 Work in progress includes
 
-1. TLS 1.2, composite types and multiple databases in one server
+1. TLS 1.2, further composite type checks and multiple databases in one server
 2. **Functions of your own and triggers** in PL/pgSQL, ranges, and serializable transactions
 3. **Search** that's built in, by words and by meaning
 4. **Tables made for time series,** databases in memory, and `marrow lint`
