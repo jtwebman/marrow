@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,24 +50,48 @@ def compiler(root, bootstrap=True):
     return str(exe)
 
 
+def scope(test_file, root=ROOT):
+    def paths(*args):
+        raw = subprocess.check_output(["git", *args, "-z"], cwd=root)
+        return {os.fsdecode(p) for p in raw.split(b"\0") if p}
+
+    changed = paths("diff", "--name-only", "--no-renames", "HEAD")
+    changed |= paths("ls-files", "--others", "--exclude-standard")
+    files = {test_file}
+    for path in changed:
+        if path in {"package.lock", "workspace.blood", "scripts/blood.pin"} or path.endswith("/package.blood"):
+            return []
+        if path.endswith(".blood") and path.startswith(("apps/", "pkg/", "examples/")):
+            if not (root / path).is_file():
+                return []
+            files.add(path)
+    return sorted(files)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", help="one *_tests.blood file")
     parser.add_argument("-k", required=True, help="specific test name or substring")
+    parser.add_argument("--workspace", action="store_true", help="check and lint all packages")
     args = parser.parse_args()
     path = Path(args.file).resolve()
     if not path.is_relative_to(ROOT) or not path.is_file() or not path.name.endswith("_tests.blood") or not args.k.strip():
         parser.error("specify a test file in this checkout and a nonempty name")
     exe = compiler(ROOT)
+    name = path.relative_to(ROOT).as_posix()
+    files = [] if args.workspace else scope(name)
+    started = time.monotonic()
     for action in ("check", "lint"):
-        print("blood", action, flush=True)
-        subprocess.run([exe, action], cwd=ROOT, check=True)
-    test = [exe, "--no-color", "test", path.relative_to(ROOT).as_posix(), "-k", args.k]
+        print("blood", action, *files, flush=True)
+        subprocess.run([exe, action, *files], cwd=ROOT, check=True)
+    test = [exe, "--no-color", "test", name, "-k", args.k]
+    print("blood test", name, "-k", args.k, flush=True)
     result = subprocess.run(test, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             encoding="utf-8", errors="replace")
     print(result.stdout, end="")
     if not passed(result.returncode, result.stdout):
         sys.exit("Focused tests failed or did not complete. Check the counts above.")
+    print(f"Checks completed in {time.monotonic() - started:.1f}s")
 
 
 if __name__ == "__main__":

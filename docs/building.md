@@ -21,7 +21,7 @@ blood build marrow_app.main -o marrow      # marrow.exe on Windows
 
 ## During development
 
-Use Python 3.10 or newer. Name the test that covers the change. This runs `blood check`, `blood lint` and the selected tests with the pinned compiler. A missing selection, cancellation or incomplete result fails the command. A cold compiler or native build can take several minutes.
+Use Python 3.10 or newer. Name the test that covers the change. This runs `blood check` and `blood lint` on the changed Blood sources and the test file, then the selected tests with the pinned compiler. Use `--workspace` to check and lint the whole workspace for cross-package changes. Deletions and manifest changes do that automatically. A missing selection, cancellation or incomplete result fails the command. A cold compiler or native build can take several minutes.
 
 ```sh
 python scripts/dev.py pkg/front/login_tests.blood -k "settings on a client's command line"

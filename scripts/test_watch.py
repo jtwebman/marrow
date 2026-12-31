@@ -12,6 +12,18 @@ OK = "ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0"
 
 
 class WatchTests(unittest.TestCase):
+    def test_scope_covers_staged_and_new_files_and_widens_on_deletion(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(dev.subprocess, "check_output") as git:
+            root = Path(folder)
+            (root / "pkg").mkdir()
+            for path in ("a", "b"):
+                (root / f"pkg/{path}.blood").touch()
+            git.side_effect = [b"pkg/a.blood\0", b"pkg/b.blood\0"]
+            self.assertEqual(dev.scope("pkg/t_tests.blood", root),
+                             ["pkg/a.blood", "pkg/b.blood", "pkg/t_tests.blood"])
+            git.side_effect = [b"pkg/gone.blood\0", b""]
+            self.assertEqual(dev.scope("pkg/t_tests.blood", root), [])
+
     def test_incomplete_results(self):
         self.assertTrue(dev.passed(0, OK))
         self.assertFalse(dev.passed(1, OK))
