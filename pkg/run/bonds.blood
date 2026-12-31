@@ -27,12 +27,16 @@ struct Tie {
     stamp: u32
     parent: u32
     tree: store.Tree
+    /// Where the rows are, and what an entry says about them, if that's the tree of an index.
+    lead: Option<Lead>
     /// The parts of the index's key, and which of the constraint's columns each is.
     keys: Vec<Part>
     order: Vec<u64>
     /// Keys that this statement has found and kept.
     seen: std.BTreeSet<Vec<u8>>
 }
+
+struct Lead { rows: store.Tree, entry: row.Layout }
 
 /// How many keys to remember, and how long they may be.
 priv const MOST_SEEN: u64 = 1024
@@ -43,7 +47,8 @@ priv const SEEN_COST: u64 = 2 * LONGEST_SEEN
 struct Glance { at: store.Snapshot, reader: catalog.Reader }
 
 /// A key that's being kept.
-priv struct Keep { key: Vec<u8>, at: store.Snapshot, how: store.Keeping, is_kept: bool }
+/// `row`: the key of the row that the index has under `key`.
+priv struct Keep { key: Vec<u8>, at: store.Snapshot, row: Option<Vec<u8>>, how: store.Keeping, is_kept: bool }
 
 @derive(Copy, Eq)
 priv enum Sort { Referring, Deleted, Changed }
@@ -390,7 +395,7 @@ fn tie_to(parent: catalog.Table, r: catalog.Rule, f: catalog.Foreign, stamp: u32
         for i in 0..f.columns.len() { if f.columns[i] == c && order.len() == had { order.push(i) } }
         if order.len() == had { fail damaged(parent) }
     }
-    Tie { rule: r.id, stamp, parent: parent.id, tree: ix.tree ?? parent.tree, keys: ix.keys.clone(), order, seen: std.BTreeSet.new<Vec<u8>>() }
+    Tie { rule: r.id, stamp, parent: parent.id, tree: ix.tree ?? parent.tree, lead: if ix.tree.is_some() { .Some(Lead { rows: parent.tree, entry: ix.entry.clone() }) } else { .None }, keys: ix.keys.clone(), order, seen: std.BTreeSet.new<Vec<u8>>() }
 }
 
 // ---- rows that refer ----
@@ -442,10 +447,10 @@ priv fn Ledger.finds(mut b: Ledger, s: store.Store, mut w: store.Worker, mut t: 
     if b.keep is .None {
         let .Some(key) = b.ties[tie].key_for(s, values, env, mut b.purse)? else { return false }
         if b.ties[tie].seen.contains(key) { return true }
-        b.keep = .Some(Keep { key, at: s.snapshot(g.until), how: store.Keeping.new(), is_kept: false })
+        b.keep = .Some(Keep { key, at: s.snapshot(g.until), row: .None, how: store.Keeping.new(), is_kept: false })
     }
     let .Some(k) = std.mem.take(mut b.keep) else { fail .Again }
-    let is_there = k.find(s, mut w, mut t, b.ties[tie].parent, tree, g) catch {
+    let is_there = k.find(s, mut w, mut t, b.ties[tie].parent, tree, b.ties[tie].lead, g) catch {
         e: expr.Error => {
             s.let_go(k.at)
             fail e
@@ -472,9 +477,9 @@ priv fn Ledger.forget_seen(mut b: Ledger) {
 
 /// A transaction that keeps to one snapshot must see the row there too: it can't refer to what it doesn't see, and what it
 /// sees may be gone.
-priv fn Keep.find(mut k: Keep, s: store.Store, mut w: store.Worker, mut t: store.Txn, parent: u32, tree: store.Tree, g: Ground) -> bool fails { store.Stop, expr.Error } {
+priv fn Keep.find(mut k: Keep, s: store.Store, mut w: store.Worker, mut t: store.Txn, parent: u32, tree: store.Tree, lead: Option<Lead>, g: Ground) -> bool fails { store.Stop, expr.Error } {
     if !k.is_kept {
-        let is_there = s.keep_key(mut w, mut t, tree, k.key, k.at, mut k.how)?
+        let is_there = if lead is .Some(x) { k.follow(s, mut w, mut t, tree, x, g)? } else { s.keep_key(mut w, mut t, tree, k.key, k.at, mut k.how)? }
         if g.kept is .None { return is_there }
         k.is_kept = is_there
     }
@@ -486,6 +491,31 @@ priv fn Keep.find(mut k: Keep, s: store.Store, mut w: store.Worker, mut t: store
     if !is_seen && !s.is_as_shown(t, parent) { fail .Outdated }
     is_seen
 }
+
+/// Finds the row by an index and keeps its keys there: whoever wants to change them asks at the row (R58).
+priv fn Keep.follow(mut k: Keep, s: store.Store, mut w: store.Worker, mut t: store.Txn, index: store.Tree, lead: Lead, g: Ground) -> bool fails { store.Stop, expr.Error } {
+    let key = std.mem.take(mut k.row) ?? []
+    if key.is_empty() {
+        let entry: Vec<u8> = []
+        if !s.read(mut w, store.View { at: k.at, txn: t.id }, index, k.key, mut entry)? { return false }
+        if !push_row_key(lead.entry, k.key, entry, mut key) { fail lost_row(index) }
+    }
+    let got = try s.keep_keys(mut w, mut t, lead.rows, key, k.at, mut k.how)
+    k.row = .Some(key)
+    match got? {
+        .Done => return true
+        .Changed => ()
+        .Missing | .Exists => fail lost_row(index)
+    }
+    // It may be another row that has the key by now.
+    s.let_go(k.at)
+    k.at = s.snapshot(g.until)
+    k.row = .None
+    k.how = store.Keeping.new()
+    fail .Again
+}
+
+priv fn lost_row(index: store.Tree) -> expr.Error { refused("XX001", "index ${index.id} leads to a row that isn't there") }
 
 /// Looks after a new row, or one whose columns of the constraint changed. If it stops, do it again with the same one.
 fn Ledger.refer(mut b: Ledger, s: store.Store, mut w: store.Worker, mut t: store.Txn, child: catalog.Table, rule: u64, values: [types.Value], row_key: [u8], sight: Sight, env: types.Env) fails { store.Stop, expr.Error } {

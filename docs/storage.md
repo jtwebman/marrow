@@ -1,6 +1,6 @@
 # Storage design
 
-How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R55** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
+How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this says how. The rules marked **R1** to **R58** are the ones a crash could expose, so each has a test, and the model in S2-2 checks the ones about ordering.
 
 ## The short version
 
@@ -133,7 +133,7 @@ A **write** that fails because the disk is full stops nothing for good. In the d
 - **Reading:** take the row if its transaction is ours or committed before our snapshot. Otherwise follow history back until one is. The transaction is looked up while the row's page is locked: if it's rolling back, it could otherwise undo the row and end in between, and look committed.
 - **Our own changes always show,** also those the same statement just made. So a statement that reads what it changes, or that stays open while others change it, takes a number for its step first, and leaves out what later steps made (`docs/cursors.md`).
 - **Writing:** if the row's last change isn't finished and isn't ours, wait for that transaction, and for its flush once it commits (R3). If it committed after our snapshot, read committed finds out what became of the row (below) and looks at it again, and repeatable read fails with `40001`.
-- **Row locks** are the unfinished change itself. Rows that are held without a change (`FOR UPDATE`) are noted in memory only (R52 to R55).
+- **Row locks** are the unfinished change itself. Rows that are held without a change (`FOR UPDATE`) are noted in memory only (R52 to R55, R58).
 - **Deadlocks:** a transaction waits for everyone who's in its way, and for a table or an advisory lock also for whoever is before it in the line, so before waiting we follow all of them (`pkg/store/waits.blood`). If it leads back to us, fail with `40P01`, unless the line is part of the circle: then those who only wait for their turn may go out of turn.
 - **Giving rows back before the end:** going back to a savepoint does that, and so do a row that was held and then not wanted, a key that was kept while an old version was read, and an `INSERT .. ON CONFLICT` that takes back what it had begun. Whoever waits for one of those rows looks again, or they'd wait for nothing and could look like part of a deadlock. All others go on waiting: if two had each given back something else and woken each other, they'd never find out that they wait for each other. Who's stopped by a change notes how often that row was given back, and if that's more by the time it wants to wait, it doesn't.
 - **Rollback and savepoints:** walk the transaction's history backwards, undoing each change and logging the undo.
@@ -181,23 +181,29 @@ A foreign key needs the row that it refers to until the transaction ends, but no
 - **R48. A key is kept in the same step that sees the row, with its leaf locked, and a delete or a move asks for keepers with the leaf locked too.** So one of the two always comes first. A row that an open transaction added isn't there yet, and one that it deleted makes the keeper wait.
 - **R49. A keeper that commits counts until its commit is flushed.** Before that no snapshot shows the row that needs the key, so whoever deletes the other one couldn't find it.
 - **R50. A key is kept until the transaction ends or goes back to before the change that needed it.** Undoing a change gives up what was kept right after it. If all keys of a tree are kept instead (R51), that goes with the first of them.
-- **R51. The number of keys is limited** by memory: 64 to 16,384 for each transaction. Past that it keeps every key of the tree where it has the most, and then nobody else can delete anything there until it ends.
+- **R51. The number of keys is limited** by memory: 64 to 16,384 for each transaction. Past that it keeps every key of the tree where it has the most, and then nobody else can delete anything there until it ends, nor change another unique key if it kept one of those.
 
 ### Rows held without a change
 
-`FOR UPDATE` and its kin hold a row without changing it (`Store.hold_row`, and `Store.hold_key` for `FOR KEY SHARE`). So does an `UPDATE` or `ON CONFLICT DO UPDATE` that must look at a row once more before it changes it. Postgres writes such a lock into the row. We don't: writing means a new version, a log record and a page to write out for each row that's only looked at, others would take the row for a changed one (`40001` for whoever keeps to an older snapshot), and it couldn't be shared. We note it in memory beside the kept keys, which are the weakest of the four ways to hold a row. A crash ends every transaction, so nothing is lost with it.
+`FOR UPDATE` and its kin hold a row without changing it (`Store.hold_row`, and `Store.hold_key` for `FOR KEY SHARE`). So does an `UPDATE` or `ON CONFLICT DO UPDATE` that must look at a row once more before it changes it. Postgres writes such a lock into the row. We don't: writing means a new version, a log record and a page to write out for each row that's only looked at, others would take the row for a changed one (`40001` for whoever keeps to an older snapshot), and it couldn't be shared. We note it in memory beside the kept keys, which are the weakest ways to hold a row. A crash ends every transaction, so nothing is lost with it.
 
 | Holds the row | goes together with |
 |---|---|
-| `.KeyShare`: `FOR KEY SHARE`, and a kept key | all but `.Update` |
-| `.Share` | `.KeyShare`, `.Share` |
-| `.NoKeyUpdate`, and a change that leaves the row under its key | `.KeyShare` |
+| `.Key`: a foreign key to the primary key | all but `.Update` |
+| `.KeyShare`: `FOR KEY SHARE`, and a foreign key to another unique key | `.Key`, `.KeyShare`, `.Share`, `.NoKeyUpdate` |
+| `.Share` | `.Key`, `.KeyShare`, `.Share` |
+| `.NoKeyUpdate`, and a change that leaves all unique keys as they are | `.Key`, `.KeyShare` |
+| `.KeyUpdate`, and a change of a unique key other than the primary key | `.Key` |
 | `.Update`, a delete and a move | nothing |
+
+Postgres has four: the first and the fifth are ours, so that rows which refer to `id`, as most do, keep nobody from changing an `email` that's unique too.
 
 - **R52. A row is held in the same step that sees it, with its leaf locked, and whoever changes it asks for holders with the leaf locked too.** So one of the two always comes first, and what the holder saw is still true when it has it.
 - **R53. Holding a row changes nothing that a snapshot shows.** `hold_row` says `.Changed` only if someone's commit since the given snapshot changed or deleted the row.
-- **`.KeyShare` goes on beside a change that isn't over** if that leaves the row under its key. The row as it was before that change must then be as the snapshot shows it, so `hold_key` goes back through the versions of that transaction, as `keep_key` does. If the row was deleted on the way, even if it's there again, it waits.
-- **Other unique keys are held as entries of their index.** The table's tree only knows the primary key, so `FOR KEY SHARE` holds the row and also its entry in every unique index that a foreign key could rely on. An `UPDATE` that changes such a key deletes the entry, which needs `.Update`, so it pays nothing extra for this. `FOR UPDATE` holds the entries by which other tables refer to the row, against rows that would. Whoever must wait for an entry first gives the row back (`free_rows`): otherwise the one who has the entry couldn't change the row any more, and that would be a deadlock.
+- **`.KeyShare` goes on beside a change that isn't over** if that leaves all its unique keys alone. The row as it was before that change must then be as the snapshot shows it, so `hold_key` goes back through the versions of that transaction, as `keep_key` does. If the row was deleted on the way, even if it's there again, it waits.
+- **R58. All of a row's unique keys are held at the row,** never at the entries of an index, so everyone who's in the way is met at one place before anything has changed. Otherwise an `UPDATE` would have the row already when it finds that a key is held, and if the holder then wants the row, that's a deadlock.
+
+  An `UPDATE` compares the values: only one that really differs makes it a `Write.Rekey`. That's a bit in the row's change (`Change.rekeys`), next to its step, so whoever needs the keys while the change isn't over can tell whether they stay. Unique indexes with a condition or an expression don't count, because no foreign key can refer to them. A foreign key to another unique key finds the row through the index with a snapshot, and then keeps it only if nobody has changed it since (`Store.keep_keys`); if someone has, it looks again, because another row may have the key by now.
 - **R54. A row is held until its transaction ends or goes back to before that.** `Txn.mark` and `Store.go_back` count what was held as well as what was changed, and whoever waits then looks again. A statement gives a row up earlier (`let_go_rows`) only once its own change keeps the others out, or else tells whoever waits (`free_rows`).
 - **R55. Each place counts against the memory budget before it's taken** (`KEEP_COST`, 160 bytes, once for each transaction and row). If there's no room it's `53200` for that statement, and the server goes on. Unlike with kept keys (R51), it never turns into holding the whole table, because then two workers with `SKIP LOCKED` could find nothing to do.
 - **Waiting:** a transaction waits for everyone who is in its way at that moment (`Waits`), so one that shares a row with two others is found in a circle through either. Whoever ends or goes back has `Desk` wake those that wait, and they look again. Nobody lines up: a row that's shared all the time can keep someone from changing it for long, as in Postgres.

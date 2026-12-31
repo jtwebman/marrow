@@ -4,14 +4,17 @@ namespace store
 
 priv const FARMERS: u64 = 4
 priv const FIELDS: u64 = 4
-priv const EVERY_WAY: [Strength; 4] = [.KeyShare, .Share, .NoKeyUpdate, .Update]
+priv const EVERY_WAY: [Strength; 5] = [.KeyShare, .Share, .NoKeyUpdate, .KeyUpdate, .Update]
 
 @derive(Copy, Eq, Show)
 priv enum Task {
     Hold { how: Strength }
-    /// With `keep_key`, as for a row that refers to it.
+    /// With `keep_key`, as for a row that refers to it, or with `keep_keys`, as for one that refers to another unique key.
     Keep
+    KeepAll
     Change
+    /// Gives it another unique key.
+    Rekey
     Delete
     Add
     /// `.Change`, but each try first takes another row for a moment: it holds it, or adds it and takes that back.
@@ -24,7 +27,7 @@ priv struct FieldHold { who: u64, key: u64, how: Strength, after: Option<u64> }
 
 /// `was` is whether the row was there before.
 @derive(Copy)
-priv struct FieldChange { who: u64, key: u64, was: bool, deletes: bool }
+priv struct FieldChange { who: u64, key: u64, was: bool, deletes: bool, rekeys: bool }
 
 @derive(Copy, Eq, Show)
 priv enum Phase {
@@ -48,18 +51,18 @@ priv struct Farmer { x: Txn, w: Worker, wait: Option<FieldWait>, marks: Vec<(Mar
 /// old version, and then had to wait and let go of the key.
 priv struct Farm { all: Vec<Farmer>, holds: Vec<FieldHold>, changes: Vec<FieldChange>, there: Vec<bool>, waits: u64, deadlocks: u64, late: u64, let_go: u64, r: std.rand.Rng }
 
-/// As in the table in Postgres's documentation.
+/// As in the table in Postgres's documentation, which has neither `.Key` nor `.KeyUpdate`.
 priv fn goes_with(a: Strength, b: Strength) -> bool {
     match (a, b) {
-        (.KeyShare, .Update) | (.Update, _) => false
-        (.KeyShare, _) | (.Share, .KeyShare | .Share) | (.NoKeyUpdate, .KeyShare) => true
+        (.Key, x) | (x, .Key) => !(x is .Update)
+        (.KeyShare, .KeyShare | .Share | .NoKeyUpdate) | (.Share, .KeyShare | .Share) | (.NoKeyUpdate, .KeyShare) => true
         _ => false
     }
 }
 
-priv fn Task.strength(k: Task) -> Option<Strength> { match k { .Hold { how } => .Some(how), .Keep => .Some(.KeyShare), .Change | .Taste { .. } => .Some(.NoKeyUpdate), .Delete => .Some(.Update), .Add => .None } }
+priv fn Task.strength(k: Task) -> Option<Strength> { match k { .Hold { how } => .Some(how), .Keep => .Some(.Key), .KeepAll => .Some(.KeyShare), .Change | .Taste { .. } => .Some(.NoKeyUpdate), .Rekey => .Some(.KeyUpdate), .Delete => .Some(.Update), .Add => .None } }
 
-priv fn Task.needs_key(k: Task) -> bool { k.strength() == .Some(.KeyShare) }
+priv fn Task.needs_key(k: Task) -> bool { k.strength() is .Some(.Key | .KeyShare) }
 
 priv fn Farm.changer(f: Farm, me: u64, key: u64) -> Option<u64> {
     for c in f.changes { if c.key == key && c.who != me { return .Some(c.who) } }
@@ -70,29 +73,30 @@ priv fn Farm.holders(f: Farm, me: u64, key: u64, task: Task) -> Vec<u64> {
     let out: Vec<u64> = []
     let .Some(how) = task.strength() else { return out }
     for h in f.holds { if h.key == key && h.who != me && !goes_with(how, h.how) && !out.contains(h.who) { out.push(h.who) } }
-    for i in 0..FARMERS { if i != me && f.all[i].wait is .Some(x) && f.all[i].k.is_new && x.key == key && !goes_with(how, .KeyShare) && !out.contains(i) { out.push(i) } }
+    for i in 0..FARMERS { if i != me && f.all[i].wait is .Some(x) && f.all[i].k.is_new && x.key == key && x.task.strength() is .Some(kept) && !goes_with(how, kept) && !out.contains(i) { out.push(i) } }
     out
 }
 
-/// Whether the row was there before a change that isn't over, and whether that ever took it away.
-priv fn Farm.before(f: Farm, who: u64, key: u64) -> (bool, bool) {
+/// Whether the row was there before a change that isn't over, and whether that ever took away what the task needs.
+priv fn Farm.before(f: Farm, who: u64, key: u64, task: Task) -> (bool, bool) {
+    let needs_all = task.strength() == .Some(.KeyShare)
     let all = f.changes.filter { c => c.key == key && c.who == who }
-    (all[0].was, all.any { c => c.deletes })
+    (all[0].was, all.any { c => c.deletes || c.rekeys && needs_all })
 }
 
 /// Who keeps `me` from it. A row that isn't there has no holders.
 priv fn Farm.in_the_way(f: Farm, me: u64, key: u64, task: Task) -> Vec<u64> {
     if f.changer(me, key) is .Some(who) {
         if !task.needs_key() { return [who] }
-        let (was, is_deleted) = f.before(who, key)
-        if was && is_deleted { return [who] }
+        let (was, is_lost) = f.before(who, key, task)
+        if was && is_lost { return [who] }
         if !was { return f.holders(me, key, task) }
     }
     if f.there[key] { f.holders(me, key, task) } else { [] }
 }
 
 priv fn Farm.answer(f: Farm, me: u64, key: u64, task: Task) -> Wrote {
-    if task.needs_key() && f.changer(me, key) is .Some(who) { return if f.before(who, key).0 { .Done } else { .Missing } }
+    if task.needs_key() && f.changer(me, key) is .Some(who) { return if f.before(who, key, task).0 { .Done } else { .Missing } }
     if f.there[key] == (task is .Add) { if task is .Add { .Exists } else { .Missing } } else { .Done }
 }
 
@@ -158,12 +162,13 @@ priv fn Farm.attempt(mut f: Farm, s: Store, mut pw: PageWriter, me: u64, t: Tree
     let at = f.all[me].at ?? s.snapshot(std.u64.MAX)
     f.all[me].at = .Some(at)
     loop {
-        let what: Write = match task { .Add => .Insert { body }, .Delete => .Delete, _ => .Update { body } }
+        let what: Write = match task { .Add => .Insert { body }, .Delete => .Delete, .Rekey => .Rekey { body }, _ => .Update { body } }
         let got: Result<Wrote, Stop> = try {
             match task {
                 .Hold { how: .KeyShare } => s.hold_key(mut f.all[me].w, mut f.all[me].x, t, bytes, at, mut f.all[me].k)?
                 .Hold { how } => s.hold_row(mut f.all[me].w, mut f.all[me].x, t, bytes, how, .None)?
                 .Keep => if s.keep_key(mut f.all[me].w, mut f.all[me].x, t, bytes, at, mut f.all[me].k)? { Wrote.Done } else { Wrote.Missing }
+                .KeepAll => s.keep_keys(mut f.all[me].w, mut f.all[me].x, t, bytes, at, mut f.all[me].k)?
                 _ => s.write(mut f.all[me].w, mut f.all[me].x, t, bytes, what, .None)?
             }
         }
@@ -203,9 +208,10 @@ priv fn Farm.does(mut f: Farm, s: Store, mut pw: PageWriter, me: u64, t: Tree, k
             match task {
                 .Hold { how: x } => f.holds.push(FieldHold { who: me, key, how: x, after: .None })
                 // Whoever holds the row keeps its key with that.
-                .Keep => if !(f.holds.any { h => h.who == me && h.key == key }) { f.holds.push(FieldHold { who: me, key, how: .KeyShare, after: .Some(mine.len()) }) }
+                .Keep => if !(f.holds.any { h => h.who == me && h.key == key }) { f.holds.push(FieldHold { who: me, key, how: .Key, after: .Some(mine.len()) }) }
+                .KeepAll => if !(f.holds.any { h => h.who == me && h.key == key && h.how != .Key }) { f.holds.push(FieldHold { who: me, key, how: .KeyShare, after: .Some(mine.len()) }) }
                 _ => {
-                    f.changes.push(FieldChange { who: me, key, was: f.there[key], deletes: task is .Delete })
+                    f.changes.push(FieldChange { who: me, key, was: f.there[key], deletes: task is .Delete, rekeys: task is .Rekey })
                     f.there[key] = !(task is .Delete)
                 }
             }
@@ -302,7 +308,7 @@ priv fn Farm.step(mut f: Farm, s: Store, mut pw: PageWriter, t: Tree) needs { st
         }
     } else {
         let key = f.r.below(FIELDS)
-        match f.r.below(16) {
+        match f.r.below(20) {
             0 => {
                 f.end(s, mut pw, me, f.r.below(2) == 0)?
                 s.flush()?
@@ -332,8 +338,10 @@ priv fn Farm.step(mut f: Farm, s: Store, mut pw: PageWriter, t: Tree) needs { st
                 f.does(s, mut pw, me, t, key, task)?
             }
             10 | 11 => f.does(s, mut pw, me, t, key, .Keep)?
+            12 | 13 => f.does(s, mut pw, me, t, key, .KeepAll)?
+            14 | 15 => f.does(s, mut pw, me, t, key, .Rekey)?
             _ => {
-                let how = EVERY_WAY[f.r.below(4)]
+                let how = EVERY_WAY[f.r.below(5)]
                 f.does(s, mut pw, me, t, key, .Hold { how })?
             }
         }

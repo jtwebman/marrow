@@ -16,6 +16,9 @@ def late(when, rest="", more=""):
 LEFT = ["create table p (a int primary key)", "create table q (a int primary key, x int references p on delete cascade, y int references p)", "insert into p values (0), (1)", "insert into q values (1, 0, null), (2, null, 0), (3, 1, 1)"]
 LEAVES = ["@1 select * from q order by a", "@2 update q set x = 1 where a = 1", "@2 update q set y = 1 where a = 2", "@1 delete from p where a = 0", "@1 select * from p order by a", "@1 select * from q order by a", "@1 commit", "@1 select * from q order by a"]
 
+KEYED = ["create table p (id int primary key, a int unique, b int unique, c text)", "create table k (i int primary key, a int references p (a))", "create table l (i int primary key, b int references p (b))", "insert into p values (1, 1, 1, 'a'), (2, 2, 2, 'b'), (3, 3, 3, 'c')"]
+SEE_KEYED = ["select * from %s order by 1" % t for t in "pkl"]
+
 CHOSEN = [
     LEFT + ["@1 begin"] + LEAVES,
     LEFT + ["@1 begin isolation level repeatable read"] + LEAVES,
@@ -102,6 +105,22 @@ CHOSEN = [
     kid("") + ["begin", "insert into k values (5, 3)", "@2 truncate p, k", "commit"] + SEE + ["insert into k values (5, 3)", "insert into p values (3)", "insert into k values (5, 3)"] + SEE,
     kid("") + ["begin", "delete from p where a = 3", "@2 create table l (a int references p)", "commit", "insert into l values (3)", "insert into l values (2)", "delete from p where a = 2", "drop table k", "delete from p where a = 2", "drop table l", "delete from p where a = 2", "select * from p order by a"],
     kid("") + ["begin isolation level repeatable read", "select count(*) from k", "@2 truncate p, k", "@2 insert into p values (1)", "insert into k values (5, 1)", "rollback"] + SEE,
+    # keys other than the primary key, which go from row to row
+    *[KEYED + ["begin", "savepoint x"] + changes + ["@2 insert into k values (1, 3)", "@3 insert into l values (1, 3)", end, "commit"] + SEE_KEYED for end in ("commit", "rollback", "rollback to x") for changes in (
+        ["delete from p where a = 3", "insert into p values (4, 3, 4)"],
+        ["update p set a = null where a = 3", "update p set a = 3 where id = 2"],
+        ["update p set b = 7 where a = 3", "update p set b = 3 where a = 3"],
+        ["update p set b = 7, c = 'z' where a = 3", "update p set c = 'y' where a = 3"],
+        ["insert into p values (4, 8, 8)", "delete from p where a = 3", "update p set a = 3, b = 3 where id = 4"],
+        ["update p set id = 9 where a = 3"],
+        ["update p set id = id, a = a, b = b, c = 'x' where id = 3"],
+    )],
+    # one that needs a key waits only for those who may take that key
+    *[KEYED + ["begin", hold, "@2 " + change, "@3 insert into k values (9, 2)", then, "commit"] + SEE_KEYED for hold in ("insert into k values (1, 3)", "insert into l values (1, 3)", "select c from p where id = 3 for key share") for change in ("update p set a = 9 where id = 3", "update p set b = 9 where id = 3", "delete from p where id = 3") for then in ("update p set c = 'mine' where id = 3", "select * from p where id = 3 for update", "update p set a = 8, b = 8 where id = 3")],
+    KEYED + ["create unique index on p (c)", "begin", "select id from p for key share", "@2 update p set c = 'z' where id = 1", "@3 update p set c = c, a = a where id = 2", "commit", "begin", "update p set c = 'y' where id = 2", "@2 insert into k values (1, 2)", "commit"] + SEE_KEYED,
+    # the same value twice
+    *[KEYED + ["begin", "savepoint x", change, "@2 insert into p values (5, 3, 5)", end, "commit"] + SEE_KEYED for change in ("delete from p where id = 3", "update p set a = 9 where id = 3", "update p set a = a where id = 3") for end in ("commit", "rollback", "rollback to x")],
+    *[KEYED + ["begin", "savepoint x", "insert into p values (5, 9, 5)", other, end, "commit"] + SEE_KEYED for other in ("@2 insert into p values (6, 9, 6)", "@2 update p set a = 9 where id = 2") for end in ("commit", "rollback", "rollback to x")],
     # ---- checks that wait ----
     late("initially deferred") + ["begin", "insert into k values (5, 5)", "insert into p values (5)", "commit", "begin", "insert into k values (6, 6)", "commit", "select 1", "insert into k values (6, 6)", "insert into k values (6, 6) returning *", "delete from p where a = 1", "update p set a = 9 where a = 1"] + SEE,
     late("initially deferred") + ["begin", "insert into k values (6, 6)", "commit and chain", "select 1", "rollback", "begin isolation level repeatable read", "insert into k values (6, 3)", "commit and chain", "show transaction_isolation", "insert into k values (7, 7)", "delete from k where i = 7", "commit"] + SEE,
