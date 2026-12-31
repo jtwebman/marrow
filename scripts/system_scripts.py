@@ -256,8 +256,19 @@ NOBODY = [
         "reset role", "drop policy one on u", "create policy one on u using (exists (select from t where t.tableoid is not null and t.id = u.id))", "set role ann", "select id from u", "reset role", "grant select on t to ann", "set role ann", "select id from u"],
 ]
 
+# Who is connected differs, but not what the views are like. Several joins are what Laravel and pgAdmin ask.
+SESSIONS = {
+    "pg_stat_activity": "datid datname pid leader_pid usesysid usename application_name client_addr client_hostname client_port backend_start xact_start query_start state_change wait_event_type wait_event state backend_xid backend_xmin query_id query backend_type",
+    "pg_stat_gssapi": "pid gss_authenticated principal encrypted credentials_delegated",
+    "pg_stat_ssl": "pid ssl version cipher bits client_dn client_serial issuer_dn",
+}
+WHO = [f"select {', '.join(f'pg_typeof(x.{c})' for c in columns.split())} from (select 1) o left join {view} x on false" for view, columns in SESSIONS.items()] + [
+    f"select {columns.replace(' ', ', ')} from {view} where false" for view, columns in SESSIONS.items()] + [
+    "select count(*) from pg_stat_activity a join pg_stat_ssl s using (pid) join pg_stat_gssapi g using (pid) where a.pid is null", "select pid from pg_stat_activity where nope", "update pg_stat_activity set pid = 1", "select count(*) > 0 from pg_stat_activity where datname = 'other'",
+    "create view who as select usename, state from pg_stat_activity where application_name = 'nobody is called this'", "select * from who", "drop view who"]
+
 CHOSEN = [
-    LISTS,
+    LISTS, WHO,
     *ROW_TYPE_CHANGES,
     SETTINGS, SIZES, ACCESS, *NOBODY,
     OWNED + SEES + EVERYONE + GIVEN + SEES + EVERYONE + TAKEN + EVERYONE + LEFT + EVERYONE,

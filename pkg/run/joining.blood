@@ -48,6 +48,8 @@ struct Planner {
     semis: Vec<SemiRules>
     /// The rows only come in the order wanted if there's enough memory for some join.
     is_order_sure: bool
+    /// For EXPLAIN: what the scope's tables are called.
+    labels: Vec<expr.Label>
 }
 
 /// The rules that lead to a table's rows, given a row of the tables in `known`. `left` and `right` are the columns there are then.
@@ -66,7 +68,7 @@ fn Planner.new(t: expr.Tree, move f: expr.Froms, set: Setting, gifts: Vec<Gift>)
     }
     let p = Planner {
         f, c: t.clauses()?, shapes, origins: t.origins.clone(), systems: set.systems.clone(), who: set.who.clone(), fixed, ranks, kinds: [], guards: [], ons: [], filter: Rules { all: [], never: false }, steps: [], slots: [], gifts: gifts.clone(), open: [], sent: [], semis: [], is_order_sure: true
-        asked: [], blind: set.blind.clone(), first: .None, is_forced: false
+        asked: [], blind: set.blind.clone(), first: .None, is_forced: false, labels: if t.tells() { t.labels.clone() } else { [] }
     }
     for i in 0..p.f.parts.len() {
         let (kind, on): (sql.JoinKind, Option<expr.Bound>) = if p.f.parts[i] is .Join { kind, on, .. } { (kind, on) } else { (.Inner, .None) }
@@ -113,13 +115,14 @@ priv fn ready_steps(mut t: expr.Tree, move from: expr.Froms, given: Option<expr.
     offer_joins(mut t, mut f, mut filter, set)?
     set.rule_tables(mut t, f)?
     let gifts = gifts_of(mut t)?
-    let (steps, gives_order, sent, spent) = planned(t, move f, filter, set, wanted, sort, gifts)?
+    let (steps, gives_order, sent, spent, leaves) = planned(t, move f, filter, set, wanted, sort, gifts)?
     t.spent = spent
+    t.leaves = leaves
     for (at, x) in move sent { t.send(at, move x)? }
     (steps, gives_order, gifts)
 }
 
-priv fn planned(t: expr.Tree, move f: expr.Froms, filter: Option<expr.Bound>, set: Setting, wanted: [expr.Place], sort: Vec<(expr.Bound, types.SortOrder)>, gifts: Vec<Gift>) -> (Vec<Step>, Order, Vec<(u32, expr.Sent)>, u64) fails { expr.Error } {
+priv fn planned(t: expr.Tree, move f: expr.Froms, filter: Option<expr.Bound>, set: Setting, wanted: [expr.Place], sort: Vec<(expr.Bound, types.SortOrder)>, gifts: Vec<Gift>) -> (Vec<Step>, Order, Vec<(u32, expr.Sent)>, u64, Vec<(u32, expr.Label)>) fails { expr.Error } {
     let p = Planner.new(t, move f, set, gifts)?
     for i in 0..t.origins.len() { p.open.push(t.open_columns(i.to_u32())) }
     for i in 0..t.origins.len() { p.guards.push(rules_of(mut p.c, t.rule_of(i.to_u32()))?) }
@@ -138,7 +141,7 @@ priv fn rules_of(mut c: expr.Clauses, x: Option<expr.Bound>) -> Rules fails { ex
 
 /// The steps whose last one gives these columns, each of which must be there once, and whether the rows come in the
 /// order of `sort`, what goes into the queries that they read, and what the statement has spent. Give that only if there's a LIMIT: without one, sorting them at the end costs less.
-fn Planner.finish(move p: Planner, wanted: [expr.Place], sort: Vec<(expr.Bound, types.SortOrder)>) -> (Vec<Step>, Order, Vec<(u32, expr.Sent)>, u64) fails { expr.Error } {
+fn Planner.finish(move p: Planner, wanted: [expr.Place], sort: Vec<(expr.Bound, types.SortOrder)>) -> (Vec<Step>, Order, Vec<(u32, expr.Sent)>, u64, Vec<(u32, expr.Label)>) fails { expr.Error } {
     let k = p
     k.take_semis()?
     let tops = k.f.tops.clone()
@@ -175,10 +178,31 @@ fn Planner.settle(mut p: Planner) {
     for part in p.f.tops.clone() { p.simplify(part, all) }
 }
 
-priv fn Planner.result(move p: Planner, gives_order: Order) -> (Vec<Step>, Order, Vec<(u32, expr.Sent)>, u64) {
+priv fn Planner.result(move p: Planner, gives_order: Order) -> (Vec<Step>, Order, Vec<(u32, expr.Sent)>, u64, Vec<(u32, expr.Label)>) {
+    let leaves = p.leaves()
     let k = p
     let spent = k.c.spent()
-    (std.mem.take(mut k.steps), gives_order, std.mem.take(mut k.sent), spent)
+    (std.mem.take(mut k.steps), gives_order, std.mem.take(mut k.sent), spent, leaves)
+}
+
+/// What the tables that the steps read are called.
+priv fn Planner.leaves(p: Planner) -> Vec<(u32, expr.Label)> {
+    let out: Vec<(u32, expr.Label)> = []
+    if p.labels.is_empty() { return out }
+    for i in 0..p.steps.len() {
+        match p.steps[i] {
+            .Table { .. } | .Derived { .. } => out.push((i.to_u32(), p.labels[p.asked[i].at].clone()))
+            .Nothing => out.push((i.to_u32(), expr.Label { name: "", columns: p.slots[i].map { x => p.name_of(x) } }))
+            _ => ()
+        }
+    }
+    out
+}
+
+priv fn Planner.name_of(p: Planner, x: expr.Place) -> str {
+    if x.table.to_u64() >= p.labels.len() { return "?" }
+    let label = p.labels[x.table]
+    if x.column.to_u64() < label.columns.len() { "${sql.quoted(label.name)}.${sql.quoted(label.columns[x.column])}" } else { "${sql.quoted(label.name)}.*" }
 }
 
 /// Makes a step give its rows in the order of `sort`, if its joins can stay as they are. With `repeats` each of its rows
@@ -410,7 +434,9 @@ priv fn Planner.plan_derived(mut p: Planner, at: u32, move filter: Option<expr.P
         is_all = is_all && out[i] == i.to_u32()
     }
     let bars = p.bars_for(at, rules, columns)?
-    p.add_step(.Derived { derived: Derived { filter: own, bars, out: if is_all { .None } else { .Some(out) }, ..Derived.new(move from, columns, Handed { count: 0, more: [] }) } }, wanted.to_vec())?
+    let step = p.add_step(.Derived { derived: Derived { filter: own, bars, out: if is_all { .None } else { .Some(out) }, ..Derived.new(move from, columns, Handed { count: 0, more: [] }) } }, wanted.to_vec())?
+    p.asked[step].at = at
+    step
 }
 
 /// What the rules say about ranks that the query gives.

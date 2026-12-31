@@ -1,0 +1,233 @@
+/// Who is connected and what each of them is doing, for the others to see. Every query tells it at least twice, so that's
+/// quick: each session has a place of its own, in one of many parts with a lock for each.
+namespace store
+
+@derive(Copy, Eq, Show)
+pub enum Mood {
+    Idle
+    Active
+    /// In a transaction, but doing nothing.
+    IdleIn
+    /// The same, and the transaction can only be rolled back.
+    Failed
+}
+
+/// What a session that's active waits for.
+@derive(Copy, Eq, Show)
+pub enum Awaits { Nothing, Client, Row, Table, Advice, Flush, Read, Write, Temp, Memory, Nap }
+
+/// The other end of a connection, as `types.Net` has addresses.
+@derive(Copy, Eq, Show)
+pub struct Peer { pub hi: u64, pub lo: u64, pub is_v6: bool, pub port: u16 }
+
+/// How a connection is encrypted, always with TLS 1.3.
+@derive(Copy, Eq, Show)
+pub enum Cipher { Aes128, Aes256, ChaCha }
+
+pub struct Newcomer {
+    /// Its number for everyone, and the one that others can cancel it by.
+    pub session: u64
+    pub process: u32
+    pub role: u32
+    /// `None` if it's in this process.
+    pub peer: Option<Peer>
+    pub cipher: Option<Cipher> = .None
+    pub now: i64
+}
+
+/// A session, with times as `timestamptz`.
+pub struct Present {
+    pub session: u64
+    pub process: u32
+    pub role: u32
+    pub peer: Option<Peer>
+    pub cipher: Option<Cipher>
+    pub since: i64
+    pub mood: Mood
+    /// Since when its mood is that.
+    pub changed: i64
+    pub awaits: Awaits
+    /// When its transaction and its query began.
+    pub begun: Option<i64>
+    pub asked: Option<i64>
+    /// 0 until the transaction changes something.
+    pub txn: u64
+    pub query: str
+    pub application: str
+}
+
+/// Nobody is here if `who.session` is 0.
+priv struct Listed {
+    who: Newcomer
+    mood: Mood
+    changed: i64
+    awaits: Awaits
+    begun: Option<i64>
+    asked: Option<i64>
+    txn: u64
+    query: std.bytes.Bytes
+    application: std.bytes.Bytes
+    /// What was granted for the query.
+    room: u64
+}
+
+priv struct Sheet { places: Vec<Listed>, free: Vec<u64> }
+
+/// Shared by every thread. Nothing in it needs to survive a crash.
+pub struct Roster {
+    priv parts: Vec<std.sync.Mutex<Sheet>>
+    priv turn: std.sync.Atomic<u64>
+    priv present: std.sync.Atomic<u64>
+}
+
+priv const PARTS: u64 = 64
+/// How much of a query is kept, as Postgres does it unless it's told otherwise, and of an application's name.
+pub const MOST_QUERY: u64 = 1023
+priv const MOST_NAME: u64 = 63
+priv const LEAST_ROOM: u64 = 128
+
+pub fn Roster.new() -> Roster {
+    let parts = Vec.new_linear<std.sync.Mutex<Sheet>>()
+    for _ in 0..PARTS { parts.push_linear(std.sync.Mutex.new<Sheet>(Sheet { places: [], free: [] })) }
+    Roster { parts: move parts, turn: std.sync.Atomic.new<u64>(0), present: std.sync.Atomic.new<u64>(0) }
+}
+
+pub fn Roster.free(move r: Roster) {
+    let Roster { parts, turn: _, present: _ } = move r
+    std.Vec.drain_with(move parts) { move x => let _ = std.sync.Mutex.into_inner(move x) }
+}
+
+/// What a place costs, besides the query. The list of them doubles as it grows, and so does the name.
+priv fn cost_of_place() -> u64 { 2 * (std.mem.size_of<Listed>() + 8 + MOST_NAME + 1) }
+
+/// A session is there from now on. The number it gets, which is never 0, says where it's listed. `None` without memory.
+pub fn Store.arrive(s: Store, move who: Newcomer) -> Option<u64> requires who.session > 0 {
+    if !s.take_shared(cost_of_place()) { return .None }
+    let part = s.roster.turn.fetch_add(1, .Relaxed) % PARTS
+    let _ = s.roster.present.fetch_add(1, .Relaxed)
+    let now = who.now
+    let place = Listed { who, mood: .Idle, changed: now, awaits: .Nothing, begun: .None, asked: .None, txn: 0, query: std.bytes.Bytes.new(), application: std.bytes.Bytes.new(), room: 0 }
+    let at = s.roster.parts[part].with { mut p => p.seat(place) }
+    .Some(at * PARTS + part + 1)
+}
+
+priv fn Sheet.seat(mut p: Sheet, move x: Listed) -> u64 {
+    if (try p.free.pop()) is .Ok(at) {
+        p.places[at] = x
+        return at
+    }
+    p.places.push(x)
+    p.places.len() - 1
+}
+
+pub fn Store.depart(s: Store, listed: u64) requires listed > 0 {
+    let (part, at) = ((listed - 1) % PARTS, (listed - 1) / PARTS)
+    let room = s.roster.parts[part].with { mut p => p.clear(at) }
+    let _ = s.roster.present.fetch_sub(1, .Relaxed)
+    s.give_shared(cost_of_place() + room)
+}
+
+priv fn Sheet.clear(mut p: Sheet, at: u64) -> u64 {
+    let room = p.places[at].room
+    p.places[at] = Listed {
+        who: Newcomer { session: 0, process: 0, role: 0, peer: .None, now: 0 }, mood: .Idle, changed: 0, awaits: .Nothing, begun: .None, asked: .None, txn: 0, query: std.bytes.Bytes.new(), application: std.bytes.Bytes.new(), room: 0
+    }
+    p.free.push(at)
+    room
+}
+
+/// It begins with a statement of a query that was asked at `asked`. `begins` says that no transaction was open.
+pub struct Work { pub asked: i64, pub now: i64, pub begins: bool }
+
+pub fn Store.works(s: Store, listed: u64, text: str, w: Work) {
+    if listed == 0 { return }
+    let shown: view str = text[..text.floor_char_boundary(std.num.min(text.len(), MOST_QUERY))]
+    s.roster.parts[(listed - 1) % PARTS].with { mut p => p.places[(listed - 1) / PARTS].works(s, shown, w) }
+}
+
+priv fn Listed.works(mut p: Listed, s: Store, text: str, w: Work) {
+    if w.begins {
+        p.begun = .Some(w.now)
+        p.txn = 0
+    }
+    p.mood = .Active
+    p.changed = w.now
+    p.awaits = .Nothing
+    p.asked = .Some(w.asked)
+    p.make_room(s, text.len())
+    p.query.clear()
+    p.query.push_str(text[..text.floor_char_boundary(std.num.min(text.len(), p.room))])
+}
+
+/// Without memory for more, less of the text is shown.
+priv fn Listed.make_room(mut p: Listed, s: Store, need: u64) {
+    if need <= p.room { return }
+    let room = LEAST_ROOM
+    while room < need { room *= 2 }
+    if !s.take_shared(room - p.room) { return }
+    p.room = room
+    p.query = std.bytes.Bytes.with_capacity(room)
+}
+
+/// It has done what it was asked for.
+pub fn Store.rests(s: Store, listed: u64, mood: Mood, txn: u64, now: i64) {
+    if listed == 0 { return }
+    s.roster.parts[(listed - 1) % PARTS].with { mut p => p.places[(listed - 1) / PARTS].rests(mood, txn, now) }
+}
+
+priv fn Listed.rests(mut p: Listed, mood: Mood, txn: u64, now: i64) {
+    if p.mood != mood { p.changed = now }
+    p.mood = mood
+    p.awaits = .Nothing
+    p.txn = txn
+    if mood is .Idle { p.begun = .None }
+}
+
+/// What it waits for from now on, and the number of its transaction, if that has one.
+pub fn Store.awaits(s: Store, listed: u64, what: Awaits, txn: u64) {
+    if listed == 0 { return }
+    s.roster.parts[(listed - 1) % PARTS].with { mut p => p.places[(listed - 1) / PARTS].waits_for(what, txn) }
+}
+
+priv fn Listed.waits_for(mut p: Listed, what: Awaits, txn: u64) {
+    p.awaits = what
+    p.txn = txn
+}
+
+/// What the program says that it is.
+pub fn Store.calls_itself(s: Store, listed: u64, name: str) {
+    if listed == 0 { return }
+    let shown: view str = name[..name.floor_char_boundary(std.num.min(name.len(), MOST_NAME))]
+    s.roster.parts[(listed - 1) % PARTS].with { mut p => p.places[(listed - 1) / PARTS].takes_name(shown) }
+}
+
+priv fn Listed.takes_name(mut p: Listed, name: str) {
+    p.application.clear()
+    p.application.push_str(name)
+}
+
+/// How many are connected.
+pub fn Store.present(s: Store) -> u64 { s.roster.present.load(.Relaxed) }
+
+/// What a list of so many takes at most. Ask for that before `everyone`.
+pub fn cost_of_present(count: u64) -> u64 { count * (2 * std.mem.size_of<Present>() + MOST_QUERY + MOST_NAME + 2) }
+
+/// Those who are connected, by when they came, but not more than `most`: the list is as long as memory was asked for.
+pub fn Store.everyone(s: Store, most: u64) -> Option<Vec<Present>> {
+    let out: Vec<Present> = []
+    for i in 0..PARTS { s.roster.parts[i].with { mut p => p.list(most, mut out) } }
+    if out.len() > most { return .None }
+    out.sort_by { a, b => a.session.cmp(b.session) }
+    .Some(out)
+}
+
+priv fn Sheet.list(p: Sheet, most: u64, mut out: Vec<Present>) {
+    for x in p.places {
+        if out.len() > most { return }
+        if x.who.session == 0 { continue }
+        out.push(Present {
+            session: x.who.session, process: x.who.process, role: x.who.role, peer: x.who.peer, cipher: x.who.cipher, since: x.who.now, mood: x.mood, changed: x.changed, awaits: x.awaits
+            begun: x.begun, asked: x.asked, txn: x.txn, query: std.text.from_utf8_lossy(x.query.view_of()), application: std.text.from_utf8_lossy(x.application.view_of())
+        })
+    }
+}

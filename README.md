@@ -130,7 +130,7 @@ It isn't a port of Postgres or SQLite, and it uses its own file format. Tables a
 ## What's next
 
 1. **TLS 1.2,** so that Npgsql on Macs and older Windows can use TLS too
-2. **What the libraries still miss:** `DO` for Entity Framework Core's migrations, `EXPLAIN` of a prepared statement for sqlx, and `CREATE DATABASE`, so that `prisma migrate dev` needs no second server
+2. **What the libraries still miss:** `DO` for Entity Framework Core's migrations, and `CREATE DATABASE`, so that `prisma migrate dev` needs no second server
 3. **Speed,** now that the features are there
 4. **Search** that's built in, by words and by meaning
 
@@ -141,6 +141,8 @@ It isn't a port of Postgres or SQLite, and it uses its own file format. Tables a
 - **[Storage design](docs/storage.md):** how data stays safe through crashes
 - **[Running queries](docs/queries.md):** how SQL runs on it, and where it differs from Postgres on purpose
 - **[Prepared statements](docs/prepared.md)**
+- **[`EXPLAIN`](docs/explain.md):** how to see what a query does
+- **[`pg_stat_activity`](docs/activity.md):** who is connected, what they're doing and what they wait for
 - **[`LISTEN` and `NOTIFY`](docs/notify.md)**
 - **[Cursors](docs/cursors.md)**
 - **[The server](docs/server.md):** what it can do, and how it works

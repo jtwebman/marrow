@@ -1,0 +1,70 @@
+/// `pg_stat_activity` with connections of the library.
+namespace marrow
+
+priv const BUSY: u64 = 3
+priv const TURNS: u64 = 400
+
+test "while many work, each row of pg_stat_activity is what that session is doing or just did" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let db = open("app.db", Options { memory_mb: 64, most_connections: BUSY + 1 })?
+        defer db.close()
+        let all = crew.Crew.new(BUSY + 1)
+        // What each has begun and done last. It's called `worker 1`.
+        let begun = [std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0)]
+        let done = [std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0)]
+        let (starts, ends): ([std.sync.Atomic<u64>], [std.sync.Atomic<u64>]) = (begun, done)
+        let went = std.tasks.for_n_bounded(BUSY + 1, BUSY + 1, { who =>
+            all.gather()
+            let got = try { if who == BUSY { look_on(db, starts, ends)? } else { work_on(db, who, starts[who], ends[who])? } } catch { e => "${e.code} ${e.message}" }
+            // Or the one who looks on would wait for ever.
+            if who < BUSY { ends[who].store(TURNS, .Release) }
+            got
+        })
+        std.test.assert_eq("${std.text.join(went, "; ")}", went.all { x => x.is_empty() }, true)
+        std.test.assert_eq("nobody's left", db.house.store.present(), 0)
+    }
+}
+
+priv fn work_on(db: Db, who: u64, starts: std.sync.Atomic<u64>, ends: std.sync.Atomic<u64>) -> str needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    let c = db.connect()?
+    defer c.close()
+    let _ = c.run("set application_name to 'worker $who'")?
+    for i in 1..=TURNS {
+        starts.store(i, .Release)
+        let _ = c.run("select $i, '${std.text.repeat("x", i % 50)}'")?
+        ends.store(i, .Release)
+    }
+    ""
+}
+
+/// Says what was wrong, or nothing.
+priv fn look_on(db: Db, starts: [std.sync.Atomic<u64>], ends: [std.sync.Atomic<u64>]) -> str needs { std.sys.Fs, std.sys.Clock } fails { expr.Error } {
+    let c = db.connect()?
+    defer c.close()
+    let looks: u64 = 0
+    loop {
+        let before: Vec<u64> = []
+        for i in 0..BUSY { before.push(ends[i].load(.Acquire)) }
+        let r = c.query("select right(application_name, 1)::int, state, query, query_start <= state_change, wait_event from pg_stat_activity where application_name like 'worker %'", [])?
+        for row in r.rows {
+            let .Int4(who) = row[0] else { return "it has no number" }
+            let .Text(state) = row[1] else { return "worker $who has no state" }
+            let .Text(query) = row[2] else { return "worker $who has no query" }
+            let i = who.to_u64()
+            let n = number_in(query)
+            if n == 0 && before[i] == 0 { continue }
+            let latest = starts[i].load(.Acquire)
+            if n < before[i] || n > latest { return "worker $i did ${before[i]} before and began $latest, but it's said to be at: $query" }
+            if state != "active" && state != "idle" || !(row[3] is .Bool(true)) { return "worker $i is $state" }
+            if (state == "idle") != (row[4] is .Text(_)) { return "worker $i is $state and waits, or doesn't" }
+        }
+        looks += 1
+        if before.all({ n => n == TURNS }) { return if looks > 1 { "" } else { "it looked only once" } }
+    }
+}
+
+priv fn number_in(query: str) -> u64 {
+    if !query.starts_with("select ") { return 0 }
+    let end = query.find(",") ?? return 0
+    std.num.parse_u64(query[7..end].clone()) ?? 0
+}

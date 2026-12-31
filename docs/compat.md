@@ -4,7 +4,7 @@ Small apps made with the libraries people use, run against stock Postgres 19 and
 
 ## What works
 
-Tested on 2026-12-30 with Marrow 0.2.0 (`a49a6122`). Diesel and Prisma were tested again later that day, with more steps, on `main`. All of them gave the same again on the branch for 0.2.1 (`4e639a1e`), before its release. A step counts when the program printed the same with both servers. Steps that read the tables, such as `prisma db pull`, print all that they read.
+Tested on 2026-12-30 with Marrow 0.2.0 (`a49a6122`). Diesel, Prisma and sqlx were tested again later that day on `main`. The branch for 0.2.1 (`4e639a1e`) gave the same as 0.2.0 before its release. A step counts when the program printed the same with both servers. Steps that read the tables, such as `prisma db pull`, print all that they read.
 
 | | version | steps the same | what fails |
 |---|---|---|---|
@@ -21,17 +21,17 @@ Tested on 2026-12-30 with Marrow 0.2.0 (`a49a6122`). Diesel and Prisma were test
 | Npgsql with Dapper | 11 | 51 of 53 | serializable transactions, composite types and ranges |
 | Prisma | 7.10 | 45 of 47 | `migrate dev` without a shadow database of its own |
 | tokio-postgres | 0.7 | 23 of 25 | serializable transactions, composite types and ranges |
-| sqlx | 0.9 | 38 of 43 | `query!`, `sqlx prepare`, `describe`, composite types and ranges |
+| sqlx | 0.9 | 42 of 43 | composite types and ranges. With 0.2.0 also `query!`, `sqlx prepare` and `describe` |
 | Entity Framework Core | 11 | 32 of 44 | its migrations, and what builds on them |
 
 So with all of them you can read, filter, sort, page, join, group, insert, upsert, update and delete, with transactions, enums, dates, JSON and arrays, and all but Entity Framework Core make and change their own tables.
 
-The 27 steps that fail have six causes: `DO` and functions in PL/pgSQL (12 steps), `EXPLAIN` of a prepared statement (4), composite types and ranges (4), `CREATE` and `DROP DATABASE` (3), serializable transactions (2) and `pg_stat_activity` (2). None of them differs only in words.
+The 23 steps that fail have five causes: `DO` and functions in PL/pgSQL (12 steps), composite types and ranges (4), `CREATE` and `DROP DATABASE` (3), serializable transactions (2) and `pg_stat_activity` (2). None of them differs only in words.
 
 ## What doesn't, and what to do instead
 
 - **Entity Framework Core: `dotnet ef database update` and `Migrate()` fail,** because they send a block of PL/pgSQL (`DO`) first. It works without migrations: `EnsureCreated()` makes the tables in the empty database that Marrow starts with, and `dotnet ef dbcontext scaffold` writes classes for tables that are there. With tables from `EnsureCreated()`, the 30 other steps of the app give the same as Postgres, enums too. `EnsureCreated()` doesn't change tables that are there. `EnsureDeleted()` fails too, since there's no `DROP DATABASE`.
-- **sqlx: `query!` and its relatives can't check queries against Marrow,** and `cargo sqlx prepare` and `describe` fail, because they need `EXPLAIN` of a prepared statement. Queries without the macros work: `query`, `query_as` with a struct, `query_scalar`. The macros work too if a Postgres server checks them: make the tables there, run `cargo sqlx prepare` against it, build with `SQLX_OFFLINE=true`, and run the program against Marrow.
+- **sqlx with Marrow 0.2: `query!` and its relatives can't check queries against Marrow,** and `cargo sqlx prepare` and `describe` fail, because they need `EXPLAIN` of a prepared statement. On `main` they work. Queries without the macros work: `query`, `query_as` with a struct, `query_scalar`. The macros work too if a Postgres server checks them: make the tables there, run `cargo sqlx prepare` against it, build with `SQLX_OFFLINE=true`, and run the program against Marrow.
 - **Prisma: `prisma migrate dev` needs a second Marrow.** It tries migrations in a database of their own, the shadow database, which it can't make by itself because a Marrow server has only one. Start one more server for it, with a file that holds nothing else, since Prisma empties it each time:
 
   ```
@@ -58,9 +58,9 @@ Tools that read tables or columns without `ORDER BY` can list them in another or
 
 ## What else can start
 
-A quick look at more libraries and tools: each connects the way it does by itself, makes a table, puts a row in, reads it and lists the tables, beside stock Postgres. That says that you can start with one, not that all of it works. Tested on 2026-12-30 with `main`, and with the branch for 0.2.1 (`4e639a1e`), which gave the same. 0.2.0 is older.
+A quick look at more libraries and tools: each connects the way it does by itself, makes a table, puts a row in, reads it and lists the tables and their columns, beside stock Postgres. A few also change a table or run a migration. **Nothing else was tried,** so "yes" says that you can start with one, not that all of it works. Tested on 2026-12-30 with `main`, and with the branch for 0.2.1 (`4e639a1e`), which gave the same. 0.2.0 is older.
 
-| | works | with 0.2.0 |
+| | starts | with 0.2.0 |
 |---|---|---|
 | Ruby on Rails (ActiveRecord 8.1) | yes, but loading a `schema.rb` made with Postgres fails: delete its line `enable_extension "pg_catalog.plpgsql"` | couldn't connect |
 | Hibernate 7.1, and so Spring Boot with JPA | yes | couldn't connect |

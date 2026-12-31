@@ -24,6 +24,12 @@ pub struct Talk {
     priv is_leaving: bool
     /// When the query was asked, which is the time of all its statements.
     priv asked: i64
+    /// What others haven't been told yet that it's at.
+    priv work: Option<Task>
+    /// What others were told last that it waits for, and the number of its transaction.
+    priv told: (store.Awaits, u64)
+    /// What it waits for, if it has to.
+    priv lacks: store.Awaits
 }
 
 priv struct Start { now: i64, until: u64, does: Does }
@@ -33,6 +39,15 @@ priv enum Does {
     Describe { known: Vec<Option<types.Type>>, peeks: bool }
     Execute { known: Vec<Option<types.Type>>, said: run.Promise, params: Vec<types.Value>, keeps: Option<str> }
     Fetch { portal: str, most: u64 }
+}
+
+priv struct Task { of: Shows, begins: bool }
+
+priv enum Shows {
+    Query
+    Portal { name: str }
+    /// The start of what can't be read.
+    Unread { text: str }
 }
 
 /// A transaction, or a part of one, that's being ended.
@@ -65,7 +80,7 @@ pub fn Talk.new(who: desk.Who, move session: catalog.Session, most_memory: u64) 
     let query = run.Kept.new("", [], session, move nothing)
     let client = run.Client.new(session, most_memory)
     client.ear = store.Ear { at: who.at, id: who.id }
-    Talk { client, errand: desk.Errand.new(who), query, at: 0, inner: [], is_inner: false, waiting: .None, paid: 0, is_busy: false, ending: .None, for_row: false, times: 0, is_leaving: false, asked: 0 }
+    Talk { client, errand: desk.Errand.new(who), query, at: 0, inner: [], is_inner: false, waiting: .None, paid: 0, is_busy: false, ending: .None, for_row: false, times: 0, is_leaving: false, asked: 0, work: .None, told: (.Nothing, 0), lacks: .Nothing }
 }
 
 /// What one takes that never asks for more: itself, and what's too small to be asked for one by one, such as a short statement
@@ -114,6 +129,8 @@ pub fn Talk.ask(mut t: Talk, h: House, mut plans: run.Plans, text: str, known: [
         }
         .Err(e) => {
             t.settle(h.store)
+            let cut = text.floor_char_boundary(std.num.min(text.len(), store.MOST_QUERY))
+            t.work = .Some(Task { of: .Unread { text: text[..cut].clone() }, begins: t.client.is_idle() })
             t.refuse(expr.Error { code: e.code.sqlstate(), message: e.message.clone(), hint: e.hint.clone(), position: e.position })
             0
         }
@@ -231,6 +248,7 @@ pub fn Talk.give_rows(mut t: Talk, portal: str, most: u64, now: i64, until: u64)
 priv fn Talk.set_out(mut t: Talk, move x: Start) {
     t.leave_inner()
     t.is_busy = true
+    t.work = .Some(Task { of: if x.does is .Fetch { portal, .. } { .Portal { name: portal.clone() } } else { .Query }, begins: t.client.is_idle() })
     t.waiting = .Some(x)
     if t.client.cursors.is_empty() || !t.open_next() { t.launch() }
 }
@@ -298,6 +316,17 @@ pub fn Talk.end_batch(mut t: Talk) requires !t.is_busy && t.client.needs_end() {
 /// Goes on with the statement until it has something to tell or must wait. `w` may be shared with others who take turns.
 /// Say `client.tell_time` before, or a statement that needs to know never goes on.
 pub fn Talk.step<B: ?Discard + desk.Bell>(mut t: Talk, h: House, b: B, mut plans: run.Plans, mut w: store.Worker, mut out: run.Batch) -> Step requires t.is_busy {
+    t.tell_work(h.store)
+    let got = t.move_on(h, b, mut plans, mut w, mut out)
+    t.tell_wait(h.store, match got {
+        .Wait => if t.client.nap() is .Some(_) { .Nap } else { t.lacks }
+        .Wants => .Client
+        _ => .Nothing
+    })
+    got
+}
+
+priv fn Talk.move_on<B: ?Discard + desk.Bell>(mut t: Talk, h: House, b: B, mut plans: run.Plans, mut w: store.Worker, mut out: run.Batch) -> Step {
     loop {
         if t.client.nap() is .Some(_) { return .Wait }
         match t.errand.resume(h.desk, h.store, mut w, t.client.snapshot()) {
@@ -369,6 +398,50 @@ pub fn Talk.step<B: ?Discard + desk.Bell>(mut t: Talk, h: House, b: B, mut plans
 
 priv const CANCELED: str = "57014"
 
+// ---- what others see ----
+
+/// It has something to do again.
+priv fn Talk.tell_work(mut t: Talk, s: store.Store) {
+    let .Some(x) = std.mem.take(mut t.work) else { return }
+    let (at, now) = (t.client.session.listed, t.client.time())
+    t.told = (.Nothing, if x.begins { 0 } else { t.client.txn.id })
+    match x.of {
+        .Query => s.works(at, t.query.text(), store.Work { asked: t.asked, now, begins: x.begins })
+        .Portal { name } => if t.client.cursor_named(name) is .Some(i) { s.works(at, t.client.cursors[i].text(), store.Work { asked: now, now, begins: x.begins }) }
+        .Unread { text } => s.works(at, text, store.Work { asked: now, now, begins: x.begins })
+    }
+}
+
+/// What it waits for now, unless they know.
+priv fn Talk.tell_wait(mut t: Talk, s: store.Store, what: store.Awaits) {
+    let now = (what, t.client.txn.id)
+    if t.told == now { return }
+    t.told = now
+    s.awaits(t.client.session.listed, what, now.1)
+}
+
+/// It has done what it was asked for, for now. Returns the settings that the client doesn't know of yet.
+pub fn Talk.rests(mut t: Talk, h: House, now: i64) -> Vec<(str, str)> requires !t.is_busy {
+    let mood: store.Mood = match t.client.state() { .Idle => .Idle, .Open => .IdleIn, .Failed => .Failed }
+    t.told = (.Nothing, t.client.txn.id)
+    h.store.rests(t.client.session.listed, mood, t.client.txn.id, now)
+    let news = t.client.settings.news()
+    for (name, value) in news { if name == "application_name" { h.store.calls_itself(t.client.session.listed, value) } }
+    news
+}
+
+priv fn lacks_for(stop: store.Stop, t: store.Txn) -> store.Awaits {
+    match stop {
+        .Wait { .. } => t.awaits()
+        .Read { .. } | .Old { .. } => .Read
+        .Memory | .HistoryFull { .. } | .NoRoom { .. } => .Write
+        .Temp { .. } => .Temp
+        .OverBudget => .Memory
+        .LogFull | .Unflushed => .Flush
+        _ => .Nothing
+    }
+}
+
 priv fn Talk.go_on_opening(mut t: Talk) {
     t.leave_inner()
     if !t.open_next() { t.launch() }
@@ -377,6 +450,7 @@ priv fn Talk.go_on_opening(mut t: Talk) {
 priv fn Talk.stopped<B: ?Discard + desk.Bell>(mut t: Talk, h: House, b: B, mut w: store.Worker, stop: store.Stop) {
     t.for_row = stop is .Wait { .. }
     if t.for_row { t.times += 1 }
+    t.lacks = lacks_for(stop, t.client.txn)
     if t.errand.stopped(h.desk, h.store, b, mut w, mut t.client.txn, stop) is .Not { why } { t.went_wrong(h, trouble(why)) }
 }
 
@@ -414,6 +488,7 @@ priv fn Talk.end<B: ?Discard + desk.Bell>(mut t: Talk, h: House, b: B, mut w: st
             return
         }
         t.ending = .Some(x)
+        t.lacks = .Flush
         if t.errand.flush(h.desk, h.store, end) is .Not { why } { t.went_wrong(h, trouble(why)) }
         return
     }
