@@ -1,0 +1,56 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import dev
+import watch
+
+
+OK = "ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0"
+
+
+class WatchTests(unittest.TestCase):
+    def test_incomplete_results(self):
+        self.assertTrue(dev.passed(0, OK))
+        self.assertFalse(dev.passed(1, OK))
+        for output in ("", "superseded\n" + OK, OK + "\n" + OK, OK.replace("=1", "=0"),
+                       OK.replace("skipped=0", "skipped=1"), OK.replace("refused=0", "refused=1")):
+            self.assertFalse(dev.passed(0, output))
+        self.assertFalse(watch.complete("wire", 0, OK.replace("executed=1", "executed=0")))
+        self.assertFalse(watch.complete("postgres", 0, "build complete"))
+        self.assertTrue(watch.complete("postgres", 0, "15 statements in 12 scripts, 0 scripts differ {}"))
+
+    def test_named_cases(self):
+        for _, path, name in watch.TARGETS:
+            if path:
+                lines = (dev.ROOT / path).read_text(encoding="utf8").splitlines()
+                cases = [line for line in lines if line.startswith('test "') and name in line]
+                self.assertEqual(len(cases), 1, name)
+                self.assertIn("seed: u64", cases[0])
+
+    def test_replay_and_duplicate_reports(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(watch, "STATE", Path(folder)), \
+                patch.object(watch, "TREE", dev.ROOT), patch.object(watch, "compiler", return_value="blood"), \
+                patch.object(watch, "execute", return_value=(1, "assert mismatch at a.blood:45 seed=8 bt1_TEST")) as run:
+            result = watch.batch(0, "a" * 40)
+            self.assertEqual(result["result"], "failed")
+            self.assertTrue(result["reproduced"])
+            self.assertEqual(run.call_args.args[0][-2:], ["--replay", "bt1_TEST"])
+            watch.batch(0, "b" * 40)
+            reports = list((Path(folder) / "failures").glob("*.json"))
+            self.assertEqual(len(reports), 1)
+            self.assertEqual(json.loads(reports[0].read_text())["commit"], "a" * 40)
+
+    def test_no_reproduction_if_second_run_passes(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(watch, "STATE", Path(folder)), \
+                patch.object(watch, "TREE", dev.ROOT), patch.object(watch, "compiler", return_value="blood"), \
+                patch.object(watch, "execute", side_effect=[(1, "assert mismatch"), (0, OK)]) as run:
+            result = watch.batch(2, "a" * 40)
+            self.assertFalse(result["reproduced"])
+            self.assertEqual(run.call_args_list[0].args, run.call_args_list[1].args)
+
+
+if __name__ == "__main__":
+    unittest.main()

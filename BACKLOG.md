@@ -4,17 +4,17 @@ What's done and what's next. How to work through it: `AGENTS.md`. Why we're doin
 Status is `todo`, `doing` (begun), `built` (on `main` and through `blood check`, not tested yet), `done` or `blocked (why)`. Task IDs start with their step in `plan.md`. Later steps are rough on purpose; split them when we get there. A finished task becomes one line under **Done**.
 
 ## Where we are (2026-12-30)
-- **Paused** on the user's word. Nothing goes on until they say so.
+- **Development resumed.** Focused checks during development and a separate continuous tester. Data loss, corruption or wrong answers take priority. No release requested.
 - **Released:** 0.0.1 and 0.2.0. 0.2.1, which fixes that 0.2.0 can lose data when tables change beside a `REPEATABLE READ` transaction, is finished and tested on `release/0.2.1`, and stays unpublished (the user's call). Its fixes are on `main`.
 - **On `main` since 0.2.0:** TLS 1.3, `EXPLAIN`, `pg_stat_activity`, keepalive, memory that's paid before a statement starts, unique keys held at the row, and what Rails, Hibernate and others ask as they connect. All of it passes `blood check` together. Lint and tests haven't run since the parts were joined.
 - **Begun, not on `main`:** TLS 1.2, `DO` and composite types, all on the local branch `with-composite`.
 
 ## What comes first
-**The user's order (2026-12-30):** all features first, then testing, then a release. One feature at a time, from the top (how: `AGENTS.md`):
+**Development order (2026-12-30).** Finish one change at a time, including its focused tests. After the work already begun, prioritize storage invariants (S2-8g, S2-8n), multiple databases (S6-14f), memory and disk limits (S4-1p, S2-8e, S4-4), then serializable transactions (S6-12). Continue with the remaining items below.
 1. **What's begun:** S6-13e (TLS 1.2), S6-14d (`DO`) and the composite types of S6-10h, joined and merged. Then Blood's newest `dev`: the local branch `pin3-dev` of our Blood clone has our fixes on their 25e5aa212, without TLS 1.2, and isn't built or tested yet.
 2. **Types:** the ranges of S6-10h.
 3. **Functions and tools:** S6-14k, S6-14g, S6-14h, S6-14i.
-4. **Types and transactions:** S6-10f, S6-10d, S6-12, and S6-14f if the user wants it.
+4. **Types:** S6-10f, S6-10d.
 5. **Who may see what:** S6-13g, S6-13b, S6-13c, S6-13f.
 6. **Search:** S6-15, S6-16, S6-17, S6-18, S6-14b.
 7. **SQL, tables made for a job, and tools:** S6-3s, S4-2e, S6-18b, S6-21, S6-22, S6-19, S6-20, S6-23.
@@ -22,8 +22,8 @@ Status is `todo`, `doing` (begun), `built` (on `main` and through `blood check`,
 
 What decides the order (the user, 2026-12-27): why does anyone have a database, what do they build with it, and what would most software engineers expect? Not Postgres's list of features.
 
-## Questions for the user
-- **Several databases in one server (S6-14f)?** Today one file is one database, and `CREATE DATABASE` is an error. Prisma's `migrate dev`, Entity Framework's `EnsureDeleted()` and the usual test runs of Django and Rails want to make and drop databases. We tried those two with a small app each, also on Postgres as a user who may not make databases: `manage.py test` stops at `CREATE DATABASE "test_app"`, and `bin/rails test` starts with `DROP DATABASE IF EXISTS "app_test"` after every new migration. Neither goes on with the database that's there. Django's tests do pass with a second Marrow that has a file `test_app.db` and `--keepdb`. We recommend keeping them all in the one file: with one database nothing changes, and a copy of the file always has everything. The price is that one of several can't be copied as a file, only dumped, and that the file doesn't get smaller when one is dropped. The other choices are a file for each, or none, with a second server where one is needed. Details are in `plan.md`, "To decide".
+## Continuous checks
+Use `python scripts/watch.py status` to see the running batch and any failure reports. Each incident needs a replay or a small reproducer. Fix confirmed correctness failures first. See [the workflow](docs/building.md#continuous-testing).
 
 ## What every new feature needs
 What finished tasks left for those that come after them:
@@ -35,8 +35,8 @@ What finished tasks left for those that come after them:
 - **Values of enums and domains:** an enum's value is the place of its label, so what turns it into text needs `types.Env.enums`. Records and domains are checked in `RowsCall.sure`, and `Env.know` and `Chores.know_types` learn types for rows.
 - **Queries that nest:** what calls itself for each level belongs in `scripts/stack.py`.
 
-## When testing starts
-Besides the full set, the comparisons, fuzzing and crash runs of `AGENTS.md`:
+## Before a release
+Along with the full checks in `docs/building.md`, run the following once a release is requested.
 - What's under **Built** and **Begun** below, each with its own list.
 - `main` as a whole: the parts passed their own tests before they were joined, some on older commits.
 - `scripts/compat.sh` with all 15 setups, and `scripts/first.sh`.
@@ -613,9 +613,9 @@ Before step 5, because everything should work before we test connections and spe
 ### S6-14f `CREATE DATABASE` and `DROP DATABASE`
 - status: todo
 - deps: S6-14
-- waits for: the user's answer to "Several databases" under "To decide" in `plan.md`.
-- do: what's decided there. Prisma's `migrate dev` works meanwhile with a second Marrow server as its shadow database (`docs/compat.md`).
-- done when: the steps "prisma migrate dev" and "made without migrations" of `compat/prisma` and `compat/efcore` give the same as stock.
+- decided (2026-12-30) one file and WAL per database, with an explicit server root. Keep standalone mode. See [the design](plan.md#several-databases-in-one-directory).
+- do first: controlled names and independent physical stores. Then durable create/drop, authorization and lifecycle management, login routing with shared resources, and SQL and system tables.
+- done when: cross-database isolation and recovery tests pass, and Prisma, EF Core, Django and Rails can create and remove test databases on one server.
 
 ### S6-14k `pg_cancel_backend` and `pg_terminate_backend`
 - status: todo

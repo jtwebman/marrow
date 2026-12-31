@@ -17,7 +17,7 @@
 - **Fast by design:** cache plans by query shape, skip the planner for key lookups, and save many commits with one disk flush.
 - **Like Postgres, not a copy of it** (the user's call, 2026-12-27). Drivers, ORMs and the usual tools must work without changes, answers must be right, and an error needs the right code. Beyond that, differ wherever it's simpler or faster: the words of an error, which of two mistakes comes first, odd corners nobody relies on. Never make common queries slower just to match. Differences that a user could notice go in the docs.
 - **Never a wrong answer:** unsupported SQL gets a clear Postgres-style error. No unsafe code in Marrow itself.
-- **One file is one database,** named like the file. A client that names no database asks for one named after its user, and is let in too, so that `psql` works without options. Any other name is refused, so nobody ends up in the wrong database.
+- **One file per database.** Keep `marrow serve app.db` and offer a separate root-directory mode for multiple independent files (S6-14f, below).
 - **Safe defaults:** listens only on this computer until someone has a password, and `--listen` says where else. TLS is off until someone gives a certificate, and says that it's Blood's own and unaudited; whoever needs an audited one puts a proxy in front (see below).
 - **Text sorts as people expect** (the user's call, 2026-12-27): Unicode's own order by default, languages that differ from it on top, and `COLLATE "C"` for whoever wants bytes. It's built in, so an order never changes with the operating system (`docs/collations.md`).
 - **Changing case knows every letter** (decided 2026-12-27), as Postgres's built-in `C.UTF-8` does: `lower('É')` is `é` and `ILIKE` finds it. Blood's Unicode is 18 and Postgres 19's is 17, which only differ in letters that are new.
@@ -78,7 +78,7 @@ The user wants to hear of each of these when it's made, and can change any of th
   - A proxy in front stays the answer for whoever needs audited TLS, and the docs show one that we tested. With it, Marrow sees every client as one from the proxy's computer, and channel binding can't work.
   - AWS-LC, a library that is audited, isn't taken for now: Blood has a package for it (`tls.awslc`), but it's C code in the same process, which our rules don't allow, and as packaged it speaks only TLS 1.3 too. Our calls to TLS stay in one package, so that it can take its place.
 - **Nobody needs `VACUUM`,** it only gives back nearly empty pages, and `VACUUM FULL` is refused.
-- **One file is one database,** and other names are refused.
+- **A server opened on one file** refuses other names, except for the usual implicit username.
 - **Two rows with one key in a repeatable read** give `40001`, where Postgres shows both.
 - **A repeatable read never changes a table that isn't as its snapshot shows it** (2026-12-30): `40001`, however it came to hold the table. 0.2.0 only checked that where a statement took a table for the first time, so a table held by a cascade or a DDL command was written to by an old list of indexes, and rows were lost. Now taking the hold is the check (R57), and callers can't leave it out. Postgres goes on, because it always uses the newest definition with the old rows. Here one snapshot shows both.
 - **The library starts no threads.**
@@ -127,33 +127,17 @@ The user wants to hear of each of these when it's made, and can change any of th
   - An object's name as a constant in a view, such as `'people'::regclass`, is refused until S6-9c. The name would silently mean another object after a rename.
   - Rows can be changed through simple views, as in Postgres. A check option on a view whose condition has a query is refused until S6-9d.
 
-## To decide
-Written on 2026-12-30 for S6-14f, which waits for the user (`## Questions` in `BACKLOG.md`). Nothing of it is built. Where it says "seen", it's from our own runs; the rest is what we know of these tools and haven't run.
+## Several databases in one directory
 
-### Several databases
-**Who meets it**
-- **Prisma's `migrate dev`** makes a shadow database and drops it again (seen). A second Marrow server does the job today (seen, `docs/compat.md`), but one has to know that.
-- **EF Core's `EnsureDeleted()`** is `DROP DATABASE` (seen).
-- **Test runs of Django and Rails (seen, a small app of each).** `manage.py test` connects to `postgres` and makes `test_app`; if it may not, it stops there. `bin/rails db:create` makes two, and after each new migration `bin/rails test` drops the test database and makes it again. On Postgres, a user who may not make databases is stopped at the same places. Django's tests pass today with a second Marrow whose file is `test_app.db`, and `--keepdb`. A developer meets this on the first day, so it stops more people than Prisma alone.
-- **Others,** such as Laravel, make one for each process that tests.
+The user chose one database per file on 2026-12-30 (S6-14f). A project can start with a single file and later serve several. The server changes below are planned.
 
-**The choices**
-1. **All in one file (recommended).** Each database has a catalog tree of its own in the same file. Log, cache, history, memory limit and helper threads stay shared.
-   - **With one database nothing changes:** the same file, the same work, and still one file to copy. With several, a copy holds all of them, so a backup can't forget one. That's how a Postgres server works too.
-   - **`CREATE DATABASE`** is an ordinary transaction that writes a name and an empty catalog, and touches no other file. **`DROP DATABASE`** gives the pages back as `DROP SCHEMA .. CASCADE` does. Both are all or nothing after a crash. Neither runs in a transaction block (`25001`), as in Postgres.
-   - **The price:** one database can't be copied or deleted as a file, only dumped. After a `DROP` the file doesn't shrink, but its room is used again. A long reader in one keeps old rows for all.
-2. **A file for each,** beside the first one.
-   - Each can be copied alone, and a dropped one gives its room back to the disk.
-   - Each needs a log, a cache, a part of the memory and at least five threads of its own, and every event loop has to juggle several stores. `CREATE` and `DROP` have to be made safe against crashes with files. Users would live in one of the files, so a copy of another has owners that nobody knows. And whoever copies `app.db` doesn't notice that there was more.
-3. **None, and a second server where one is needed,** as now. It costs nothing and helps Prisma, but not tests in Django or Rails.
-
-**How the first would work**
-- **Connections:** the login picks the database, and it stays that for the session. Every event loop serves every database, and an idle connection takes 4 bytes more. Kept plans, advisory locks and `NOTIFY` go by database too. `DROP` is `55006` while somebody is connected; `WITH (FORCE)` ends them with `57P01`.
-- **Names:** any database that isn't there is `3D000`, as today. A client that names none goes on getting the first one. Tools that make databases first connect to `postgres` (`diesel` does, seen), so an empty one of that name would always be there, and cost nothing.
-- **Users belong to the file,** as they belong to the server in Postgres, with one password for all. Tables, schemas and rights belong to a database, and `CONNECT` and `CREATEDB`, which we keep already, begin to matter. `DROP ROLE` looks in all of them.
-- **`TEMPLATE`** other than an empty one is `0A000` at first.
-- **It changes a decision:** "One file is one database" becomes "one file holds everything, and most hold one database". The library and the shell open the first one unless told otherwise.
-- **Costs:** middling. The catalog's root is named in 14 places in 7 files, and numbers of tables are never used twice in a file, so storage hardly changes. The catalog's format goes up. The work is in tests: that nothing of one database shows in another.
+- Keep the shell, library and `marrow serve app.db` working as before. Serving one file gives SQL no right to create or remove its neighbours.
+- In `marrow serve --root ./data`, use `postgres.db` as the maintenance database. `CREATE DATABASE shop` makes `shop.db` and `shop.db-wal` there. History and temporary files still belong to their database. A portable backup includes all the log and history needed to reopen it. Never copy just the live data file.
+- A connection selects one database for its lifetime. Reject an unknown name with `3D000`. Never create a database during login or redirect a miss to another database. Make the list in `pg_database` and the identity returned by `current_database()` agree. Keep prepared plans, locks, notifications, transactions and recovery separate.
+- Open stores on demand. Share a bounded pool of workers and total budgets for connections, memory, temporary space and disk reserves. Close idle stores only after their users, pending work and backups have finished.
+- The server controls the directory. Treat SQL names as identifiers. Prevent path traversal, case aliases, device names, links outside the root and collisions with sidecars. Protect unrelated files even after an interrupted drop and a later create of the same name.
+- Enforce `CREATEDB`, ownership and `CONNECT`. Refuse creation or deletion in a transaction block (`25001`) and refuse a busy drop (`55006`). Keep an explicit durable record of changes to the directory and match each file to its database ID before cleanup. Acknowledged changes survive restart. An interrupted operation leaves a complete database or none.
+- Test independent recovery, concurrent opens, backup and restore, disk failure at each directory change, and duplicate names. Try Prisma's shadow database, EF Core, Django and Rails against the same server. These tools currently need workarounds or stop at database creation.
 
 ## Where it runs
 - **Linux on Intel/AMD and ARM, macOS on ARM, Windows on Intel/AMD.** Linux is where speed and durability are judged.

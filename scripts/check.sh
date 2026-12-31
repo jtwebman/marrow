@@ -1,5 +1,5 @@
 #!/bin/bash
-# Everything that must pass before a commit: types, tests, lint, and a real build of the program.
+# Full release checks. For an ordinary change use python scripts/dev.py FILE -k NAME.
 # It ends with what this system had to leave out.
 set -euo pipefail
 cd "$(dirname "$0")/.."

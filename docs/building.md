@@ -18,7 +18,30 @@ blood build marrow_app.main -o marrow      # marrow.exe on Windows
 - **One Linux program that runs everywhere,** as in the releases: install `musl-dev`, then add `--target x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`. It needs no libraries, so it also runs in an empty container.
 - **An older processor** without AVX2: set `BLOOD_CPU=generic` before building. We don't test that.
 - **Windows:** the program needs `vcruntime140.dll`, which comes with the build tools and with many other programs. The release has a copy beside it.
-- **The checks:** `scripts/check.sh` runs all that must pass, which takes several minutes.
+
+## During development
+
+Use Python 3.10 or newer. Name the test that covers the change. This runs `blood check`, `blood lint` and the selected tests with the pinned compiler. A missing selection, cancellation or incomplete result fails the command. A cold compiler or native build can take several minutes.
+
+```sh
+python scripts/dev.py pkg/front/login_tests.blood -k "settings on a client's command line"
+```
+
+For storage work, include a small test that interrupts the operation at the point being changed. Keep the full crash sweeps, platform matrix and driver suite for release checks.
+
+## Continuous testing
+
+```sh
+python scripts/watch.py start
+python scripts/watch.py status
+python scripts/watch.py stop
+```
+
+Run from the primary checkout. `once` runs one batch in the foreground. The worker takes a lock and checks out the newer of local and remote `main` in a detached worktree at `.claude/worktrees/fuzz`. It fetches between batches at most every five minutes. Diverged branches or edits in its checkout stop the next batch. A failed fetch is recorded and the last known checkout can still be tested. Install the pin with `scripts/blood.sh` when it changes.
+
+The worker uses two Blood workers. On Windows its job is limited to two logical CPUs and 6 GiB total. On Unix it lowers scheduling priority and limits each process to 6 GiB of address space. The PostgreSQL comparison requires Docker and an existing image from `scripts/box.sh`. Missing prerequisites are recorded. No tests run on user databases.
+
+The shared Git directory holds `marrow-watch/status.json`, a rolling history, the current log and deduplicated failure reports under `marrow-watch/failures/`. Reproduce with the recorded command at the recorded commit and Blood revision in another clean worktree. Check the actual assertion before treating a retry as a confirmed bug. Add the smallest reproducer as a regression test. Keep reports local and inspect them before sharing.
 
 ## How a release is made
 
