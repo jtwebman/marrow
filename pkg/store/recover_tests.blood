@@ -145,6 +145,224 @@ test "a root has no separate identity file and won't reuse an abandoned log or t
     }
 }
 
+/// Fail a data flush with bytes still readable, as after a failed fsync
+/// on ext4. Another flush alone won't make that header durable.
+priv fn stop_named_creation(means: Means, first: bool = false) needs { std.sys.Fs, faultdisk.Control, std.test.Asserts } fails { Error } {
+    faultdisk.Control.save(0)
+    faultdisk.Control.trace(true)
+    create_store_with(TREE_PATH, NEW_FILE, means, 1)?.store_only().close()
+    let ops = faultdisk.Control.ops()
+    let data_flushes: Vec<u64> = []
+    for i in 0..ops.len() {
+        if ops[i].path != new_path(TREE_PATH) { continue }
+        if ops[i].what is .Name && !data_flushes.is_empty() { break }
+        if ops[i].what is .Flush { data_flushes.push(i + 1) }
+    }
+    assert data_flushes.len() == 2 && faultdisk.Control.restore(0)
+    arm_ending(.Failed { after: .LooksSaved }, data_flushes[if first { 0 } else { 1 }], 1)
+    assert (try { create_store_with(TREE_PATH, NEW_FILE, means, 1)?.store_only().close() }) is .Err(.Io { .. })
+    faultdisk.Control.kill()
+}
+
+test "one header or a different empty log never suffices to finish a named creation" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let means = Means { memory: .Frames { frames: MIN_FRAMES }, reserve: .Nothing, named: true }
+        stop_named_creation(means, true)?
+        faultdisk.Control.trace(true)
+        assert (try { find_creation(TREE_PATH, means)?.close() }) is .Err(.UnverifiedFile { path }) && path == new_path(TREE_PATH)
+        assert faultdisk.Control.ops().is_empty()
+
+        assert faultdisk.Control.restore(0)
+        stop_named_creation(means)?
+        faultdisk.Control.save(1)
+        for (database, random) in [(NEW_FILE.database, 2u32), (NEW_FILE.database + 1, 1)] {
+            assert faultdisk.Control.restore(1)
+            let of = LogOf { database, page_size: NEW_FILE.page_size, bare: true }
+            let OpenLog { log, writer: _, replay: _ } = create_log(log_path(TREE_PATH), of, random)?
+            log.close()
+            faultdisk.Control.trace(true)
+            assert (try { find_creation(TREE_PATH, means)?.close() }) is .Err(.UnverifiedFile { path }) && path == log_path(TREE_PATH)
+            assert faultdisk.Control.ops().is_empty()
+        }
+    }
+}
+
+test "a delayed creation retry never publishes over another file" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let means = Means { memory: .Frames { frames: MIN_FRAMES }, reserve: .Nothing, named: true }
+        stop_named_creation(means)?
+        let building = new_path(TREE_PATH)
+        let initial = std.sys.Fs.read(building)?
+        faultdisk.Control.save(1)
+        for path in [TREE_PATH, building.clone(), log_path(TREE_PATH), "$TREE_PATH-id"] {
+            assert faultdisk.Control.restore(1)
+            let found = find_creation(TREE_PATH, means)?
+            let changed = try {
+                if path == building || path == log_path(TREE_PATH) { std.sys.Fs.rename(path, "kept")? }
+                std.sys.Fs.write(path, [1, 2, 3])?
+            }
+            faultdisk.Control.trace(true)
+            let got = try { found.begin(2)?.store_only().close() }
+            changed?
+            std.test.assert_eq(path, std.sys.Fs.exists(path)? && std.sys.Fs.read(path)? == [1u8, 2, 3], true)
+            assert got is .Err(.InUse) || got is .Err(.UnverifiedFile { .. })
+            assert faultdisk.Control.ops().is_empty()
+            assert std.sys.Fs.read(if path == building { "kept" } else { building })? == initial
+        }
+        // No rename or new inode. Even the unused bytes still have to match.
+        for path in [building.clone(), log_path(TREE_PATH)] {
+            assert faultdisk.Control.restore(1)
+            let bytes = std.sys.Fs.read(path)?
+            let offset = if path == building { HEADER_LEN } else { SECTOR }
+            bytes[offset] ^= 1
+            let fd = std.sys.Fs.open(path, .ReadWrite)?
+            defer std.sys.close_quiet(move fd)
+            let found = find_creation(TREE_PATH, means)?
+            let changed = try std.sys.Fs.write_at(fd, offset, bytes[offset..offset + 1])
+            faultdisk.Control.trace(true)
+            let got = try { found.begin(2)?.store_only().close() }
+            let _ = changed?
+            assert got is .Err(.UnverifiedFile { .. }) && faultdisk.Control.ops().is_empty()
+            assert !std.sys.Fs.exists(TREE_PATH)? && std.sys.Fs.read(path)? == bytes
+        }
+        assert faultdisk.Control.restore(1)
+        find_creation(TREE_PATH, means)?.begin(3)?.store_only().close()
+        faultdisk.Control.power_off(3)
+        open_store_with(TREE_PATH, means, 4)?.store_only().close()
+    }
+}
+
+test "a named creation verifies every byte before taking over its files" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let means = Means { memory: .Frames { frames: MIN_FRAMES }, reserve: .Share, named: true }
+        stop_named_creation(means)?
+        let size = Grid.of(NEW_FILE.page_size).size
+        faultdisk.Control.save(1)
+        let changes: Vec<(str, Vec<u64>)> = [
+            (new_path(TREE_PATH), [HEADER_AT[1] + 24, HEADER_LEN, SLOTS_AT - 1, SLOTS_AT])
+            (log_path(TREE_PATH), [SECTOR, size - 1, size, size * LEAST_REGIONS - 1, size * LEAST_REGIONS])
+        ]
+        for (path, offsets) in changes {
+            for at in offsets {
+                assert faultdisk.Control.restore(1)
+                let bytes = std.sys.Fs.read(path)?
+                if at == bytes.len() { bytes.push(0) } else { bytes[at] ^= 1 }
+                std.sys.Fs.write(path, bytes)?
+                faultdisk.Control.trace(true)
+                let got = try { find_creation(TREE_PATH, means)?.begin(2)?.store_only().close() }
+                std.test.assert_eq("$path at $at", got is .Err(.UnverifiedFile { .. }), true)
+                assert faultdisk.Control.ops().is_empty()
+            }
+        }
+        assert faultdisk.Control.restore(1)
+        faultdisk.Control.trace(true)
+        find_creation(TREE_PATH, means)?.close()
+        assert faultdisk.Control.ops().is_empty()
+        let bare = Means { reserve: .Nothing, ..means }
+        find_creation(TREE_PATH, bare)?.begin(3)?.store_only().close()
+        faultdisk.Control.power_off(9)
+        open_store_with(TREE_PATH, bare, 4)?.store_only().close()
+    }
+}
+
+test "a failed data flush and another interruption while naming a database preserve both headers" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let means = Means { memory: .Frames { frames: MIN_FRAMES }, reserve: .Nothing, named: true }
+        stop_named_creation(means)?
+        faultdisk.Control.save(1)
+        faultdisk.Control.trace(true)
+        find_creation(TREE_PATH, means)?.begin(2)?.store_only().close()
+        let ops = faultdisk.Control.ops()
+        let rename: u64 = 0
+        let flush: u64 = 0
+        for i in 0..ops.len() {
+            if ops[i].path != new_path(TREE_PATH) { continue }
+            if ops[i].what is .Flush { flush = i + 1 }
+            if ops[i].what is .Name { rename = i + 1; break }
+        }
+        assert flush > 0 && flush < rename
+        for (fault, at) in [(faultdisk.Fault.Error, flush), (.CutBefore, rename), (.CutAfter, rename)] {
+            assert faultdisk.Control.restore(1)
+            if fault is .Error {
+                arm_ending(.Failed { after: .Dropped }, at, 5)
+            } else { faultdisk.Control.arm(fault, at, 5) }
+            let got = try { find_creation(TREE_PATH, means)?.begin(2)?.store_only().close() }
+            assert got is .Err(.Io { .. })
+            if fault is .Error { faultdisk.Control.kill() } else { faultdisk.Control.power_off(2) }
+            let named = std.sys.Fs.exists(TREE_PATH)?
+            assert named != std.sys.Fs.exists(new_path(TREE_PATH))?
+            let bytes = std.sys.Fs.read(if named { TREE_PATH } else { new_path(TREE_PATH) })?
+            for offset in HEADER_AT {
+                let what = "${fault.name()} at $at, named $named, header $offset"
+                let decoded = try Header.decode(bytes[offset..])
+                std.test.assert_eq(what, decoded.is_ok(), true)
+                let header = decoded?
+                assert header.root_name == std.bytes.of_str(TREE_PATH) && header.database == NEW_FILE.database
+            }
+            let t = {
+                let found = if named { find_store_with(TREE_PATH, means)? } else { find_creation(TREE_PATH, means)? }
+                let OpenStore { store: s, writer: pw } = found.begin(3)?
+                defer s.close()
+                let tree = s.create_tree(7)?
+                put_rows(s, mut pw, tree, 0, 10)?
+                s.flush()?
+                tree
+            }
+            faultdisk.Control.power_off(6)
+            let OpenStore { store: s, writer: pw } = open_store_with(TREE_PATH, means, 4)?
+            defer s.close()
+            assert count_rows(s, mut pw, t)? == 10
+        }
+    }
+}
+
+test "a full path cannot take over an interrupted named creation" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let means = Means { memory: .Frames { frames: MIN_FRAMES }, reserve: .Nothing, named: true }
+        stop_named_creation(means)?
+        let data = std.sys.Fs.read(new_path(TREE_PATH))?
+        let log = std.sys.Fs.read(log_path(TREE_PATH))?
+        faultdisk.Control.trace(true)
+        let other = NewFile { database: 123, ..NEW_FILE }
+        let single = Means { named: false, ..means }
+        let made = try { create_store_with(TREE_PATH, other, single, 3)?.store_only().close() }
+        std.test.assert_eq("the original WAL", std.sys.Fs.read(log_path(TREE_PATH))? == log, true)
+        assert made is .Err(.UnverifiedFile { .. })
+        assert (try { create_file(TREE_PATH, other)?.close() }) is .Err(.UnverifiedFile { .. })
+        assert (try { create_backup_file(TREE_PATH)?.give_up() }) is .Err(.UnverifiedFile { .. })
+        assert faultdisk.Control.ops().is_empty()
+        assert std.sys.Fs.read(new_path(TREE_PATH))? == data
+        assert std.sys.Fs.read(log_path(TREE_PATH))? == log
+        find_creation(TREE_PATH, means)?.begin(2)?.store_only().close()
+        faultdisk.Control.power_off(5)
+        let OpenStore { store: s, writer: w } = open_store_with(TREE_PATH, single, 4)?
+        defer s.close()
+        assert w.header().root_name == std.bytes.of_str(TREE_PATH) && w.header().database == NEW_FILE.database
+    }
+}
+
+test "a named creation stays locked from inspection through publication on disk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-finish")?
+        defer dir.close_quiet()
+        let path = dir.join("shop.db")?
+        let means = Means { memory: .Frames { frames: MIN_FRAMES }, reserve: .Nothing, named: true }
+        // Put the original files back at the point just before the rename.
+        create_store_with(path, NEW_FILE, means, 1)?.store_only().close()
+        std.sys.Fs.rename(path, new_path(path))?
+        let before = std.sys.Fs.read(log_path(path))?
+        let found = find_creation(path, means)?
+        assert (try { find_creation(path, means)?.close() }) is .Err(.InUse)
+        let named = try std.sys.Fs.exists(path)
+        let after = try std.sys.Fs.read(log_path(path))
+        let s = found.begin(2)?.store_only()
+        defer s.close()
+        assert !named? && after? == before
+        assert (try { find_store_with(path, means)?.close() }) is .Err(.InUse)
+        assert std.sys.Fs.exists(path)? && !std.sys.Fs.exists(new_path(path))?
+    }
+}
+
 test "a database of another format is refused before anything is written" {
     for format in [1u32, FORMAT + 1, std.u32.MAX] {
         provide { faultdisk.Disk, std.sys.SimFs } {

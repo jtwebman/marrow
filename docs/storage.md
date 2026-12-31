@@ -69,7 +69,9 @@ SQLite's 2010 to 2026 corruption bug was a checkpoint and a writer disagreeing a
 
 ## Opening and recovery
 
-A new database makes its log first, then `app.db-new`, flushed and renamed, so a crash leaves a whole database or none. A log without a database is taken over only if it holds no changes.
+A creator locks `app.db-new` before making the WAL. It flushes the WAL and the directory before writing the data headers. It flushes the new data file before renaming it to `app.db`, then flushes the directory. A standalone creator can reuse an empty log. It leaves a staging file with a valid named header alone.
+
+In a root, a retry with creation enabled can publish an unfinished pair. Only `app.db-new` and `app.db-wal` may occupy that name. Marrow locks the staging file and checks the exact initial image, including the two checksummed headers, filename and zero padding. Every WAL region must have its original two headers and an empty body. After checking the catalog stamp Marrow verifies both files again under the same lock. The first header was flushed before writing the second, so a retry rewrites and flushes the second first. No additional identity file is needed. Partial or ambiguous pairs stay in place.
 
 Every start is the same, crash or not. **R43. Whatever is refused stays as it was, byte for byte,** with every file beside it: first come all the checks, and only then the first write. So `find_store` does steps 1 to 4 and changes nothing, and `begin` does the rest. In between, whoever uses the store looks at its **stamp**, up to 1 KB in the header that's given when the database is made and never changes. It can't be kept in a table, because after a crash that may be only in the log. A backup is checked the same way before it's unpacked, except for its pages.
 

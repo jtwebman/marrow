@@ -30,6 +30,8 @@ After a normal close the directory contains `shop.db`, `shop.db-wal`, `shop_test
 
 Marrow stores the name of a root database inside both copies of its header. Moving `shop.db` and `shop.db-wal` to `test.db` and `test.db-wal` by hand fails the name check before recovery writes. To use a different name, restore a portable backup under that name. Standalone databases opened with `marrow.open` keep their existing naming behavior. Use fresh roots for development builds.
 
+If creation stops just before the final rename, repeat the original command or call `open_in` with creation enabled. Marrow can finish a matching, complete `shop.db-new` and `shop.db-wal` pair. A missing file, a changed byte or an unexpected file with the same prefix prevents the retry. With `create: false`, Marrow leaves the unfinished creation alone.
+
 ## marrow schema
 What's in a database, for people and for an AI that has to learn it without asking the system tables one question after another. It changes nothing.
 

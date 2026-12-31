@@ -1,0 +1,90 @@
+/// Only an explicit create can finish an interrupted creation in a database root.
+/// The locked staging file is the record of the name, database ID and initial epoch.
+namespace store
+
+pub fn has_creation(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    io("look for an unfinished database", try std.sys.Fs.exists(new_path(path)))?
+}
+
+/// Nothing is published until the caller has checked the catalog stamp and called begin.
+pub fn find_creation(path: str, means: Means) -> FoundStore needs { std.sys.Fs } fails { Error } {
+    if !means.named { fail .UnverifiedFile { path: path.clone() } }
+    let d = find_database(path, means, true)?
+    let stamp = d.pages.header.stamp.clone()
+    FoundStore { path: path.clone(), means, stamp, files: .Database { d: move d } }
+}
+
+priv fn find_new_file(path: str) -> Opened needs { std.sys.Fs } fails { Error } {
+    let fd = io("open the unfinished database", try std.sys.Fs.open(new_path(path), .ReadWriteNoFollow))?
+    errdefer std.sys.close_quiet(move fd)
+    lock_file(fd)?
+    let header = initial_image(fd, path)?
+    opened(move fd, header, 0, 0)
+}
+
+/// The only possible neighbours before publication are the staging file and log.
+/// Reject other files even if their names differ only in case.
+priv fn check_pair(path: str) needs { std.sys.Fs } fails { Error } {
+    let folder = folder_of(path)
+    let name = name_of(path)
+    let prefix = "$name-"
+    let count: u64 = 0
+    for entry in io("list the database root", try std.sys.Fs.list(if folder.is_empty() { "." } else { folder }))? {
+        let lower = std.text.ascii_lower_str(entry.name)
+        if lower != name && !lower.starts_with(prefix) { continue }
+        if !(entry.kind is .File) || entry.name != new_path(name) && entry.name != log_path(name) {
+            fail .UnverifiedFile { path: std.path.join(folder, entry.name) }
+        }
+        count += 1
+    }
+    if count != 2 { fail .UnverifiedFile { path: path.clone() } }
+}
+
+priv fn initial_image(fd: std.os.Fd, path: str) -> Header needs { std.sys.Fs } fails { Error } {
+    let building = new_path(path)
+    check_pair(path)?
+    check_entry(fd, building)?
+    let bytes = std.bytes.Bytes.new()
+    let _ = io("read the new database", try std.sys.Fs.read_at(fd, 0, SLOTS_AT + 1, mut bytes))?
+    let b = bytes.view_of()
+    if b.len() != SLOTS_AT { fail .UnverifiedFile { path: building.clone() } }
+    let h = Header.decode(b) catch { _ => fail .UnverifiedFile { path: building.clone() } }
+    if h.epoch >> 32 != 1 { fail .UnverifiedFile { path: building.clone() } }
+    let options = NewFile { database: h.database, page_size: h.page_size, stamp: h.stamp.clone(), log: LogStart { from: FIRST_LSN, epoch: h.epoch } }
+    let header = initial_header(options, root_name(path, true)?)
+    let first = Header { write: 1, ..header.clone() }
+    let second = HEADER_AT[1]
+    if b[..HEADER_LEN] != first.encode().view_of() || !all_zero(b[HEADER_LEN..second]) ||
+       b[second..second + HEADER_LEN] != header.encode().view_of() || !all_zero(b[second + HEADER_LEN..]) {
+        fail .UnverifiedFile { path: building.clone() }
+    }
+    header
+}
+
+/// Inspection and publication may be separated by a catalog or permission check.
+/// Recheck the same locked handles and contents before writing either file.
+priv fn finish_creation(path: str, file: DbFile, expected: Header, log: FoundLog) needs { std.sys.Fs } fails { Error } {
+    if initial_image(file.fd, path)? != expected { fail .UnverifiedFile { path: new_path(path) } }
+    check_entry(log.fd, log_path(path))?
+    if !is_new_log(log.fd, log.of, expected.epoch)? { fail .UnverifiedFile { path: log_path(path) } }
+    publish_file(file.fd, path, expected, true)?
+}
+
+/// Before publication even a single changed byte rules out taking over the
+/// log. The original creator's reserve setting may differ from this one's.
+priv fn is_new_log(fd: std.os.Fd, of: LogOf, epoch: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let size = Grid.of(of.page_size).size
+    let len = io("measure the new log", try std.sys.Fs.size(fd))?
+    if len != size && len != LEAST_REGIONS * size { return false }
+    let b = std.bytes.Bytes.new()
+    for place in 0..len / size {
+        b.clear()
+        let _ = io("read the new log", try std.sys.Fs.read_at(fd, place * size, size, mut b))?
+        if b.len() != size { return false }
+        let head = if place == 0 { first_region(epoch, len == size) } else { MADE }
+        let want = head.encode(of.database)
+        let bytes = b.view_of()
+        if bytes[..SECTOR] != want.view_of() || bytes[size - SECTOR..] != want.view_of() || !all_zero(bytes[SECTOR..size - SECTOR]) { return false }
+    }
+    true
+}

@@ -100,3 +100,72 @@ test "database privileges stay with the selected name and an unknown OID grants 
         says(mut x, "select has_database_privilege(oid, 'CONNECT'), has_database_privilege(oid, 'CREATE') from pg_database", "f|t")
     }
 }
+
+test "a power cut before naming a second database allows a checked retry and leaves the first intact" {
+    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let options = Options { reserve_mb: .Some(0), ..FEW }
+        std.sys.Fs.make_dir_all("data")?
+        store.sync_folder_of("data")?
+        {
+            let db = open_in("data", "app", options)?
+            defer db.close()
+            let c = db.connect()?
+            defer c.close()
+            let _ = c.run("create table t (n int); insert into t values (17)")?
+        }
+        // Locate the rename after the flush of the new data file, independent of the number of writes.
+        faultdisk.Control.save(1)
+        faultdisk.Control.trace(true)
+        open_in("data", "app_test", options)?.close()
+        let ops = faultdisk.Control.ops()
+        let at: u64 = 0
+        let flushed = false
+        for i in 0..ops.len() {
+            if !ops[i].path.ends_with("app_test.db-new") { continue }
+            if ops[i].what is .Flush { flushed = true }
+            if flushed && ops[i].what is .Name { at = i + 1; break }
+        }
+        assert at > 0 && faultdisk.Control.restore(1)
+        faultdisk.Control.arm(.CutBefore, at, 0)
+        assert (try { open_in("data", "app_test", options)?.close() }) is .Err(e) && e.code == "58030"
+        faultdisk.Control.power_off(3)
+
+        let path = std.path.join("data", "app_test.db")
+        assert !std.sys.Fs.exists(path)?
+        assert std.sys.Fs.exists("$path-new")? && std.sys.Fs.exists(store.log_path(path))?
+        assert !std.sys.Fs.exists("$path-id")?
+        let existing = Options { create: false, ..options.clone() }
+        faultdisk.Control.trace(true)
+        assert (try { open_in("data", "app_test", existing)?.close() }) is .Err(e) && e.code == "XX001"
+        assert (try { open_in("data", "app_test", Options { collation: "C", ..options.clone() })?.close() }) is .Err(e) && e.code == "22023"
+        assert faultdisk.Control.ops().is_empty()
+        // Even a complete pair isn't enough when something else has used the name.
+        faultdisk.Control.save(2)
+        std.sys.Fs.write("$path-temp", [7, 8, 9])?
+        faultdisk.Control.trace(true)
+        assert (try { open_in("data", "app_test", options)?.close() }) is .Err(e) && e.code == "XX001"
+        assert faultdisk.Control.ops().is_empty()
+        assert faultdisk.Control.restore(2)
+        {
+            let db = open_in("data", "app_test", options)?
+            defer db.close()
+            let c = db.connect()?
+            defer c.close()
+            let _ = c.run("create table t (n int); insert into t values (23)")?
+        }
+        faultdisk.Control.power_off(4)
+        assert !std.sys.Fs.exists("$path-new")? && !std.sys.Fs.exists("$path-id")?
+        {
+            let db = open_in("data", "app_test", existing)?
+            defer db.close()
+            let c = db.connect()?
+            defer c.close()
+            std.test.assert_eq("resumed", asked(mut c, "select current_database(), n from t"), "app_test|23")
+        }
+        let again = open_in("data", "app", existing)?
+        defer again.close()
+        let c = again.connect()?
+        defer c.close()
+        std.test.assert_eq("recovered", asked(mut c, "select current_database(), n from t"), "app|17")
+    }
+}
