@@ -1410,6 +1410,12 @@ After step 6. No benchmarks and no connection tests before it.
 - done when: a sort of 18 MB with little memory takes about as long on Windows as on Linux, files are deleted and cut as before on Windows and Linux, also while a helper writes and when the database closes, and the tests with crashes and full disks pass.
 - note: measured 2026-12-29 on this PC. A `GROUP BY` on 864 rows with texts of 9,000 characters takes 4.2 s, of which the processor works 0.8 s; on Linux 0.17 s, stock Postgres there 0.08 s. Without Marrow, 18 MB in blocks of 64 KB: 1.2 to 1.5 s when the file is opened for each, 0.01 s with one handle.
 
+### S2-8n A repeatable read and tables that others change: what's left
+- status: todo
+- deps: S2-8j
+- do: rule R57 (`docs/storage.md`) holds, and a8094's review couldn't break it. Three smaller things from that review. 1. Nothing holds a caller of `Store.lock_as_it_is` to the reason it gives, above all `.AsksLater`: let the type force it, so that `Change` can't begin its tasks without having asked. 2. `40001` though the table is the same, because the other transaction only held it strongly and changed something else: `LOCK TABLE t IN SHARE MODE` and then `CREATE TABLE`, `ADD COLUMN IF NOT EXISTS` of a column that's there, or an index that was undone with a savepoint. 3. Another transaction makes a schema after the snapshot, and this one makes a table in it. That works, but the table can't be found until the `COMMIT`: it should work or give `40001`.
+- done when: a caller that forgets the check doesn't compile or fails at once, and tests show that none of these gives `40001` without need or a table that can't be found.
+
 ### S2-8m Open a database whose log lost a region's headers
 - status: todo (after 0.2.0)
 - deps: none

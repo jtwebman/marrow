@@ -105,7 +105,7 @@ UPDATE jobs SET state = 'taken' WHERE id =
 
 `LOCK TABLE t IN .. MODE` with all eight modes, `NOWAIT` and several tables, until the transaction ends. EF Core's migrations use it, and apps do to keep others from adding rows while they check something. The modes keep each other out as in Postgres, with one difference: **a query takes no lock,** because its snapshot is enough. So `ACCESS EXCLUSIVE` keeps out everyone who changes or locks something in the table, but not those who only read it, and doesn't wait for them either. If readers must wait too, have them take `LOCK TABLE t IN ACCESS SHARE MODE` first.
 
-- **A transaction that keeps to one snapshot should lock first,** as in Postgres: `LOCK TABLE` doesn't take the snapshot, so the next query sees all that was committed before the lock. If it reads first and the table's definition changes before it's locked, changing its rows gives `40001`.
+- **A transaction that keeps to one snapshot should lock first,** as in Postgres: `LOCK TABLE` doesn't take the snapshot, so the next query sees all that was committed before the lock. If it reads first and the table's definition changes before it's locked, changing its rows or the table itself gives `40001`.
 - **`CREATE INDEX`, `ALTER TABLE` and `TRUNCATE`** take `ACCESS EXCLUSIVE`, also where Postgres takes less.
 - System tables can't be locked (`42501`).
 
@@ -287,7 +287,7 @@ That's enough for more than 100 of any one thing in each other, except queries t
 - **The queue** holds one record for each such row and key. What doesn't fit in the statement's memory goes to the temporary file.
 - **Both tables are held** as long as the transaction changes rows that matter to the constraint, so neither can be dropped, emptied or altered meanwhile. `CREATE TABLE .. REFERENCES` waits for those who change the other table.
 - **One that isn't valid** (`NOT VALID`) holds for every row that's added, and for those whose referring columns or key change. `docs/altering.md` tells how `VALIDATE CONSTRAINT` goes through the rest.
-- **Repeatable read:** a row can only refer to one that the transaction's snapshot shows (`23503`), and one that was deleted since is `40001`. `CASCADE` and the others look for rows with a new snapshot, and stop with `40001` if one of them was added or changed since the transaction's own.
+- **Repeatable read:** a row can only refer to one that the transaction's snapshot shows (`23503`), and one that was deleted since is `40001`. So is one in a table that was changed since, if the snapshot doesn't show the row. `CASCADE` and the others look for rows with a new snapshot, and stop with `40001` if one of them was added or changed since the transaction's own.
 
 ## Rows that must be held
 
@@ -395,6 +395,7 @@ A statement that comes again with the same text isn't parsed or planned again.
 | Two rows clash in a new unique index | Shows either of them | So does this, but it may be the other |
 | An error shows the key of an index on an expression | In its own words: `(a IS NULL)` | As it was written: `(a is null)` |
 | Repeatable read: another transaction made or dropped an index of a table after the snapshot, and this one changes the table | Works | `40001` |
+| Repeatable read: another transaction dropped a table after the snapshot, and this one changes it | `42P01`, or changes the new one of that name | `40001`. The next try finds what's there now |
 | `DROP INDEX` while another transaction has read the table | Waits for it | Drops it. The other goes on with its snapshot |
 | A transaction that made or dropped an index changes the table, while others queue for it | Takes another lock behind them, and may get `40P01` | Has all it needs, and goes on |
 | Going back to a savepoint, or a mistake after one, when a table was locked, changed, emptied, dropped or got an index since | Lets go of the table | Holds the table until the transaction ends |
