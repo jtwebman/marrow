@@ -147,7 +147,7 @@ It isn't a port of Postgres or SQLite, and it uses its own file format. Tables a
 
 Work in progress includes
 
-1. **Begun** TLS 1.2, composite types, Entity Framework Core migration checks and multiple databases in one server
+1. TLS 1.2, composite types and multiple databases in one server
 2. **Functions of your own and triggers** in PL/pgSQL, ranges, and serializable transactions
 3. **Search** that's built in, by words and by meaning
 4. **Tables made for time series,** databases in memory, and `marrow lint`

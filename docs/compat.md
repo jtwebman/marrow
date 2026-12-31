@@ -4,6 +4,8 @@ Small apps made with the libraries people use, run against stock Postgres 19 and
 
 ## What works
 
+**Development build, December 30, 2026.** The focused EF Core run matched PostgreSQL 19 on 44 of 45 steps. Both migration APIs worked, including rolling back a migration and running the same idempotent script twice. The remaining step uses `EnsureDeleted()`, which requires `DROP DATABASE`. The results below describe the earlier driver comparison.
+
 Tested on 2026-12-30 with Marrow 0.2.0 (`a49a6122`). Diesel, Prisma and sqlx were tested again later that day on `main`. A step counts when the program printed the same with both servers. Steps that read the tables, such as `prisma db pull`, print all that they read.
 
 | | version | steps the same | what fails |

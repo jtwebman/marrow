@@ -6,12 +6,12 @@ Status is `todo`, `doing` (begun), `built` (on `main` and through `blood check`,
 ## Where we are (2026-12-30)
 - **Development resumed.** Focused checks during development and a separate continuous tester. Data loss, corruption or wrong answers take priority. No release requested.
 - **Released** 0.0.1 and 0.2.0. The fix for 0.2.0 losing rows during certain concurrent schema changes and repeatable reads is on `main`. No further release has been requested.
-- **On `main` since 0.2.0:** TLS 1.3, `EXPLAIN`, `pg_stat_activity`, keepalive, memory that's paid before a statement starts, unique keys held at the row, and what Rails, Hibernate and others ask as they connect. All of it passes `blood check` together. Lint and tests haven't run since the parts were joined.
-- **In local integration** TLS 1.2, `DO` and composite types are together on `integrate/claude`. Its workspace check and lint passed. The original `with-composite` worktree retains its uncommitted work.
+- **On local `main` since 0.2.0** Anonymous PL/pgSQL blocks, named databases in the shell and library, TLS 1.3, `EXPLAIN`, activity views, keepalive, memory reserved before a statement starts, and unique keys held at the row.
+- **In local integration** TLS 1.2 and composite types remain on `integrate/claude`. The original `with-composite` worktree retains its uncommitted work.
 
 ## What comes first
 **Development order (2026-12-30).** Finish one change at a time, including its focused tests. After the work already begun, prioritize storage invariants (S2-8g, S2-8n), multiple databases (S6-14f), memory and disk limits (S4-1p, S2-8e, S4-4), then serializable transactions (S6-12). Continue with the remaining items below.
-1. **What's begun** Finish validating S6-13e, S6-14d and S6-10h. Use fresh test databases for incompatible development builds. Keep Blood upgrades on a separate branch.
+1. **What's begun** Finish validating S6-13e and S6-10h. Use fresh test databases for incompatible development builds. Keep Blood upgrades on a separate branch.
 2. **Types:** the ranges of S6-10h.
 3. **Functions and tools:** S6-14k, S6-14g, S6-14h, S6-14i.
 4. **Types:** S6-10f, S6-10d.
@@ -51,16 +51,6 @@ Along with the full checks in `docs/building.md`, run the following once a relea
 - built (2026-12-30): TLS 1.3 in the event loop, with channel binding (`docs/server.md`). `scripts/tls-check.sh` on Linux: `psql`, psycopg, node-postgres and Npgsql with `verify-full`, with an ECDSA and an RSA key, and what must fail does. 1,000 logins with an RSA key, 50 at once, held up others by a millisecond at most in 99% of cases. Not tested again since it was joined with the rest of `main`.
 - left: `integrate/claude` aligns `scripts/blood.pin` and the dependencies at `47dcbe86b`. TLS 1.2 remains opt-in with `--tls-min 1.2`. Before changing that default check Blood's TLS and HTTP tests, Linux, OpenSSL, BoringSSL and .NET on macOS.
 - done when: `psql`, psycopg, node-postgres and Npgsql connect with `sslmode=verify-full`, also with TLS 1.2, and a client that can't is told why. 1,000 logins at once with an RSA key don't hold up others.
-
-### S6-14d `DO` with PL/pgSQL
-- status: doing (on `integrate/claude`)
-- deps: S6-14
-- do: anonymous blocks in PL/pgSQL, properly: variables, IF, loops, PERFORM, INTO, EXECUTE, RAISE, blocks with EXCEPTION, each a savepoint. Nothing that only knows one tool's text. Until then `DO` is `0A000`.
-- decided: a real one that grows, of which this is the first part (`plan.md`, "Decided without asking"). It changes no file format.
-- note: `dotnet ef database update` and `Migrate()` of Entity Framework Core (Npgsql) send one before the first migration, in a transaction that has begun with READ COMMITTED, so no migration of theirs runs without it: `DO $EFHistory$ BEGIN IF pg_catalog.to_regclass('"__EFMigrationsHistory"') IS NULL THEN BEGIN CREATE TABLE IF NOT EXISTS "__EFMigrationsHistory" (migration_id character varying(150) NOT NULL, product_version character varying(32) NOT NULL, CONSTRAINT pk___ef_migrations_history PRIMARY KEY (migration_id)); EXCEPTION WHEN duplicate_schema OR duplicate_table OR duplicate_object OR unique_violation THEN NULL; END; PERFORM 1 FROM pg_catalog.pg_class LIMIT 1; END IF; END $EFHistory$`.
-- also: what it doesn't know is `0A000` when the block is read. Behaviour is read in Postgres and Ferrogres, but the design is our own, for steps that stop and go on.
-- state (2026-12-30) The integrated code passes the named PL/pgSQL block test. EF Core migrations and broader cancellation and resource tests remain.
-- done when: the 11 steps of `compat/efcore` that wait for it give the same as stock, and so does the script of `migrations script --idempotent`; a set of blocks and random ones give the same as stock; its parser has a fuzz test; and a block that never ends, one that calls itself through `EXECUTE`, one that builds a huge text and a cancel in the middle each end as they should while other clients go on.
 
 ### S6-10h Composite types and ranges
 - status: doing (composite types on `integrate/claude`, ranges not begun)
@@ -615,6 +605,7 @@ Before step 5, because everything should work before we test connections and spe
 - deps: S6-14
 - decided (2026-12-30) one file and WAL per database, with an explicit server root. Keep standalone mode. See [the design](plan.md#several-databases-in-one-directory).
 - built: `marrow --root DIR NAME` and `marrow.open_in` open independent stores. Focused tests cover two databases with the same table, rollback, reopening, file names and orphaned logs.
+- EF Core matches PostgreSQL on 44 of 45 steps. The remaining step calls `EnsureDeleted()` and stops at `DROP DATABASE` with `0A000`.
 - next: durable create/drop, authorization and lifecycle management, login routing with shared resources, and SQL and system tables. The listener still serves one file.
 - done when: cross-database isolation and recovery tests pass, and Prisma, EF Core, Django and Rails can create and remove test databases on one server.
 
@@ -816,6 +807,7 @@ One line each. What was done, measured and decided stands in full in this file a
 - S4-3c2 `pg_get_constraintdef` and `pg_get_indexdef` in SQL
 
 **Wider SQL**
+- S6-14d [Anonymous PL/pgSQL blocks](docs/plpgsql.md) with savepoints, dynamic SQL and cancellation. The PostgreSQL 19 comparison passed on 721 statements in 35 scripts, including random cases. EF Core migrations and two runs of the idempotent script match.
 - S6-10a Time zones by name
 - S6-8c Text in the order of a language
 - S6-1 Joins
