@@ -40,6 +40,7 @@ TARGETS = [
     ("disk", "pkg/store/full_tests.blood", "on a full disk all rows can be deleted"),
     ("postgres", "", ""),
     ("plpgsql", "pkg/plpgsql/reader_tests.blood", "blocks with a few tokens changed"),
+    ("plpgsql_bytes", "pkg/plpgsql/reader_tests.blood", "blocks with a few bytes changed"),
 ]
 
 
@@ -178,7 +179,7 @@ def batch(slot, commit):
         cmd = [bash(), "scripts/sql-diff.sh", str(seed), "12", "sample"]
     else:
         test = ["test", file, "-k", query]
-        if name in ("parser", "wire", "expression", "plpgsql"):
+        if name in ("parser", "wire", "expression", "plpgsql", "plpgsql_bytes"):
             test += ["--fuzz", "15s"]
             record["seed"] = None  # A failing tape supplies a replay token.
         else:
