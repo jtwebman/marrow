@@ -9,6 +9,6 @@ Fix Blood bugs in our fork, never work around them in Marrow. Add a regression t
 
 Work on one feature at a time. Keep commits small. Read `.claude/skills/blood/SKILL.md` before writing Blood. Use the pinned compiler.
 
-- Run `python scripts/dev.py FILE -k NAME` for an ordinary code change. It runs Blood check, lint and the named tests. Add a regression test for a bug and a focused crash or failed flush test for a durability change. Record any gaps.
+- Run `blood check` and `blood lint` on the changed sources and tests, then `blood test FILE -k NAME`. The optional `python scripts/dev.py FILE -k NAME` runs those steps together. Add a regression test for a bug and a focused crash or failed flush test for a durability change. Record any gaps.
 - Continuous fuzzing runs independently in its own checkout. Check `python scripts/watch.py status` for failures. Confirmed data loss, corruption and wrong answers take priority. Never weaken durability, ignore unsupported SQL or skip a failing check.
 - Reserve `scripts/check.sh`, full platform runs and complete driver comparisons for release work. Never publish a release unless the user asks. See `docs/building.md`.

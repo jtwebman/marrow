@@ -21,15 +21,25 @@ blood build marrow_app.main -o marrow      # marrow.exe on Windows
 
 ## During development
 
-Use Python 3.10 or newer. Name the test that covers the change. This runs `blood check` and `blood lint` on the changed Blood sources and the test file, then the selected tests with the pinned compiler. Use `--workspace` to check and lint the whole workspace for cross-package changes. Deletions and manifest changes do that automatically. A missing selection, cancellation or incomplete result fails the command. A cold compiler or native build can take several minutes.
+With the pinned compiler on your path, check the files you changed and run the test that covers them. Confirm that Blood ran the intended tests and they all passed.
 
 ```sh
-python scripts/dev.py pkg/front/login_tests.blood -k "settings on a client's command line"
+blood check pkg/catalog/system_table.blood pkg/catalog/system_table_tests.blood
+blood lint pkg/catalog/system_table.blood pkg/catalog/system_table_tests.blood
+blood test pkg/catalog/system_table_tests.blood -k "readable column types"
+```
+
+An optional shortcut uses Python 3.10 or newer to find the changed sources, select the pinned compiler and check the test counts. Use `--workspace` to check and lint the whole workspace for cross-package changes. Deletions and manifest changes do that automatically. A missing selection, cancellation or incomplete result fails the command. A cold compiler or native build can take several minutes.
+
+```sh
+python scripts/dev.py pkg/catalog/system_table_tests.blood -k "readable column types"
 ```
 
 For storage work, include a small test that interrupts the operation at the point being changed. Keep the full crash sweeps, platform matrix and driver suite for release checks.
 
 ## Continuous testing
+
+The background worker uses Python 3.10 or newer and the standard library. Building Marrow and using it as a library, server or shell require no Python installation.
 
 ```sh
 python scripts/watch.py start
