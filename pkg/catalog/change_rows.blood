@@ -1,0 +1,445 @@
+/// CREATE TYPE .. AS (..), what ALTER TYPE does to its attributes, and what goes by a type of rows when that changes.
+///
+/// Values that are stored already keep the attributes that they were written with, each with its place, so nothing has to be
+/// written again: whoever reads one puts it right with `types.Env.fitted`.
+namespace catalog
+
+fn Change.plan_create_composite(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, name: sql.Id<sql.From>, columns: sql.List<sql.Column>, x: Session) fails { store.Stop, expr.Error } {
+    let n = Name { at: 0, ..name_of(ast, name, x, false)? }
+    let (schema, home) = schema_for(mut c.reader, s, mut w, v, n, x)?
+    let .Some(schema_id) = home else { fail denied("schema", schema) }
+    c.must_make_in(s, mut w, v, schema_id, schema)?
+    c.lock(s, mut t, schema_id, .Together)?
+    c.hold_role(s, mut w, mut t, v, x, x.role)?
+    if c.stale { return }
+    let who = x.clone()
+    if !c.know_names(s, mut w, mut t, v, ast, x, mut who)? { return }
+    let taken: Vec<str> = [n.name.clone()]
+    let is_there = refused("42710", "type \"${n.name}\" already exists")
+    if c.is_table(s, mut w, v, schema_id, n.name)? { fail is_there }
+    let first = c.free_type_name(s, mut w, mut t, v, schema_id, n.name, mut taken)? ?? fail is_there
+    if c.stale { return }
+    let r = types.RowType { id: 0, table: 0, stamp: 0, schema: schema.clone(), name: n.name.clone(), shown: whole_name(schema, n.name), fields: [] }
+    let d = nothing_defined(ast, who, schema, n.name, false)
+    for i in 0..columns.len {
+        let column = ast.column(ast.item(columns, i))
+        let given = ast.text(column.name).to_owned()
+        if r.fields.any({ f => f.name == given }) { fail refused("42701", "column \"$given\" specified more than once") }
+        d.add_attribute(mut r, column, 0)?
+    }
+    for warning in d.warnings { c.notices.push(Notice { level: .Warning, code: "22023", message: warning.clone() }) }
+    r.array = c.pick_array_name(s, mut w, v, schema_id, n.name, 0, taken)?
+    check_row_type(r)?
+    let all = who.env.rows.clone()
+    all.push(r.clone())
+    find_levels(mut all, who.env.rows.len(), who.env.collation)?
+    c.must_use_attributes(s, mut w, v, x, [], r)?
+    r.id = c.row_type_id(s, mut w, mut t, v, c.id(s, 0)?)?
+    r.table = r.id
+    r.stamp = c.id(s, 1)?
+    r.made = r.stamp
+    c.tasks.append_move(move first)
+    for row in rows_of_composite(r, schema_id) { c.tasks.push(.Put(row.clone())) }
+    c.give(s, mut w, mut t, v, x, r.id, .Type, schema_id, x.role)?
+}
+
+/// Adds what is written as `a int` or `a text COLLATE "C"`. `since` is 0 if the type is only being made.
+priv fn Defining.add_attribute(mut d: Defining, mut r: types.RowType, asked: sql.Column, since: u32) fails { expr.Error } {
+    if r.places >= row.MAX_COLUMNS.to_u32() { fail refused("54011", "types can have at most ${row.MAX_COLUMNS} attributes, with those that were dropped") }
+    let t = expr.type_named(d.ast, asked.type_name, d.session.env)?
+    if !t.of.is_for_tables() { fail unsupported("attributes of type ${d.session.env.name_of(t.declared())}", d.ast.position(asked.at)) }
+    if t.warning is .Some(w) { d.warnings.push(w.clone()) }
+    let by = d.collation_of(t, asked.collation, d.ast.position(asked.collation_at))?
+    let collation: Option<types.Collation> = if by == d.session.env.collation { .None } else { .Some(by) }
+    r.fields.push(types.RowField { name: d.ast.text(asked.name).to_owned(), of: t.of, typmod: t.typmod, domain: t.domain, collation, place: r.places, since })
+    r.places += 1
+}
+
+/// Whoever uses a table with such a column reads all of it.
+priv fn check_row_type(t: types.RowType) fails { expr.Error } { if t.weight() > MOST_DEFINED { fail refused("54000", "the definition of type \"${t.name}\" takes more than ${MOST_DEFINED >> 20} MB") } }
+
+/// USAGE on the types that new attributes are of.
+priv fn Change.must_use_attributes(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session, old: [types.RowField], new: types.RowType) fails { store.Stop, expr.Error } {
+    if c.kin.is_super { return }
+    let ids: Vec<u32> = []
+    for f in new.fields { if own_in(expr.declared(f.of, f.domain)) is .Some(id) && !old.any({ y => y == f }) { ids.push(id) } }
+    c.must_use_all(s, mut w, v, x, ids, [])?
+}
+
+/// A number for a type of rows that no other has, starting with the place of `wanted`. All that it tries come from the
+/// counter, so places are given all the way round before one is given again.
+fn Change.row_type_id(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, wanted: u32) -> u32 fails { store.Stop, expr.Error } {
+    let object = wanted
+    for _ in 0..MOST_PLACES_TRIED {
+        let id = types.FIRST_PLACE + object % types.PLACES
+        if !has_owner(s, mut w, v, id)? {
+            // Someone may have it who has been at it since the counter came by here last.
+            let _ = s.lock_as_it_is(mut t, id, .Alone, .AsksLater)?
+            let now = store.View { at: s.snapshot(std.u64.MAX), txn: t.id }
+            let is_taken = try { has_owner(s, mut w, now, id)? } catch {
+                e: expr.Error => {
+                    s.let_go(now.at)
+                    fail e
+                }
+                stop: store.Stop => {
+                    s.let_go(now.at)
+                    fail stop
+                }
+            }
+            s.let_go(now.at)
+            if !is_taken { return id }
+        }
+        object = s.new_id()? ?? fail no_numbers()
+    }
+    fail hinted(refused("54000", "no number for a type of rows was free among $MOST_PLACES_TRIED"), "Try again: that looks at the next ones.")
+}
+
+/// Types take less than one number in two that the counter gives, so there's nearly always one among a few.
+priv const MOST_PLACES_TRIED: u64 = 1 << 16
+
+/// Whether a type with this number of a type of rows is there, or a table that has it without saying so.
+priv fn has_owner(s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> bool fails { store.Stop, expr.Error } {
+    if item_at(s, mut w, v, type_key(id))?.is_some() || item_at(s, mut w, v, rows_of_key(id))?.is_some() { return true }
+    let table = types.usual_owner(id) ?? return false
+    item_at(s, mut w, v, table_key(table))? is .Some(first) && row_number_in(first, table)? == id
+}
+
+/// The number that the type of a new table's rows gets.
+fn Change.new_row_number(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, table: u32) -> u32 fails { store.Stop, expr.Error } {
+    let usual = types.usual_row_type(table)
+    if usual == 0 { return c.row_type_id(s, mut w, mut t, v, table)? }
+    let _ = s.lock_as_it_is(mut t, usual, .Alone, .AsksLater)?
+    usual
+}
+
+// ---- ALTER TYPE ----
+
+/// ADD, DROP and ALTER ATTRIBUTE. Nobody reads or writes rows with such values meanwhile.
+fn Change.plan_alter_attributes(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, name: sql.Id<sql.From>, actions: sql.List<sql.Action>, x: Session) fails { store.Stop, expr.Error } {
+    let id = c.type_to_alter(s, mut w, v, ast, name, x, .Rows)?
+    c.must_own_type(s, mut w, v, x, id)?
+    c.lock(s, mut t, id, .Alone)?
+    if c.stale { return }
+    let who = x.clone()
+    if !c.know_names(s, mut w, mut t, v, ast, x, mut who)? { return }
+    let own = c.owned_type(s, mut w, v, id)?
+    let .Row(old) = own.of else { fail damaged("type $id isn't one of rows") }
+    let users = c.hold_users(s, mut w, mut t, v, id)?
+    if c.stale { return }
+    let new = old.clone()
+    let d = nothing_defined(ast, who, old.schema, old.name, false)
+    let gone: Vec<types.RowField> = []
+    let cascade = false
+    for i in 0..actions.len {
+        match ast.action(ast.item(actions, i)) {
+            .AddColumn { column, .. } => {
+                let asked = ast.column(column)
+                let given = ast.text(asked.name).to_owned()
+                if new.fields.any({ f => f.name == given }) { fail refused("42701", "column \"$given\" of relation \"${old.name}\" already exists") }
+                d.add_attribute(mut new, asked, c.id(s, 0)?)?
+            }
+            .DropColumn { name: named, if_exists, cascade: also } => {
+                let given = ast.text(named).to_owned()
+                let .Some(at) = new.fields.find_index({ f => f.name == given }) else {
+                    if !if_exists { fail no_column_of(old.name, given) }
+                    c.note("00000", "column \"$given\" of relation \"${old.name}\" does not exist, skipping", "")
+                    continue
+                }
+                if (try new.fields.remove(at)) is .Ok(f) { gone.push(f) }
+                cascade = cascade || also
+            }
+            .SetType { name: named, to, collation, collation_at, .. } => {
+                let given = ast.text(named).to_owned()
+                let at = new.fields.find_index({ f => f.name == given }) ?? fail no_column_of(old.name, given)
+                if c.column_with(s, mut w, v, users)? is .Some(column) { fail refused("0A000", "cannot alter type \"${old.name}\" because column \"$column\" uses it") }
+                if !users.is_nobody() { fail unsupported("another type for an attribute while a definition uses type \"${old.name}\"", 0) }
+                let made = types.RowType { places: 0, fields: [], ..new.clone() }
+                d.add_attribute(mut made, sql.Column { name: named, type_name: to, collation, collation_at, constraints: sql.List {}, at: ast.type_name(to).at }, new.fields[at].since)?
+                new.fields[at] = types.RowField { place: new.fields[at].place, before: new.fields[at].before.clone(), ..made.fields[0].clone() }
+            }
+            _ => fail damaged("something else that ALTER TYPE does")
+        }
+    }
+    for warning in d.warnings { c.notices.push(Notice { level: .Warning, code: "22023", message: warning.clone() }) }
+    if new.fields == old.fields && new.places == old.places { return }
+    check_row_type(new)?
+    c.must_use_attributes(s, mut w, v, x, old.fields, new)?
+    new.stamp = c.id(s, 1)?
+    c.check_members(s, mut w, v, users, new)?
+    if !gone.is_empty() {
+        let shown = c.type_named(s, mut w, v, x, id)?
+        let change = RowChange { what: "column ${sql.quoted(gone[0].name)} of composite type $shown", how: if cascade { .Cascades } else { .Drops } }
+        if !c.is_free_of(s, mut w, v, x, users, new, change)? { return }
+    }
+    let kept = c.reader.kept_items(s, mut w, v, comments_of(id))?
+    for f in gone { for i in kept { if i.key == comment_key(id, f.place + 1) { c.tasks.push(.Clear { key: i.key.clone() }) } } }
+    c.tasks.append_move(changes(rows_of_composite(old, own.schema_id), rows_of_composite(new, own.schema_id), false))
+}
+
+/// Definitions go by the names that attributes had when they were written, so those stay known.
+fn Change.rename_attribute(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, name: sql.Id<sql.From>, from: str, to: str, x: Session) fails { store.Stop, expr.Error } {
+    let id = c.type_to_alter(s, mut w, v, ast, name, x, .Rows)?
+    c.must_own_type(s, mut w, v, x, id)?
+    // Whoever writes a definition with it holds the type until that's committed.
+    c.lock(s, mut t, id, .Alone)?
+    if c.stale { return }
+    let own = c.owned_type(s, mut w, v, id)?
+    let .Row(old) = own.of else { fail damaged("type $id isn't one of rows") }
+    let at = old.fields.find_index({ f => f.name == from }) ?? fail refused("42703", "column \"$from\" does not exist")
+    if old.fields.any({ f => f.name == to }) { fail refused("42701", "column \"$to\" of relation \"${old.name}\" already exists") }
+    let new = old.clone()
+    new.stamp = c.id(s, 0)?
+    new.fields[at].before.push((from.clone(), new.stamp))
+    new.fields[at].name = to.clone()
+    let dates: Vec<u32> = []
+    let users = c.reader.users_of_type(s, mut w, v, id)?
+    for domain in users.domains { note_dates(written_in_domain(c.domain(s, mut w, v, domain)?), mut dates) }
+    for table in users.relations() { note_dates(c.user_table(s, mut w, v, table)?.expressions(), mut dates) }
+    new.fields[at].forget_names(dates)
+    check_row_type(new)?
+    c.tasks.append_move(changes(rows_of_composite(old, own.schema_id), rows_of_composite(new, own.schema_id), false))
+}
+
+// ---- who goes by it ----
+
+/// Finds all whose definitions go by a type, and keeps everybody else from them.
+fn Change.hold_users(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, id: u32) -> TypeUsers fails { store.Stop, expr.Error } {
+    let users = c.reader.users_of_type(s, mut w, v, id)?
+    let all = users.relations()
+    all.append_cloned(users.domains)
+    all.append_cloned(users.rows)
+    all.sort()
+    for one in all { c.lock(s, mut t, one, .Alone)? }
+    users
+}
+
+/// A column of a table whose values are of one of these types, or have such ones inside, as `t.c`.
+fn Change.column_with(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, users: TypeUsers) -> Option<str> fails { store.Stop, expr.Error } {
+    for id in users.tables {
+        let t = c.user_table(s, mut w, v, id)?
+        for column in t.columns { if !column.is_dropped && own_in(column.declared()) is .Some(of) && users.types.contains(of) { return .Some("${t.name}.${column.name}") } }
+    }
+    .None
+}
+
+/// The same for a type by its number.
+fn Change.column_of(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Option<str> fails { store.Stop, expr.Error } {
+    let users = c.reader.users_of_type(s, mut w, v, id)?
+    c.column_with(s, mut w, v, users)?
+}
+
+/// Refuses a type of rows that would have itself inside, or that makes those that use it too deep.
+fn Change.check_members(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, users: TypeUsers, new: types.RowType) fails { store.Stop, expr.Error } {
+    let env = types.Env.new(0, types.Zone.utc())
+    if c.reader.know_numbers(s, mut w, v, types_in_row(new), mut env)? is .Some(missing) { fail damaged("type $missing is missing") }
+    if env.row_type(new.id).is_some() { fail refused("42P16", "composite type ${new.name} cannot be made a member of itself") }
+    // Of those that only a domain's rule names, no value is inside another.
+    let above = users.types.filter { id => id != new.id }
+    if c.reader.know_numbers(s, mut w, v, above, mut env)? is .Some(missing) { fail damaged("type $missing is missing") }
+    env.put_rows(new)
+    find_levels(mut env.rows, 0, usual_in(s)?)?
+}
+
+/// What happens to a type of rows, for whoever is told that it can't.
+struct RowChange { what: str, how: RowLoss }
+
+@derive(Copy)
+enum RowLoss { Drops, Cascades, Changes }
+
+/// Whether all definitions still mean something when a type of rows is `new`: it fails if not. False if it has to be asked
+/// again with more memory.
+fn Change.is_free_of(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session, users: TypeUsers, new: types.RowType, change: RowChange) -> bool fails { store.Stop, expr.Error } {
+    for id in users.tables {
+        let t = c.user_table(s, mut w, v, id)?
+        // Rows stand in an index by the values of all of their fields.
+        if change.how is .Changes { break }
+        for (index, columns) in t.uses()?.indexes { if t.index(index) is .Some(i) && (t.are_of(columns, users.types) || t.indexes[i].names_any(users.types)) { fail change.in_use(c.called(s, mut w, v, x, .Index { table: id, index })?) } }
+        for r in t.rules { if r.index != 0 && t.are_of(r.columns, users.types) { fail change.in_use(c.called(s, mut w, v, x, .Rule { table: id, rule: r.id })?) } }
+    }
+    for id in users.relations() {
+        let t = c.user_table(s, mut w, v, id)?
+        for i in 0..t.row_types.len() { if t.row_types[i].id == new.id { t.row_types[i] = new.clone() } }
+        c.take_room(s)?
+        let got = try t.broken_part(c.most)
+        s.give_memory(c.most)
+        if got is .Err(e) && e.code == "53200" {
+            c.ask_for_more()
+            return false
+        }
+        if got? is .Some(part) { fail change.in_use(c.called(s, mut w, v, x, part)?) }
+        if t.query.is_none() { continue }
+        let got = c.is_view_same(s, mut w, v, x, t, new)?
+        if got is .Err(e) && e.code == "53200" {
+            c.ask_for_more()
+            return false
+        }
+        if !(got is .Ok(true)) { fail change.in_use(c.called(s, mut w, v, x, .View(id))?) }
+    }
+    for id in users.domains {
+        let d = c.domain(s, mut w, v, id)?
+        let env = types.Env.new(0, types.Zone.utc())
+        if c.reader.know_numbers(s, mut w, v, [id], mut env)? is .Some(missing) { fail damaged("type $missing is missing") }
+        env.collation = usual_in(s)?
+        env.put_rows(new)
+        if !is_whole_domain(d, env) { fail change.in_use(c.called(s, mut w, v, x, .Type(.Domain(id)))?) }
+    }
+    true
+}
+
+priv fn RowChange.in_use(c: RowChange, user: str) -> expr.Error {
+    match c.how {
+        .Drops => detailed(refused("2BP01", "cannot drop ${c.what} because other objects depend on it"), "$user depends on ${c.what}")
+        .Cascades => hinted(unsupported("dropping ${c.what} with all that uses it", 0), "Drop or change $user first.")
+        .Changes => hinted(unsupported("changing ${c.what} while a definition uses the type of its rows", 0), "Drop or change $user first.")
+    }
+}
+
+/// Whether a table or a view can become `new` for those who have its rows as values elsewhere: it fails if not. False if
+/// everything has to be looked up again. `is_rewritten` if rows that are there get other values.
+fn Change.suits_row_users(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, x: Session, old: Table, new: Table, is_rewritten: bool, cascade: bool) -> bool fails { store.Stop, expr.Error } {
+    if old.row_number == 0 { return true }
+    let (was, is_now) = (old.row_type(), new.row_type())
+    if was.fields == is_now.fields && !is_rewritten { return true }
+    let nobody = TypeUsers { types: [old.row_number] }
+    let users = if c.row_type_used(s, mut w, v, old.id)?.is_some() { c.hold_users(s, mut w, mut t, v, old.row_number)? } else { nobody }
+    if c.stale { return false }
+    if !types_in_row(is_now).is_empty() || !users.is_nobody() || !users.rows.is_empty() { c.check_members(s, mut w, v, users, is_now)? }
+    if is_rewritten && c.column_with(s, mut w, v, users)? is .Some(column) { fail refused("0A000", "cannot alter table \"${old.name}\" because column \"$column\" uses its row type") }
+    if was.fields == is_now.fields { return true }
+    let shown = c.shown(s, mut w, v, x, old.id, old.schema, old.name)?
+    let kind = if old.query.is_some() { "view" } else { "table" }
+    for f in was.fields {
+        if is_now.fields.any({ y => y.place == f.place }) { continue }
+        return c.is_free_of(s, mut w, v, x, users, is_now, RowChange { what: "column ${sql.quoted(f.name)} of $kind $shown", how: if cascade { .Cascades } else { .Drops } })?
+    }
+    c.is_free_of(s, mut w, v, x, users, is_now, RowChange { what: "$kind $shown", how: .Changes })?
+}
+
+/// Who uses a type and stays when all that's in `k` goes.
+priv fn Change.staying_users(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, id: u32, k: Cascade) -> TypeUsers fails { store.Stop, expr.Error } {
+    let users = c.reader.users_of_type(s, mut w, v, id)?
+    users.tables = users.tables.filter { t => !k.gone.contains(t) }
+    users.views = users.views.filter { t => !k.gone.contains(t) && !k.views.contains(t) }
+    users.domains = users.domains.filter { d => !k.kinds.contains(d) }
+    users
+}
+
+/// Whether a table can lose these columns for those who have its rows as values elsewhere. Definitions that need them can't
+/// go along yet.
+fn Change.lose_columns(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session, id: u32, places: [u32], k: Cascade) -> bool fails { store.Stop, expr.Error } {
+    if places.is_empty() || c.row_type_used(s, mut w, v, id)?.is_none() { return true }
+    let t = c.user_table(s, mut w, v, id)?
+    let new = t.row_type()
+    new.fields = new.fields.filter { f => !places.contains(f.place) }
+    let users = c.staying_users(s, mut w, v, t.row_number, k)?
+    let shown = c.shown(s, mut w, v, x, id, t.schema, t.name)?
+    c.is_free_of(s, mut w, v, x, users, new, RowChange { what: "columns of table $shown", how: .Cascades })?
+}
+
+/// Takes attributes from a type that goes on without them. Definitions that need them can't go along yet.
+fn Change.lose_attributes(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session, id: u32, places: [u32], k: Cascade) -> bool fails { store.Stop, expr.Error } {
+    let own = c.owned_type(s, mut w, v, id)?
+    let .Row(old) = own.of else { fail damaged("type $id isn't one of rows") }
+    let new = old.clone()
+    new.fields = old.fields.filter { f => !places.contains(f.place) }
+    new.stamp = s.new_id()? ?? fail no_numbers()
+    let users = c.staying_users(s, mut w, v, id, k)?
+    let shown = c.type_named(s, mut w, v, x, id)?
+    if !c.is_free_of(s, mut w, v, x, users, new, RowChange { what: "attributes of composite type $shown", how: .Cascades })? { return false }
+    for i in c.reader.kept_items(s, mut w, v, comments_of(id))? { for place in places { if i.key == comment_key(id, place + 1) { c.tasks.push(.Clear { key: i.key.clone() }) } } }
+    c.tasks.append_move(changes(rows_of_composite(old, own.schema_id), rows_of_composite(new, own.schema_id), false))
+    true
+}
+
+/// Whether one of these columns is of one of these types.
+priv fn Table.are_of(t: Table, columns: [u32], kinds: [u32]) -> bool { columns.any { i => own_in(t.columns[i].declared()) is .Some(of) && kinds.contains(of) } }
+
+/// The first of a table's expressions that nobody can make sense of any more, apart from those of its indexes.
+priv fn Table.broken_part(t: Table, most: u64) -> Option<Entity> fails { expr.Error } {
+    for i in 0..t.columns.len() {
+        let c = t.columns[i]
+        let (table, place) = (t.id, i.to_u32())
+        if c.default is .Some(w) {
+            let env = t.env_most(w.view(), most)?
+            if is_broken(try c.default_in(w.view(), env, false))? { return .Some(.Default { table, place }) }
+        }
+        if c.generated is .Some(w) {
+            let env = t.env_most(w.view(), most)?
+            if is_broken(try t.generated_in(i, w.view(), env, false))? { return .Some(.Column { table, place }) }
+        }
+    }
+    for r in t.rules {
+        let .Some(w) = r.condition else { continue }
+        let env = t.env_most(w, most)?
+        if is_broken(try t.check_in(w, env, false))? { return .Some(.Rule { table: t.id, rule: r.id }) }
+    }
+    for p in t.policies {
+        for w in p.conditions() {
+            let env = t.env_most(w, most)?
+            if is_broken(try t.policy_in(w, env, false))? { return .Some(.Policy { table: t.id, policy: p.id }) }
+        }
+    }
+    .None
+}
+
+priv fn Table.env_most(t: Table, w: types.Written, most: u64) -> types.Env fails { expr.Error } {
+    let env = t.env_of(w)?
+    env.most = most
+    env
+}
+
+priv fn is_broken(move got: Result<Checked, expr.Error>) -> bool fails { expr.Error } {
+    if got is .Err(e) && e.code == "53200" { fail e.clone() }
+    got.is_err()
+}
+
+/// Whether a view's query gives what it did, with another type of rows. Fails with what's wrong if it can't be read.
+priv fn Change.is_view_same(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session, t: Table, new: types.RowType) -> Result<bool, expr.Error> fails { store.Stop, expr.Error } {
+    let .Some(sources) = c.reader.sources_of(s, mut w, v, x, t, c.most)? else { return .Err(expr.out_of_memory()) }
+    let env = x.env.clone()
+    env.enums.clear()
+    env.domains.clear()
+    env.rows = [new.clone()]
+    know_types_of(mut env, t)
+    for one in sources.all { if one.table is .Ok(table) { know_types_of(mut env, table) } }
+    env.most = c.most
+    c.take_room(s)?
+    let got = try sources.columns_of(t, env)
+    s.give_memory(c.most)
+    let columns = match got { .Ok(all) => all.clone(), .Err(e) => return .Err(e.clone()) }
+    if columns.len() != t.columns.len() { return .Ok(false) }
+    for i in 0..columns.len() { if columns[i].of != t.columns[i].of || columns[i].domain != t.columns[i].domain { return .Ok(false) } }
+    .Ok(true)
+}
+
+/// The columns that a view's query gives.
+priv fn Sources.columns_of(mut x: Sources, t: Table, env: types.Env) -> Vec<expr.Column> fails { expr.Error } {
+    x.settle(env)?
+    let .Some(body) = t.query else { fail damaged("a view without a query") }
+    let ast = x.views[0].tree()
+    let own = body.view().env_in(ast, env)?
+    let named: Vec<expr.NamedTable> = []
+    for n in x.named() { if n.home == 1 { named.push(expr.NamedTable { home: 0, view: .None, ..n.clone() }) } }
+    let .Select { select } = ast.stmt(ast.statements[0].stmt) else { fail damaged("a view that isn't a query") }
+    bind_view(ast, select, named, x.views, own)?.columns
+}
+
+/// Whether a domain's default and rules can still be read.
+priv fn is_whole_domain(d: types.DomainType, env: types.Env) -> bool {
+    for r in d.rules { if r.condition is .Some(w) && (try rule_of(d, w, env)).is_err() { return false } }
+    d.default is .None || d.default is .Some(w) && (try default_of(d, w, env)).is_ok()
+}
+
+priv fn rule_of(d: types.DomainType, w: types.Written, env: types.Env) fails { expr.Error } {
+    let ast = expr.parse_written(w)?
+    let b = expr.Binder.new(ast, expr.Scope { tables: [expr.value_table(expr.value_column(env, d, d.id))] }, expr.Params.none(), expr.rule_env(w, ast, env)?)
+    let _ = b.condition(expr.expression_in(ast)?, .Check)?
+    let _ = (move b).finish()?
+}
+
+priv fn default_of(d: types.DomainType, w: types.Written, env: types.Env) fails { expr.Error } {
+    let ast = expr.parse_written(w)?
+    let b = expr.Binder.new(ast, expr.Scope {}, expr.Params.none(), expr.rule_env(w, ast, env)?)
+    let _ = b.assign(expr.expression_in(ast)?, expr.Column { name: d.name.clone(), of: d.base, typmod: d.typmod }, .Default)?
+    let _ = (move b).finish()?
+}

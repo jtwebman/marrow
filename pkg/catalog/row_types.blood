@@ -1,0 +1,173 @@
+/// Types of rows: those of CREATE TYPE .. AS (..), and those that every table and view has. See `docs/types.md`.
+///
+/// One that a statement made is an object with the type's own number, as enums and domains are. That of a table has a number
+/// too, which goes with the table: what stands for it in locks is the table.
+namespace catalog
+
+priv const ROWS: i16 = 2
+
+priv fn attribute_key(id: u32, place: u32) -> Vec<u8> {
+    let out = rows_of_type(id)
+    out.push(3)
+    out.push_u16_be((place + 1).to_u16())
+    out
+}
+
+/// Says which table has this type for its rows, if the number alone doesn't.
+priv fn rows_of_key(id: u32) -> Vec<u8> {
+    let out = rows_of_type(id)
+    out.push(4)
+    out
+}
+
+fn rows_of_row(id: u32, table: u32) -> Put { Put { key: rows_of_key(id), part: .RowsOf, values: [number(table)], is_new: true } }
+
+fn composite_row(t: types.RowType, schema: u32, is_new: bool) -> Put {
+    Put { key: type_key(t.id), part: .Type, values: [number(schema), text(t.name), number(t.stamp), .Int2(ROWS), text(t.array), number(t.made), .Int4(t.places.to_i32()), .Null], is_new }
+}
+
+fn attribute_row(id: u32, f: types.RowField, is_new: bool) -> Put {
+    let of = expr.declared(f.of, f.domain).oid()
+    let typmod = if f.domain == 0 { f.typmod } else { types.NO_TYPMOD }
+    let collation: str = if f.collation is .Some(c) { c.kept() } else { "" }
+    Put { key: attribute_key(id, f.place), part: .Attribute, values: [text(f.name), number(of), .Int4(typmod), text(collation), kept_names(f.before), if f.since == 0 { .Null } else { number(f.since) }], is_new }
+}
+
+/// Puts one together from its rows. Fields of domains still have the domain as their type.
+priv fn composite_from(rows: Vec<Item>, id: u32, schema: str, usual: types.Collation) -> types.RowType fails { expr.Error } requires rows.len() > 0 {
+    let first = rows[0]
+    let name = first.text(1)
+    let .Int4(places) = first.values[6] else { fail damaged("type $id has no attribute count") }
+    if places < 0 || places.to_u64() > row.MAX_COLUMNS { fail damaged("type $id has an invalid attribute count") }
+    let t = types.RowType { id, table: id, stamp: first.number(2)?, made: first.number(5)?, schema: schema.clone(), name, array: first.text(4), shown: whole_name(schema, name), fields: [], places: places.to_u32() }
+    for i in 1..rows.len() {
+        let x = rows[i]
+        if !(x.part is .Attribute) || x.key.len() != 8 { fail damaged("an attribute of type $id with a bad key") }
+        let place = std.bytes.load_u16_be(x.key, 6).to_u32()
+        if place == 0 || place > t.places { fail damaged("an attribute of type $id is out of place") }
+        t.fields.push(field_from(x, 0, place - 1, usual, 3, "type $id")?)
+        let last = t.fields.len() - 1
+        if x.values[4] is .Bytea(b) { t.fields[last].before = former_names(b)? }
+        if !(x.values[5] is .Null) { t.fields[last].since = x.number(5)? }
+    }
+    t
+}
+
+/// An attribute or a column: its name, type and modifier come first in both.
+priv fn field_from(x: Item, at: u64, place: u32, usual: types.Collation, collation: u64, owner: str) -> types.RowField fails { expr.Error } {
+    let of = types.Type.from_oid(x.number(at + 1)?) ?? fail damaged("a type of $owner is unknown")
+    let typmod = x.small(at + 2).to_i32()
+    let kept = x.text(collation)
+    let own: Option<types.Collation> = if kept.is_empty() { .None } else { .Some(types.kept_collation(kept) ?? fail damaged("a collation of $owner is unknown")) }
+    if !of.is_own() && !of.takes_typmod(typmod) { fail damaged("a type of $owner can't have the modifier $typmod") }
+    types.RowField { name: x.text(at), of, typmod, collation: if own is .Some(c) && c != usual { own } else { .None }, place }
+}
+
+/// The type of a table's rows as its columns say it is, without all else that a table has.
+fn Reader.rows_of_table(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Option<OwnType> fails { store.Stop, expr.Error } {
+    let table = r.table_of_rows(s, mut w, v, id)? ?? return .None
+    let .Some(first) = r.item(s, mut w, v, table_key(table))? else { return .None }
+    if row_number_in(first, table)? != id { return .None }
+    let schema_id = first.number(0)?
+    let schema = r.schema_name(s, mut w, v, schema_id)?
+    let name = first.text(1)
+    let t = types.RowType { id, table, stamp: first.number(2)?, schema, name, shown: whole_name(schema, name), fields: [] }
+    let usual = usual_in(s)?
+    let prefix = table_prefix(table)
+    prefix.push(1)
+    for x in r.kept_items(s, mut w, v, prefix)? {
+        if !x.flag(13) { t.fields.push(field_from(x, 0, t.places, usual, 4, "table $table")?) }
+        t.places += 1
+    }
+    .Some(OwnType { schema_id, of: .Row(t) })
+}
+
+/// The table that could have this type for its rows.
+fn Reader.table_of_rows(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Option<u32> fails { store.Stop, expr.Error } {
+    if r.item(s, mut w, v, rows_of_key(id))? is .Some(x) { return .Some(x.number(0)?) }
+    types.usual_owner(id)
+}
+
+/// The type of the rows of the table that has this row, or 0 if it has none: that's so if it's from a version that didn't give
+/// one, and has a high number.
+fn row_number_in(first: Item, table: u32) -> u32 fails { expr.Error } { if first.values[8] is .Null { types.usual_row_type(table) } else { first.number(8)? } }
+
+/// The table or view whose rows have this type, if it's not one of CREATE TYPE.
+fn Reader.owner_of_rows(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Option<u32> fails { store.Stop, expr.Error } {
+    if r.item(s, mut w, v, type_key(id))?.is_some() { .None } else { r.table_of_rows(s, mut w, v, id)? }
+}
+
+/// The same for a table that may have gone.
+fn Reader.row_number(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, table: u32) -> u32 fails { store.Stop, expr.Error } {
+    if r.item(s, mut w, v, table_key(table))? is .Some(first) { row_number_in(first, table)? } else { 0 }
+}
+
+/// Says what the fields are of whose type is a domain, once `domains` are known. Those from `first` on are new.
+fn resolve_rows(mut all: Vec<types.RowType>, first: u64, domains: [types.DomainType], usual: types.Collation) fails { expr.Error } {
+    if all.len() == first { return }
+    let env = types.Env.new(0, types.Zone.utc())
+    env.domains = domains.to_vec()
+    for i in first..all.len() {
+        for k in 0..all[i].fields.len() {
+            let f = all[i].fields[k].clone()
+            let is = expr.declared_as(f.of, f.typmod, env) catch { _ => fail damaged("a type of type ${all[i].id} is missing") }
+            all[i].fields[k].of = is.of
+            all[i].fields[k].typmod = is.typmod
+            all[i].fields[k].domain = is.domain
+        }
+    }
+    find_levels(mut all, first, usual)?
+}
+
+/// Says of those from `first` on what's true of all that's in them, once those before are known.
+fn find_levels(mut all: Vec<types.RowType>, first: u64, usual: types.Collation) fails { expr.Error } {
+    let places = Map.new<u32, u64>()
+    for i in 0..all.len() { places.insert(all[i].id, i) }
+    // Each pass gets at least one level further, and none is in itself.
+    for _ in 0..types.MOST_ROW_LEVELS + 1 {
+        let is_done = true
+        for i in first..all.len() {
+            let (levels, own, loose) = (1u32, false, false)
+            for f in all[i].fields {
+                if f.collation is .Some(c) && f.of.has_text() {
+                    own = own || !c.sorts_like(usual)
+                    loose = loose || !c.exact
+                }
+                let .Composite(inside) = f.of.element() ?? f.of else { continue }
+                let at = places.get_cloned(inside) ?? fail damaged("type $inside is missing")
+                levels = std.num.max(levels, all[at].levels + 1)
+                own = own || all[at].has_own_order
+                loose = loose || all[at].is_loose
+            }
+            if levels == all[i].levels && own == all[i].has_own_order && loose == all[i].is_loose { continue }
+            is_done = false
+            all[i].levels = levels
+            all[i].has_own_order = own
+            all[i].is_loose = loose
+        }
+        if is_done { return }
+    }
+    fail refused("54001", "rows can be at most ${types.MOST_ROW_LEVELS} levels deep in each other")
+}
+
+/// The numbers of the types that its fields have, never those of arrays.
+fn types_in_row(t: types.RowType) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for f in t.fields { add_types([expr.declared(f.of, f.domain).oid()], mut out) }
+    out
+}
+
+/// That a composite type needs these types, each with the first attribute that has it.
+fn composite_need_rows(t: types.RowType) -> Vec<Put> {
+    let out: Vec<Put> = []
+    for id in types_in_row(t) { out.push(need_row(id, t.id, 0, .Composite)) }
+    out
+}
+
+/// All rows of the catalog that one of CREATE TYPE has.
+fn rows_of_composite(t: types.RowType, schema: u32) -> Vec<Put> {
+    let out: Vec<Put> = [type_name_row(schema, t.name, t.id), type_name_row(schema, t.array, types.number_of_array(t.id)), composite_row(t, schema, true)]
+    for f in t.fields { out.push(attribute_row(t.id, f, true)) }
+    out.append_move(composite_need_rows(t))
+    out
+}

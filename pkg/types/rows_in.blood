@@ -1,0 +1,117 @@
+/// Rows of named types from text, `(1,"a b",)`, and from Postgres's binary form. Rules of domains are for whoever asked.
+namespace types
+
+priv struct RowReader { text: str, at: u64 }
+
+priv fn RowReader.malformed(r: RowReader, detail: str) -> Error { .Array { code: "22P02", message: "malformed record literal: \"${told(r.text)}\"", detail: detail.clone() } }
+
+priv fn RowReader.at_end(r: RowReader) -> bool { r.at >= r.text.len() }
+
+/// The byte that comes next, or 0 at the end.
+priv fn RowReader.next(r: RowReader) -> u8 {
+    let bytes: [u8] = r.text
+    if r.at < bytes.len() { bytes[r.at] } else { 0 }
+}
+
+priv fn RowReader.skip_space(mut r: RowReader) { while is_array_space(r.next()) { r.at += 1 } }
+
+/// A field up to the comma or parenthesis after it, or nothing for a null.
+priv fn RowReader.word(mut r: RowReader) -> Option<str> fails { Error } {
+    if r.next() is ',' | ')' { return .None }
+    let word: str = ""
+    let quoted = false
+    let from = r.at
+    while quoted || !(r.next() is ',' | ')') {
+        let b = r.next()
+        if r.at_end() { fail r.malformed("Unexpected end of input.") }
+        if !(b is '"' | '\\') {
+            r.at += 1
+            continue
+        }
+        word.push(r.text[from..r.at])
+        r.at += 1
+        from = r.at
+        if b == '\\' {
+            if r.at_end() { fail r.malformed("Unexpected end of input.") }
+            r.at += 1
+        } else if !quoted { quoted = true } else if r.next() == '"' { r.at += 1 } else { quoted = false }
+    }
+    word.push(r.text[from..r.at])
+    .Some(word)
+}
+
+fn Env.known_row(env: Env, id: u32) -> view RowType fails { Error } { env.row_type(id) ?? fail .Undefined { code: "XX000", message: "nothing is known about type $id here" } }
+
+priv fn parse_row(id: u32, text: str, env: Env) -> Value fails { Error } {
+    let t = env.known_row(id)?
+    let r = RowReader { text: text.clone(), at: 0 }
+    r.skip_space()
+    if r.next() != '(' { fail r.malformed("Missing left parenthesis.") }
+    r.at += 1
+    let values: Vec<Value> = Vec.with_capacity(t.fields.len())
+    let is_first = true
+    for i in 0..t.fields.len() {
+        // Whoever wrote it into a definition didn't know of this one.
+        if !t.fields[i].is_known(env.as_of) {
+            values.push(.Null)
+            continue
+        }
+        if !is_first {
+            if r.next() != ',' { fail r.malformed("Too few columns.") }
+            r.at += 1
+        }
+        is_first = false
+        let word = r.word()?
+        values.push(if word is .Some(s) { Value.parse(t.fields[i].of, s, t.fields[i].typmod, env)? } else { .Null })
+    }
+    if r.next() != ')' { fail r.malformed("Too many columns.") }
+    r.at += 1
+    r.skip_space()
+    if !r.at_end() { fail r.malformed("Junk after right parenthesis.") }
+    t.row(move values)
+}
+
+/// How many fields, and for each its type's number, its length and the binary form.
+priv fn row_from_binary(id: u32, bytes: [u8], env: Env) -> Value fails { Error } {
+    let t = env.known_row(id)?
+    let n = read_be(bytes, 0, 4)?.to_i32()
+    if n.to_i64() != t.fields.len().to_i64() { fail .Undefined { code: "42804", message: "wrong number of columns: $n, expected ${t.fields.len()}" } }
+    let at: u64 = 4
+    let values: Vec<Value> = Vec.with_capacity(t.fields.len())
+    for i in 0..t.fields.len() {
+        let of = t.fields[i].of
+        let wanted = if t.fields[i].domain != 0 { t.fields[i].domain } else { of.oid() }
+        let said = read_be(bytes, at, 4)?.to_u32()
+        if said != wanted {
+            fail .Undefined { code: "42804", message: "binary data has type $said (${name_of(said, env)}) instead of expected $wanted (${name_of(wanted, env)}) in record column ${i + 1}" }
+        }
+        let len = read_be(bytes, at + 4, 4)?.to_i32()
+        at += 8
+        if len == -1 {
+            values.push(.Null)
+            continue
+        }
+        if len < 0 || len.to_u64() > bytes.len() - at { fail bad_binary("insufficient data left in message") }
+        let end = at + len.to_u64()
+        values.push(Value.from_binary(of, bytes[at..end], t.fields[i].typmod, env) catch { Error.LongBinary => fail bad_binary("improper binary format in record column ${i + 1}"), e => fail e })
+        at = end
+    }
+    if at < bytes.len() { fail .LongBinary }
+    t.row(move values)
+}
+
+/// For reading a row from text or from binary, with all that's in it.
+priv fn row_reading_room(id: u32, bytes: [u8], binary: bool, env: Env) -> u64 {
+    // A field takes at least eight bytes, or one in text.
+    let fields = if binary { bytes.len() / 8 + 1 } else { 1 + count_of_byte(bytes, ',') + count_of_byte(bytes, '(') }
+    // Quotes in quotes double, so all levels together copy the text about twice. An element of an array has 12 bytes beside it.
+    let sum = 5 * bytes.len() + fields * (std.mem.size_of<Value>() + std.mem.size_of<Type>() + 36) + 200
+    if env.has_json(.Composite(id)) { sum += 2 * json_reading_room(.Jsonb, bytes) }
+    sum
+}
+
+/// Whether there's a document anywhere in values of the type.
+priv fn Env.has_json(env: Env, t: Type) -> bool {
+    let of = t.element() ?? t
+    of.is_json() || env.fields_of(of) is .Some(all) && all.any({ f => env.has_json(f.of) })
+}

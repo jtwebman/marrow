@@ -4,7 +4,7 @@ namespace marrow
 pub struct Definition {
     /// With its schema, quoted where that's needed.
     pub name: str
-    /// The statements that make the table.
+    /// The statements that make the table, and before it types and views that it needs and that need another table.
     pub make: str
     /// Gets its rows: for `copy_out`.
     pub unload: str
@@ -23,7 +23,7 @@ pub struct Definitions {
     pub schemas: str
     /// The statements that make the sequences, which go before all that takes numbers from them. None of them needs one of those types.
     pub sequences: str
-    /// The statements that make the types, which go before the tables.
+    /// The statements that make the types, which go before the tables. One that needs a table is in `make` of the next one.
     pub types: str
     pub tables: Vec<Definition>
     /// Once the rows are there: the constraints that need all of them, the statements that give the sequences their owners and
@@ -53,24 +53,46 @@ pub fn Connection.definitions(mut c: Connection) -> Definitions needs { std.sys.
         out.types.push(catalog.script_of_enum(e))
         let _ = made.insert(e.id)
     }
-    let (then, late): (str, str) = ("", "")
-    for d in x.domains {
-        let script = part("domain ${d.full_name()}", try d.domain_script(made, x.sequences))?
-        out.types.push(script.make)
-        then.push(script.then)
-        late.push(script.late)
-        for w in script.warnings { out.warnings.push(w.clone()) }
-        let _ = made.insert(d.id)
-    }
-    out.types.push(then)
-    let (schema, shared) = ("", std.BTreeSet.new<str>())
-    for t in x.tables {
-        if t.schema != schema {
-            schema = t.schema.clone()
-            shared = x.shared_names(schema)
+    let (late, next): (str, str) = ("", "")
+    let waiting: Vec<(str, Vec<u32>)> = []
+    let (shared, early) = (std.BTreeMap.new<str, std.BTreeSet<str>>(), std.BTreeSet.new<u64>())
+    let place_of = Vec.filled<u64>(x.tables.len(), 0)
+    for one in order_of(x) {
+        match one {
+            .Domain(i) => {
+                let d = x.domains[i]
+                let script = part("domain ${d.full_name()}", try d.domain_script(made, x.sequences))?
+                next.push(script.make)
+                if !script.then.is_empty() { waiting.push((script.then.clone(), script.needs.clone())) }
+                late.push(script.late)
+                for w in script.warnings { out.warnings.push(w.clone()) }
+                let _ = made.insert(d.id)
+            }
+            .Rows(i) => {
+                next.push(x.composites[i].script())
+                let _ = made.insert(x.composites[i].of.id)
+            }
+            .View(i) => {
+                next.push(view_script(x, i, mut out.warnings)?)
+                let _ = early.insert(i)
+                let _ = made.insert(x.views[i].table.row_number)
+            }
+            .Table(i) => {
+                let t = x.tables[i]
+                if out.tables.is_empty() {
+                    out.types.push(std.mem.replace(mut next, ""))
+                    waiting = with_ready(mut out.types, waiting, made)
+                }
+                if !shared.contains(t.schema) { shared.insert(t.schema.clone(), x.shared_names(t.schema)) }
+                let made_of = part("table ${t.full_name()}", try define(t, shared.get_cloned(t.schema) ?? std.BTreeSet.new<str>(), x.sequences))?
+                place_of[i] = out.tables.len()
+                out.tables.push(Definition { make: "${std.mem.replace(mut next, "")}${made_of.make}", ..made_of })
+                let _ = made.insert(t.row_number)
+            }
         }
-        out.tables.push(part("table ${t.full_name()}", try define(t, shared, x.sequences))?)
     }
+    if out.tables.is_empty() { out.types.push(next) } else { out.finish.push(next) }
+    for (script, _) in waiting { if out.tables.is_empty() { out.types.push(script) } else { out.finish.push(script) } }
     let places = std.BTreeMap.new<u32, u64>()
     for i in 0..x.tables.len() { places.insert(x.tables[i].id, i) }
     let named = std.BTreeMap.new<str, catalog.FoundSequence>()
@@ -86,19 +108,15 @@ pub fn Connection.definitions(mut c: Connection) -> Definitions needs { std.sys.
     for i in 0..x.tables.len() {
         let late = part("table ${x.tables[i].full_name()}", try x.tables[i].late_script(x.tables, x.sequences))?
         out.finish.push(late.sql)
-        for w in late.warnings { out.tables[i].warnings.push(w.clone()) }
+        for w in late.warnings { out.tables[place_of[i]].warnings.push(w.clone()) }
     }
     out.finish.push(late)
-    for y in x.views {
-        let made = part("view ${y.table.full_name()}", try y.script(x.sequences))?
-        out.finish.push(made.sql)
-        for w in made.warnings { out.warnings.push("view ${y.table.full_name()}: $w") }
-    }
+    for i in 0..x.views.len() { if !early.contains(i) { out.finish.push(view_script(x, i, mut out.warnings)?) } }
     let named_roles: std.BTreeSet<str> = std.BTreeSet.new<str>()
     for i in 0..x.tables.len() {
         let rules = part("table ${x.tables[i].full_name()}", try x.tables[i].policy_script(x.roles, x.sequences))?
         out.finish.push(rules.sql)
-        for w in rules.warnings { out.tables[i].warnings.push(w.clone()) }
+        for w in rules.warnings { out.tables[place_of[i]].warnings.push(w.clone()) }
         for p in x.tables[i].policies { for r in p.roles { if x.roles.get_cloned(r) is .Some(name) { let _ = named_roles.insert(name) } } }
     }
     out.finish.push(comments(x))
@@ -107,6 +125,20 @@ pub fn Connection.definitions(mut c: Connection) -> Definitions needs { std.sys.
     if (x.bonds ?? 0) > 0 { out.warnings.push("which users are members of others isn't in the dump, and neither are the users") }
     if (x.habits ?? 0) > 0 { out.warnings.push("settings kept with ALTER ROLE or ALTER DATABASE aren't in the dump") }
     out
+}
+
+priv fn view_script(x: catalog.Survey, i: u64, mut warnings: Vec<str>) -> str fails { expr.Error } {
+    let name = x.views[i].table.full_name()
+    let made = part("view $name", try x.views[i].script(x.sequences))?
+    for w in made.warnings { warnings.push("view $name: $w") }
+    made.sql
+}
+
+/// Adds those whose types are all made, and gives back the others.
+priv fn with_ready(mut out: str, waiting: [(str, Vec<u32>)], made: std.BTreeSet<u32>) -> Vec<(str, Vec<u32>)> {
+    let left: Vec<(str, Vec<u32>)> = []
+    for (script, needs) in waiting { if needs.all({ id => made.contains(id) }) { out.push(script) } else { left.push((script.clone(), needs.clone())) } }
+    left
 }
 
 /// The statements for one of them, or a mistake that says which one can't be written.
@@ -124,6 +156,14 @@ priv fn comments(x: catalog.Survey) -> str {
     for d in x.domains {
         x.remark(d.id, "domain ${d.full_name()}", mut out)
         for r in d.rules { x.remark(r.id, "constraint ${sql.quoted(r.name)} on domain ${d.full_name()}", mut out) }
+    }
+    for t in x.composites {
+        x.remark(t.of.id, "type ${t.full_name()}", mut out)
+        for r in x.comments.get_cloned(t.of.id) ?? [] {
+            for f in t.of.fields {
+                if f.place + 1 == r.column { out.push("comment on column ${t.full_name()}.${sql.quoted(f.name)} is ${sql.quoted_text(r.text)};\n") }
+            }
+        }
     }
     for t in x.tables {
         let name = t.full_name()

@@ -3,7 +3,7 @@
 namespace catalog
 
 /// `enums` and `domains` are all that it uses in turn, and itself.
-fn shape_of(d: types.DomainType, schema: u32, usual: types.Collation, move enums: Vec<types.EnumType>, move domains: Vec<types.DomainType>) -> Table {
+fn shape_of(d: types.DomainType, schema: u32, usual: types.Collation, move enums: Vec<types.EnumType>, move domains: Vec<types.DomainType>, move rows: Vec<types.RowType>) -> Table {
     let value = Column {
         name: "value", of: d.base, typmod: d.typmod, domain: if d.over.domain().is_some() { d.over.oid() } else { 0 }, not_null: d.rules.any({ r => r.condition.is_none() }), collation: d.collation.clone()
         default: if d.default is .Some(w) { .Some(Box.new(w.clone())) } else { .None }, default_id: d.default_id
@@ -12,17 +12,18 @@ fn shape_of(d: types.DomainType, schema: u32, usual: types.Collation, move enums
     for r in d.rules { out.rules.push(Rule { name: r.name.clone(), kind: if r.condition.is_some() { .Check } else { .NotNull }, columns: [0], condition: r.condition.clone(), id: r.id, valid: r.valid }) }
     out.enums = move enums
     out.domains = move domains
+    out.row_types = move rows
     out
 }
 
 /// Nothing if there's no domain with this number.
 fn Reader.shape_at(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Option<Table> fails { store.Stop, expr.Error } {
-    if id < types.FIRST_OWN || id % types.TYPE_STEP != types.DOMAIN_STEP { return .None }
+    if !(types.Type.from_oid(id) is .Some(.Domain(_))) { return .None }
     let .Some(own) = r.read_type(s, mut w, v, id)? else { return .None }
-    let (enums, domains): (Vec<types.EnumType>, Vec<types.DomainType>) = ([], [])
-    if r.learn_types(s, mut w, v, [id], mut enums, mut domains)? is .Some(missing) { fail damaged("type $missing is missing") }
+    let (enums, domains, rows): (Vec<types.EnumType>, Vec<types.DomainType>, Vec<types.RowType>) = ([], [], [])
+    if r.learn_types(s, mut w, v, [id], mut enums, mut domains, mut rows)? is .Some(missing) { fail damaged("type $missing is missing") }
     let d = domains[0].clone()
-    .Some(shape_of(d, own.schema_id, usual_in(s)?, enums, domains))
+    .Some(shape_of(d, own.schema_id, usual_in(s)?, enums, domains, rows))
 }
 
 /// The same, for the number of one of its constraints.
@@ -38,7 +39,8 @@ fn Reader.domain_spelling(mut r: Reader, s: store.Store, mut w: store.Worker, v:
 
 /// The statements that make domains again. A constraint or default can name a domain that's made later, or one that rows
 /// may break has to wait for them, so they come in three parts.
-pub struct DomainScript { pub make: str, pub then: str, pub late: str, pub warnings: Vec<str> }
+/// `needs` are the types that `then` names.
+pub struct DomainScript { pub make: str, pub then: str, pub needs: Vec<u32>, pub late: str, pub warnings: Vec<str> }
 
 /// `made` has the numbers of the types that are there before it.
 pub fn Table.domain_script(t: Table, made: std.BTreeSet<u32>, sequences: std.BTreeMap<u32, FoundSequence>) -> DomainScript fails { expr.Error } {
@@ -46,7 +48,7 @@ pub fn Table.domain_script(t: Table, made: std.BTreeSet<u32>, sequences: std.BTr
     let w = Writing { warnings: [], home: t.common_home()?, lines: [], names: names_in(sequences), owner: "domain ${t.full_name()}" }
     let c = t.columns[0]
     let full = t.full_name()
-    let out = DomainScript { make: "", then: "", late: "", warnings: [] }
+    let out = DomainScript { make: "", then: "", needs: [], late: "", warnings: [] }
     let line = "create domain $full as ${t.neutral(0).full_name_of(c.declared(), c.declared_typmod())}"
     let under = t.domains.find_index({ d => c.declared() == .Domain(d.id) })
     let usual = if under is .Some(i) { t.domains[i].collation.clone() } else { t.usual.clone() }
@@ -54,7 +56,10 @@ pub fn Table.domain_script(t: Table, made: std.BTreeSet<u32>, sequences: std.BTr
     if c.default is .Some(boxed) {
         let x = boxed.view()
         let words = w.expression(t, x, .Default(0), "default")?
-        if is_ready(x, made) && words.suits(t, w.home)? { line.push(" default ${words.text}") } else { out.then.push(at_home(words.home, "alter domain $full set default ${words.text};\n")) }
+        if is_ready(x, made) && words.suits(t, w.home)? { line.push(" default ${words.text}") } else {
+            out.then.push(at_home(words.home, "alter domain $full set default ${words.text};\n"))
+            add_types(x.types, mut out.needs)
+        }
     } else if under is .Some(i) && t.domains[i].default.is_some() { out.then.push("alter domain $full drop default;\n") }
     for i in 0..t.rules.len() {
         let r = t.rules[i]
@@ -65,7 +70,10 @@ pub fn Table.domain_script(t: Table, made: std.BTreeSet<u32>, sequences: std.BTr
         }
         let words = w.expression(t, x, .Check(i), "constraint \"${r.name}\"")?
         if !r.valid { out.late.push(at_home(words.home, "alter domain $full add$what check ${words.text} not valid;\n")) }
-        else if is_ready(x, made) && words.suits(t, w.home)? { line.push("$what check ${words.text}") } else { out.then.push(at_home(words.home, "alter domain $full add$what check ${words.text};\n")) }
+        else if is_ready(x, made) && words.suits(t, w.home)? { line.push("$what check ${words.text}") } else {
+            out.then.push(at_home(words.home, "alter domain $full add$what check ${words.text};\n"))
+            add_types(x.types, mut out.needs)
+        }
     }
     out.make = at_home(w.home, "$line;\n")
     out.warnings = w.warnings
@@ -76,4 +84,22 @@ priv fn is_ready(x: types.Written, made: std.BTreeSet<u32>) -> bool {
     let needs: Vec<u32> = []
     add_types(x.types, mut needs)
     needs.all { id => made.contains(id) }
+}
+
+/// The users' types that have to be there before the table or view is made. For a domain that's only the one it's over.
+pub fn Table.required_types(t: Table, is_domain: bool = false) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in t.columns {
+        if c.is_dropped { continue }
+        add_types([c.declared().oid()], mut out)
+        if is_domain { continue }
+        if c.default is .Some(x) { add_types(x.view().types, mut out) }
+        if c.generated is .Some(x) { add_types(x.view().types, mut out) }
+    }
+    if !is_domain { for r in t.rules { if r.condition is .Some(x) { add_types(x.types, mut out) } } }
+    if t.query is .Some(q) {
+        add_types(q.view().kinds, mut out)
+        add_types(q.view().query.types, mut out)
+    }
+    out
 }

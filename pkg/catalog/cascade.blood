@@ -26,7 +26,7 @@ priv fn names_type(w: types.Written, types: [u32]) -> bool { w.types.any { t => 
 
 priv fn Policy.names_any(p: Policy, types: [u32]) -> bool { p.conditions().any { w => names_type(w, types) } }
 
-priv fn Index.names_any(ix: Index, types: [u32]) -> bool {
+fn Index.names_any(ix: Index, types: [u32]) -> bool {
     if ix.condition is .Some(w) && names_type(w, types) { return true }
     for k in ix.keys { if k.of is .Expr(w) && names_type(w, types) { return true } }
     false
@@ -102,6 +102,8 @@ enum Entity {
     Index { table: u32, index: u32 }
     TypeRule { domain: u32, rule: u32 }
     Policy { table: u32, policy: u32 }
+    /// Of a composite type.
+    Attribute { row_type: u32, place: u32 }
 }
 
 /// All that types take with them.
@@ -114,6 +116,8 @@ struct Cascade {
     named: Vec<u32> = []
     /// By domain, the constraints that go from those that stay.
     rules: std.BTreeMap<u32, Vec<u32>>
+    /// By composite type, the places of the attributes that go from those that stay.
+    attributes: std.BTreeMap<u32, Vec<u32>> = std.BTreeMap.new<u32, Vec<u32>>()
     /// By table, for those that stay.
     losses: std.BTreeMap<u32, Loss>
     /// The views that go too, each after those that read it.
@@ -131,7 +135,7 @@ fn Cascade.loss(k: Cascade, table: u32) -> Loss { k.losses.get_cloned(table) ?? 
 /// A column has the same as its default, and only one of them can go. No table has the number 0.
 priv fn Entity.mark(x: Entity) -> u64 {
     match x {
-        .Column { table, place } | .Default { table, place } => (table.to_u64() << 32) + place.to_u64()
+        .Column { table, place } | .Default { table, place } | .Attribute { row_type: table, place } => (table.to_u64() << 32) + place.to_u64()
         .Rule { rule: id, .. } | .TypeRule { rule: id, .. } | .Policy { policy: id, .. } | .Index { index: id, .. } | .Schema(id) | .Table(id) | .View(id) | .Sequence(id) => id.to_u64()
         .Type(of) => of.oid().to_u64()
     }
@@ -146,6 +150,7 @@ fn Cascade.add(mut k: Cascade, x: Entity, on: Entity) { if k.seen.insert(x.mark(
 /// domain with a sequence that its default uses, and a column with its domain, so it looks until there's nothing more.
 /// What really will go is locked. `tables` are in `k.gone` too.
 fn Change.find_gone(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, tables: [u32], mut sequences: Vec<u32>, locks: bool, mut k: Cascade) fails { store.Stop, expr.Error } {
+    for table in tables { if c.row_type_used(s, mut w, v, table)? is .Some(id) && !k.kinds.contains(id) { k.kinds.push(id) } }
     loop {
         let (some, kinds) = (sequences.len(), k.kinds.len())
         for table in tables {
@@ -155,24 +160,26 @@ fn Change.find_gone(mut c: Change, s: store.Store, mut w: store.Worker, mut t: s
             for (id, column, need) in c.reader.needs(s, mut w, v, table)? { if need is .Owner && loss.columns.contains(column) && !sequences.contains(id) { sequences.push(id) } }
         }
         for id in sequences[some..].to_vec() { c.lock(s, mut t, id, .Alone)? }
-        c.find_domains(s, mut w, mut t, v, sequences, locks, mut k)?
+        c.find_types(s, mut w, mut t, v, sequences, locks, mut k)?
         if c.stale { return }
         c.find_losses(s, mut w, mut t, v, locks, mut k)?
         if c.stale || some == sequences.len() && kinds == k.kinds.len() { return }
     }
 }
 
-/// Finds the domains that can't be there without these types and sequences, and the constraints that others lose.
-priv fn Change.find_domains(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, sequences: [u32], locks: bool, mut k: Cascade) fails { store.Stop, expr.Error } {
+/// Finds the domains that can't be there without these types and sequences, and what other domains and composite types lose.
+priv fn Change.find_types(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, sequences: [u32], locks: bool, mut k: Cascade) fails { store.Stop, expr.Error } {
     for q in sequences { for (id, _, need) in c.reader.needs(s, mut w, v, q)? { if need is .Domain && !k.kinds.contains(id) { k.kinds.push(id) } } }
     let i: u64 = 0
-    let others: Vec<u32> = []
+    let (others, rows): (Vec<u32>, Vec<u32>) = ([], [])
     while i < k.kinds.len() {
         let of = k.kinds[i]
         i += 1
         for (id, _, need) in c.reader.needs(s, mut w, v, of)? {
-            if !(need is .Domain) || k.kinds.contains(id) { continue }
-            if leans_on(c.domain(s, mut w, v, id)?, [of, of + 1]) { k.kinds.push(id) } else if !others.contains(id) { others.push(id) }
+            if k.kinds.contains(id) { continue }
+            if need is .Composite && !rows.contains(id) { rows.push(id) }
+            if !(need is .Domain) { continue }
+            if leans_on(c.domain(s, mut w, v, id)?, numbers_of([of])) { k.kinds.push(id) } else if !others.contains(id) { others.push(id) }
         }
     }
     let gone = numbers_of(k.kinds)
@@ -183,9 +190,20 @@ priv fn Change.find_domains(mut c: Change, s: store.Store, mut w: store.Worker, 
         for r in c.domain(s, mut w, v, id)?.rules { if r.condition is .Some(x) && names_type(x, gone) { rules.push(r.id) } }
         k.rules.insert(id, rules)
     }
+    k.attributes.clear()
+    for id in rows {
+        if k.kinds.contains(id) { continue }
+        let places: Vec<u32> = []
+        for f in c.composite(s, mut w, v, id)?.fields { if gone.contains(expr.declared(f.of, f.domain).oid()) { places.push(f.place) } }
+        k.attributes.insert(id, places)
+    }
     if locks {
         for id in k.kinds { c.lock(s, mut t, id, .Alone)? }
         for (id, _) in k.rules.entries_cloned() { c.lock(s, mut t, id, .Alone)? }
+        for (id, _) in k.attributes.entries_cloned() {
+            c.lock(s, mut t, id, .Alone)?
+            let _ = c.hold_users(s, mut w, mut t, v, id)?
+        }
     }
 }
 
@@ -194,7 +212,7 @@ priv fn numbers_of(kinds: [u32]) -> Vec<u32> {
     let out: Vec<u32> = []
     for id in kinds {
         out.push(id)
-        out.push(id + 1)
+        out.push(types.number_of_array(id))
     }
     out
 }
@@ -204,6 +222,16 @@ priv fn leans_on(d: types.DomainType, numbers: [u32]) -> bool { numbers.contains
 
 fn Change.domain(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> types.DomainType fails { store.Stop, expr.Error } {
     if c.reader.own_type(s, mut w, v, id)? is .Some(own) && own.of is .Domain(d) { d.clone() } else { fail damaged("domain $id is missing") }
+}
+
+fn Change.composite(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> types.RowType fails { store.Stop, expr.Error } {
+    if c.reader.own_type(s, mut w, v, id)? is .Some(own) && own.of is .Row(r) { r.clone() } else { fail damaged("composite type $id is missing") }
+}
+
+/// The type of a table's rows, if there's anything else that has it.
+fn Change.row_type_used(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, table: u32) -> Option<u32> fails { store.Stop, expr.Error } {
+    let id = c.reader.row_number(s, mut w, v, table)?
+    if id == 0 || c.reader.needs(s, mut w, v, id)?.is_empty() { .None } else { .Some(id) }
 }
 
 /// Finds what each table loses, once they're locked if they really will.
@@ -218,6 +246,8 @@ priv fn Change.find_losses(mut c: Change, s: store.Store, mut w: store.Worker, m
     }
     tables.sort_by { a, b => a.cmp(b) }
     if locks { for id in tables { c.lock(s, mut t, id, .Alone)? } }
+    if c.stale { return }
+    if locks { for id in tables { if c.row_type_used(s, mut w, v, id)? is .Some(of) { let _ = c.hold_users(s, mut w, mut t, v, of)? } } }
     if c.stale { return }
     for id in tables { k.losses.insert(id, c.user_table(s, mut w, v, id)?.loss(all)?) }
 }
@@ -257,11 +287,14 @@ fn Change.follow_type(mut c: Change, s: store.Store, mut w: store.Worker, v: sto
 /// type's array after all others.
 priv fn Change.users_of(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, id: u32, k: Cascade) -> Vec<(Entity, Entity)> fails { store.Stop, expr.Error } {
     let out: Vec<(Entity, Entity)> = []
-    for number in [id, id + 1] {
+    for number in numbers_of([id]) {
         let of = types.Type.from_oid(number) ?? fail damaged("type $number is unknown")
         let next: Vec<(u32, Entity)> = []
         for (other, _, need) in c.reader.needs(s, mut w, v, id)? {
             if need is .Type | .View && k.losses.get_cloned(other).is_some() { c.user_table(s, mut w, v, other)?.push_users(of, k.loss(other), mut next) }
+            if need is .Composite && !k.kinds.contains(other) {
+                for f in c.composite(s, mut w, v, other)?.fields { if expr.declared(f.of, f.domain) == of { next.push((other, .Attribute { row_type: other, place: f.place })) } }
+            }
             if !(need is .Domain) { continue }
             let d = c.domain(s, mut w, v, other)?
             if leans_on(d, [number]) { next.push((d.id, .Type(.Domain(d.id)))) }
@@ -272,7 +305,7 @@ priv fn Change.users_of(mut c: Change, s: store.Store, mut w: store.Worker, v: s
         if number != id { continue }
         let readers = c.readers_of(s, mut w, v, id, .None)?
         readers.reverse()
-        for view in readers { if c.user_table(s, mut w, v, view)?.reads_any([id, id + 1]) { out.push((.View(view), .Type(of))) } }
+        for view in readers { if c.user_table(s, mut w, v, view)?.reads_any(numbers_of([id])) { out.push((.View(view), .Type(of))) } }
     }
     out
 }
@@ -355,6 +388,10 @@ fn Change.called(mut c: Change, s: store.Store, mut w: store.Worker, v: store.Vi
             "type ${c.type_named(s, mut w, v, x, id)?}${if of is .Array(_) { "[]" } else { "" }}"
         }
         .Column { table, place } => "column ${sql.quoted(c.user_table(s, mut w, v, table)?.columns[place].name)} of table ${c.table_called(s, mut w, v, x, table)?}"
+        .Attribute { row_type, place } => {
+            for f in c.composite(s, mut w, v, row_type)?.fields { if f.place == place { return "column ${sql.quoted(f.name)} of composite type ${c.type_named(s, mut w, v, x, row_type)?}" } }
+            fail damaged("an attribute of type $row_type is missing")
+        }
         .Default { table, place } => {
             let t = c.user_table(s, mut w, v, table)?
             "default value for column ${sql.quoted(t.columns[place].name)} of ${if t.query.is_some() { "view" } else { "table" }} ${c.table_called(s, mut w, v, x, table)?}"
@@ -390,7 +427,8 @@ fn Table.note_loss(t: Table, k: Cascade, mut leaving: Leaving) {
 }
 
 /// Plans what's left to do about the tables that lose something, after all that others do to them.
-fn Change.plan_losses(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, k: Cascade) fails { store.Stop, expr.Error } {
+fn Change.plan_losses(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, x: Session, k: Cascade) fails { store.Stop, expr.Error } {
+    for (id, loss) in k.losses.entries_cloned() { if !k.views.contains(id) && !c.lose_columns(s, mut w, v, x, id, loss.columns, k)? { return } }
     for (id, x) in k.losses.entries_cloned() {
         if k.views.contains(id) { continue }
         let t = c.user_table(s, mut w, v, id)?
@@ -409,5 +447,6 @@ fn Change.plan_losses(mut c: Change, s: store.Store, mut w: store.Worker, v: sto
         for rule in rules { c.forget_object(s, mut w, v, rule)? }
         c.put_domain(s, own.schema_id, old, mut new)?
     }
+    for (id, places) in k.attributes.entries_cloned() { if !c.lose_attributes(s, mut w, v, x, id, places, k)? { return } }
     for id in k.kinds { c.drop_type(s, mut w, v, id)? }
 }
