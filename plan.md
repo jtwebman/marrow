@@ -78,6 +78,7 @@ The user wants to hear of each of these when it's made, and can change any of th
 - **Nobody needs `VACUUM`,** it only gives back nearly empty pages, and `VACUUM FULL` is refused.
 - **One file is one database,** and other names are refused.
 - **Two rows with one key in a repeatable read** give `40001`, where Postgres shows both.
+- **A repeatable read never changes a table that isn't as its snapshot shows it** (2026-12-30): `40001`, however it came to hold the table. 0.2.0 only checked that where a statement took a table for the first time, so a table held by a cascade or a DDL command was written to by an old list of indexes, and rows were lost. Now taking the hold is the check (R57), and callers can't leave it out. Postgres goes on, because it always uses the newest definition with the old rows. Here one snapshot shows both.
 - **The library starts no threads.**
 - **`time with time zone` is left out for now.** Postgres's own manual advises against it, and hardly any app uses it. It's `0A000`, and so is `CURRENT_TIME`, which gives one; `LOCALTIME` works.
 - **How much disk is set aside** grows with the database, and belongs to the kind of storage. The user asked for a small start.
