@@ -55,6 +55,7 @@ priv fn Town.help(mut t: Town, f: Front, which: u64) -> bool needs { std.sys.Fs 
 
 priv fn Town.route(mut t: Town, f: Front) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if f.directory is .Some(r) {
+        r.states.with { mut c => c.directory.write_database(f.house, f, mut t.writer) }
         let _ = r.turn(f, mut t.selector, mut t.reader, mut t.flusher, .Some(std.sys.Clock.now()))
     }
 }
@@ -680,7 +681,7 @@ priv fn all_done(all: [Client]) -> bool {
     true
 }
 
-fn Town.end(mut t: Town, f: Front) needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.os.Libc, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+fn Town.end(mut t: Town, f: Front) needs { std.sys.Net, std.os.Libc, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     f.posts.stop()
     for i in 0..t.loops.len() { while t.loops[i].turn(f, f.posts, mut t.hosts[i], .Some(1000))? {} }
     hang_up(t.listener)
@@ -4215,6 +4216,101 @@ test "clients on a bad network get right answers in order, and nobody waits for 
 test "cancelled statements and clients that leave undo their work and nobody else's" (seed: u64) {
     provide { std.os.Libc, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } {
         with_town(seed, 100, .Random { odds: Odds { faults: std.sim.NetFaults { short_io: true, eagain_one_in: 5, reset_one_in: 200, max_jitter_ns: 20_000 }, cancels: true, leaves: true } })?
+    }
+}
+
+test "root SQL keeps the app and its shadow database open together" {
+    provide { std.os.Libc, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sim.Env.seed(42)
+        std.sys.Fs.make_dir_all("data")?
+        let how = How { path: "data", root: true, loops: 2, port: PORT, most_connections: 8, memory_mb: 96, reserve_mb: .Some(0) }
+        let helpers: Option<session.Helpers> = .None
+        let renewal: Option<Renewal> = .None
+        let f = how.start(mut helpers, mut renewal)?
+        errdefer f.close(.None)
+        let .Some(hands) = std.mem.take(mut helpers) else { f.close(.None); assert false; return }
+        let t = Town.new(f, hands)?
+        let admin = visitor(mut t, f, 0, ["user", "me", "database", "postgres"])?
+        assert t.answer(f, mut admin, "create database shop")?.tags == ["CREATE DATABASE"]
+        let a = visitor(mut t, f, 0, ["user", "me", "database", "shop"])?
+        assert a.welcomed
+        assert t.answer(f, mut a, "create table items (id int); insert into items values (11)")?.codes.is_empty()
+        assert t.answer(f, mut admin, "create database shop_shadow")?.tags == ["CREATE DATABASE"]
+        let b = visitor(mut t, f, 0, ["user", "me", "database", "shop_shadow"])?
+        assert b.welcomed
+        assert t.answer(f, mut b, "create table items (id int); insert into items values (22)")?.codes.is_empty()
+        assert t.answer(f, mut admin, "create database extra")?.codes == ["53300"]
+        assert t.answer(f, mut a, "select current_database(), id from items")?.rows == ["shop|11"]
+        assert t.answer(f, mut b, "select current_database(), id from items")?.rows == ["shop_shadow|22"]
+        hang_up(b.fd)
+        t.settle(f)?
+        assert t.answer(f, mut admin, "drop database shop_shadow")?.tags == ["DROP DATABASE"]
+        assert t.answer(f, mut a, "select id from items")?.rows == ["11"]
+        hang_up(a.fd)
+        hang_up(admin.fd)
+        t.settle(f)?
+        t.end(f)?
+        f.close(.Some(t.writer))
+    }
+}
+
+test "root SQL creates, selects and drops a database under the effective role" {
+    provide { std.os.Libc, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, faultdisk.Disk, std.sys.SimFs, std.sys.Stdio.Capture } {
+        std.sim.Env.seed(9)
+        std.sys.Fs.make_dir_all("data")?
+        let how = How { path: "data", root: true, loops: 2, port: PORT, most_connections: 8, memory_mb: 64, reserve_mb: .Some(0) }
+        let helpers: Option<session.Helpers> = .None
+        let renewal: Option<Renewal> = .None
+        let f = how.start(mut helpers, mut renewal)?
+        errdefer f.close(.None)
+        let .Some(hands) = std.mem.take(mut helpers) else { f.close(.None); assert false; return }
+        let t = Town.new(f, hands)?
+        let a = visitor(mut t, f, 0, ["user", "me", "database", "postgres"])?
+        assert a.welcomed
+        assert t.answer(f, mut a, "begin")?.codes.is_empty()
+        assert t.answer(f, mut a, "create database shop")?.codes == ["25001"]
+        assert t.answer(f, mut a, "rollback")?.codes.is_empty()
+        assert t.answer(f, mut a, "select 1; create database shop")?.codes == ["25001"]
+        assert t.answer(f, mut a, "create role maker createdb; create role guest")?.codes.is_empty()
+        assert t.answer(f, mut a, "set role guest")?.codes.is_empty()
+        assert t.answer(f, mut a, "create database shop")?.codes == ["42501"]
+        assert t.answer(f, mut a, "set role maker")?.codes.is_empty()
+        let made = t.answer(f, mut a, "create database Shop")?
+        std.test.assert_eq("create ${made.codes} ${made.tags}", made.tags == ["CREATE DATABASE"], true)
+        assert t.answer(f, mut a, "create database shop")?.codes == ["42P04"]
+        assert t.answer(f, mut a, "select pg_get_userbyid(datdba) from pg_database where datname='shop'")?.rows == ["maker"]
+        let b = visitor(mut t, f, 0, ["user", "maker", "database", "shop"])?
+        assert b.welcomed
+        assert t.answer(f, mut b, "select current_database()")?.rows == ["shop"]
+        assert t.answer(f, mut b, "create database other")?.codes == ["0A000"]
+        assert t.answer(f, mut a, "drop database shop")?.codes == ["55006"]
+        assert t.answer(f, mut a, "drop database shop with (force)")?.codes == ["55006"]
+        assert t.answer(f, mut b, "select current_database()")?.rows == ["shop"]
+        hang_up(b.fd)
+        t.settle(f)?
+        assert t.answer(f, mut a, "set role guest")?.codes.is_empty()
+        assert t.answer(f, mut a, "drop database shop")?.codes == ["42501"]
+        assert t.answer(f, mut a, "set role maker")?.codes.is_empty()
+        assert t.answer(f, mut a, "drop database shop with (force)")?.tags == ["DROP DATABASE"]
+        assert t.answer(f, mut a, "drop database shop")?.codes == ["3D000"]
+        assert t.answer(f, mut a, "drop database if exists shop")?.tags == ["DROP DATABASE"]
+        assert t.answer(f, mut a, "drop database postgres")?.codes == ["55006"]
+        let gone = visitor(mut t, f, 0, ["user", "maker", "database", "shop"])?
+        assert !gone.welcomed && gone.answers[0].codes == ["3D000"]
+        hang_up(gone.fd)
+        assert t.answer(f, mut a, "create database shop")?.tags == ["CREATE DATABASE"]
+        let path = std.path.join("data", "shop.db")
+        let data = std.sys.Fs.read(path)?
+        let wal = std.sys.Fs.read(store.log_path(path))?
+        faultdisk.Control.arm(.Error, 1, 1)
+        let dropped = t.answer(f, mut a, "drop database shop")?
+        faultdisk.Control.disarm()
+        assert dropped.codes == ["58030"]
+        assert std.sys.Fs.read(path)? == data && std.sys.Fs.read(store.log_path(path))? == wal
+        hang_up(a.fd)
+        t.settle(f)?
+        t.end(f)?
+        f.close(.Some(t.writer))
     }
 }
 

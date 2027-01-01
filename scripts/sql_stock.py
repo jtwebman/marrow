@@ -829,6 +829,12 @@ def statement(n):
     if kind == "CREATESCHEMASTMT" and not n["schemaElts"]:
         owner = ":owner " + role(n["authrole"]) if n["authrole"] else ""
         return group("create-schema", word(n["schemaname"]) if n["schemaname"] is not None else "", owner, flag(n["if_not_exists"], "if-not-exists"))
+    if kind == "CREATEDBSTMT" and not n["options"]:
+        return group("create-database", word(n["dbname"]))
+    if kind == "DROPDBSTMT":
+        options = n["options"] or []
+        if not options or len(options) == 1 and options[0]["defname"] == "force" and not options[0]["arg"]:
+            return group("drop-database", word(n["dbname"]), flag(n["missing_ok"], "if-exists"), ":force" if options else "")
     if kind == "CREATEROLESTMT":
         return group("create-" + ["role", "user", "group"][int(n["stmt_type"])], word(n["role"]), *role_options(n["options"]))
     if kind == "ALTERROLESTMT":
