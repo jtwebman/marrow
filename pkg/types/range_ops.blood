@@ -1,0 +1,143 @@
+/// SQL operations on ranges. An unbounded endpoint is represented by a null inside the range.
+namespace types
+
+@derive(Copy, Eq)
+pub enum RangeOp {
+    Make, Lower, Upper, Empty, LowerInc, UpperInc, LowerInf, UpperInf
+    ContainsItem, ItemIn, Contains, Contained, Overlap, Adjacent, Before, After, Overleft, Overright
+    Union, Intersect, Minus, Merge
+    Eq, Ne, Lt, Le, Gt, Ge, Compare
+}
+
+priv fn bound_flags(v: Value) -> u8 fails { Error } {
+    if v.is_null() { fail .Undefined { code: "22000", message: "range constructor flags argument must not be null" } }
+    if v is .Text(s) {
+        match s {
+            "[]" => return LOWER_IN | UPPER_IN
+            "[)" => return LOWER_IN
+            "(]" => return UPPER_IN
+            "()" => return 0
+            _ => {}
+        }
+    }
+    fail .Pattern { code: "42601", message: "invalid range bound flags", detail: "", hint: "Valid values are \"[]\", \"[)\", \"(]\", and \"()\"." }
+}
+
+pub fn range_call(op: RangeOp, of: Type, args: [Value], by: TextOrder) -> Value fails { Error } {
+    if op is .Make {
+        let .Range(id) = of else { fail .Damaged { of } }
+        let flags = if args.len() == 3 { bound_flags(args[2])? } else { LOWER_IN }
+        return .Range(Box.new(range_spec(id)?.make(args[0].clone(), args[1].clone(), flags, by)?))
+    }
+    let .Range(boxed) = args[if op is .ItemIn { 1 } else { 0 }] else { return .Null }
+    let x = boxed.view_of()
+    match op {
+        .Lower => x[0].lower.clone()
+        .Upper => x[0].upper.clone()
+        .Empty => .Bool(x[0].flags == EMPTY_RANGE)
+        .LowerInc => .Bool(x[0].flags & LOWER_IN != 0)
+        .UpperInc => .Bool(x[0].flags & UPPER_IN != 0)
+        .LowerInf => .Bool(x[0].flags & NO_LOWER != 0)
+        .UpperInf => .Bool(x[0].flags & NO_UPPER != 0)
+        .ContainsItem | .ItemIn => {
+            let item = if op is .ItemIn { 0u64 } else { 1 }
+            if args[item].is_null() { return .Null }
+            .Bool(x[0].contains_item(args[item], by)?)
+        }
+        _ => {
+            let .Range(y) = args[1] else { return .Null }
+            pair_of_ranges(op, x[0], y.view_of()[0], by)?
+        }
+    }
+}
+
+priv fn RangeValue.contains_item(x: RangeValue, v: Value, by: TextOrder) -> bool fails { Error } {
+    if x.flags == EMPTY_RANGE { return false }
+    let left = x.lower.compare(v, by)?
+    if left is .Some(.Greater) || left is .Some(.Equal) && x.flags & LOWER_IN == 0 { return false }
+    let right = x.upper.compare(v, by)?
+    !(right is .Some(.Less) || right is .Some(.Equal) && x.flags & UPPER_IN == 0)
+}
+
+/// Two nonempty ranges meet at a shared bound only when exactly one includes it.
+priv fn RangeValue.before(a: RangeValue, b: RangeValue, adjacent: bool, by: TextOrder) -> bool fails { Error } {
+    match a.upper.compare(b.lower, by)? {
+        .Some(.Less) => !adjacent
+        .Some(.Equal) => {
+            let l = a.flags & UPPER_IN != 0
+            let r = b.flags & LOWER_IN != 0
+            if adjacent { l != r } else { !l || !r }
+        }
+        _ => false
+    }
+}
+
+priv fn pair_of_ranges(op: RangeOp, a: RangeValue, b: RangeValue, by: TextOrder) -> Value fails { Error } {
+    if op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .Compare {
+        let order = a.compare(b, by)?
+        return match op {
+            .Eq => .Bool(order is .Equal)
+            .Ne => .Bool(!(order is .Equal))
+            .Lt => .Bool(order is .Less)
+            .Le => .Bool(!(order is .Greater))
+            .Gt => .Bool(order is .Greater)
+            .Ge => .Bool(!(order is .Less))
+            _ => .Int4(match order { .Less => -1, .Equal => 0, .Greater => 1 })
+        }
+    }
+    if a.flags == EMPTY_RANGE || b.flags == EMPTY_RANGE {
+        return match op {
+            .Contains => .Bool(b.flags == EMPTY_RANGE)
+            .Contained => .Bool(a.flags == EMPTY_RANGE)
+            .Union | .Merge => .Range(Box.new(if a.flags == EMPTY_RANGE { b.clone() } else { a.clone() }))
+            .Intersect => .Range(Box.new(range_spec(a.id)?.empty()))
+            .Minus => .Range(Box.new(a.clone()))
+            _ => .Bool(false)
+        }
+    }
+    match op {
+        .Before => return .Bool(a.before(b, false, by)?)
+        .After => return .Bool(b.before(a, false, by)?)
+        .Adjacent => return .Bool(a.before(b, true, by)? || b.before(a, true, by)?)
+        .Overlap => return .Bool(!a.before(b, false, by)? && !b.before(a, false, by)?)
+        _ => {}
+    }
+    let lo = a.compare_lower(b, by)?
+    let hi = a.compare_upper(b, by)?
+    match op {
+        .Contains => .Bool(!(lo is .Greater) && !(hi is .Less))
+        .Contained => .Bool(!(lo is .Less) && !(hi is .Greater))
+        .Overleft => .Bool(!(hi is .Greater))
+        .Overright => .Bool(!(lo is .Less))
+        _ => combine_ranges(op, a, b, lo, hi, by)?
+    }
+}
+
+/// For equal endpoints PostgreSQL keeps the first argument's scale in intersections and the second's in unions.
+priv fn combine_ranges(op: RangeOp, a: RangeValue, b: RangeValue, lo: std.Ordering, hi: std.Ordering, by: TextOrder) -> Value fails { Error } {
+    let t = range_spec(a.id)?
+    let apart = a.before(b, false, by)? || b.before(a, false, by)?
+    if op is .Minus {
+        if apart { return .Range(Box.new(a.clone())) }
+        if lo is .Less && hi is .Greater { fail .Undefined { code: "22000", message: "result of range difference would not be contiguous" } }
+        if lo is .Less {
+            let flags = a.flags & LOWER_IN | if b.flags & LOWER_IN == 0 { UPPER_IN } else { 0 }
+            return .Range(Box.new(t.make(a.lower.clone(), b.lower.clone(), flags, by)?))
+        }
+        if hi is .Greater {
+            let flags = a.flags & UPPER_IN | if b.flags & UPPER_IN == 0 { LOWER_IN } else { 0 }
+            return .Range(Box.new(t.make(b.upper.clone(), a.upper.clone(), flags, by)?))
+        }
+        return .Range(Box.new(t.empty()))
+    }
+    if op is .Intersect && apart { return .Range(Box.new(t.empty())) }
+    if op is .Union && apart && !a.before(b, true, by)? && !b.before(a, true, by)? {
+        fail .Undefined { code: "22000", message: "result of range union would not be contiguous" }
+    }
+    let first_lower = (lo is .Less) != (op is .Intersect)
+    let first_upper = (hi is .Greater) != (op is .Intersect)
+    let flags = (if first_lower { a.flags } else { b.flags }) & LOWER_IN | (if first_upper { a.flags } else { b.flags }) & UPPER_IN
+    let lower = if first_lower { a.lower.clone() } else { b.lower.clone() }
+    let upper = if first_upper { a.upper.clone() } else { b.upper.clone() }
+    .Range(Box.new(t.make(move lower, move upper, flags, by)?))
+}
