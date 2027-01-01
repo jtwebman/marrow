@@ -53,6 +53,67 @@ priv fn redo_sector(at: row.Past, txn: u64 = 10) -> Vec<u8> {
     old_of(txn, .None, [1], Vec.zeroed_u8(SECTOR - head), at)
 }
 
+test "named replay ignores history that appeared after the root scan" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let base = sidecar_base(TREE_PATH, 9, true)
+        let path = history_path(base, 1)
+        let r = Redone.new(base, 9, 4096, 16, true)
+        r.history = inspect_neighbours(TREE_PATH, .Active { database: 9 })?.replay
+        let at = row.Past { file: 1, offset: 0 }
+        let saved = Vec.filled<u8>(r.block, 7)
+        std.sys.Fs.write(path, saved)?
+        let old: Vec<u8> = []
+        assert (try r.fetch(at, mut old)) is .Err(.HistoryLost { .. })
+        let h = History.new(base, 9, HistoryHow { named: true, page_size: 4096, ..history_of(3, .Nothing) })
+        defer h.free()
+        assert (try h.take_over(1, replay_history_id(r, 1))) is .Err(.UnverifiedFile { .. })
+        let bytes = redo_sector(at)
+        r.push(10, at, .None, bytes)?
+        assert std.sys.Fs.read(path)? == saved
+        assert std.sys.Fs.read(redo_path(base, 1))? == bytes
+        assert r.pop(10, at)? == .Some(bytes)
+        r.close()
+        assert !std.sys.Fs.exists(redo_path(base, 1))?
+    }
+}
+
+test "named replay checks scanned history before reading, spilling or recycling" {
+    for change in ["copy", "link", "remove", "shorten"] {
+        provide { faultdisk.Disk, std.sys.SimFs } {
+            let base = sidecar_base(TREE_PATH, 9, true)
+            let path = history_path(base, 1)
+            let r = Redone.new(base, 9, 4096, 16, true)
+            defer r.close()
+            std.sys.Fs.write(path, Vec.zeroed_u8(r.block))?
+            r.history = inspect_neighbours(TREE_PATH, .Active { database: 9 })?.replay
+            let first = row.Past { file: 1, offset: 0 }
+            r.push(10, first, .None, redo_sector(first))?
+            assert r.held == 0 && r.own_files.is_empty()
+            if change == "copy" { replace_with_copy(path)? }
+            if change == "link" { let _ = std.sim.Disk.run(.Link { from: path.clone(), to: "kept" })? }
+            if change == "remove" { std.sys.Fs.remove(path)? }
+            if change == "shorten" {
+                let fd = std.sys.Fs.open(path, .ReadWrite)?
+                defer std.sys.close_quiet(move fd)
+                std.sys.Fs.truncate(fd, SECTOR)?
+            }
+            faultdisk.Control.trace(true)
+            if change != "shorten" {
+                let read = try r.pop(10, first)
+                let h = History.new(base, 9, HistoryHow { named: true, page_size: 4096, ..history_of(3, .Nothing) })
+                defer h.free()
+                let recycle = try h.take_over(1, replay_history_id(r, 1))
+                assert read.is_err() && recycle.is_err()
+                if change == "copy" { assert read is .Err(.InUse) && recycle is .Err(.InUse) }
+            }
+            let next = row.Past { file: 1, offset: SECTOR.to_u32() }
+            let spill = try r.push(11, next, .None, redo_sector(next, 11))
+            assert spill.is_err() && faultdisk.Control.ops().is_empty()
+            if change == "copy" || change == "shorten" { assert spill is .Err(.InUse) }
+        }
+    }
+}
+
 test "named replay leaves an occupied redo path alone on first spill" {
     for linked in [false, true] {
         provide { faultdisk.Disk, std.sys.SimFs } {
@@ -109,25 +170,62 @@ test "named replay checks its redo file on retry, read and cleanup" {
     }
 }
 
+/// More than replay can keep, less than one history block.
+priv fn unfinished_updates(means: Means) -> (Tree, u64) needs { std.sys.Fs, std.test.Asserts } fails { Error, Stop } {
+    let OpenStore { store: s, writer: pw } = create_store_with(TREE_PATH, NEW_FILE, means, 1)?
+    defer s.close()
+    let t = s.create_tree(7)?
+    let (w, x) = (Worker.new(s.page_size(), 4), Txn.new())
+    assert do_write(s, mut pw, mut w, mut x, t, 1, .Insert { body: number_body(11) })? is .Done
+    let _ = s.commit(mut w, mut x)?
+    for i in 0u64..28 {
+        let body = row_bytes(Cell { seed: 20 + i, len: 800, big: [] }, [])
+        assert do_write(s, mut pw, mut w, mut x, t, 1, .Update { body })? is .Done
+    }
+    s.flush()?
+    s.retire(mut w)
+    let at = x.last ?? fail .HistoryLimit
+    (t, at.file)
+}
+
+test "named replay survives a power cut while writing scanned history" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let (tree, file) = unfinished_updates(RESERVED_NAMED)?
+        let path = history_path(sidecar_base(TREE_PATH, NEW_FILE.database, true), file)
+        faultdisk.Control.power_off(3)
+        faultdisk.Control.save(1)
+        faultdisk.Control.trace(true)
+        // With no reserve on reopen, only replay can write this file.
+        let how = Means { named: false, ..BARE_NAMED }
+        let OpenStore { store: first, writer: _ } = open_store_with(TREE_PATH, how, 2)?
+        first.close()
+        let ops = faultdisk.Control.ops()
+        let write = 0u64
+        for i in 0..ops.len() {
+            if ops[i].path == path && ops[i].what is .Write { write = i + 1; break }
+        }
+        assert write > 0 && !std.sys.Fs.exists(path)?
+        assert faultdisk.Control.restore(1)
+        faultdisk.Control.arm(.CutAfter, write, 5)
+        let got = try {
+            let OpenStore { store: cut, writer: _ } = open_store_with(TREE_PATH, how, 2)?
+            cut.close()
+        }
+        assert got is .Err(.Io { .. })
+        faultdisk.Control.power_off(5)
+        let OpenStore { store: s, writer: pw } = open_store_with(TREE_PATH, BARE_NAMED, 3)?
+        defer s.close()
+        let v = View { at: s.snapshot(std.u64.MAX), txn: 0 }
+        defer s.let_go(v.at)
+        assert do_read_seen(s, mut pw, mut Worker.new(s.page_size(), 4), v, tree, 1)? == .Some(11)
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
 test "named replay survives failed redo cleanup and a power cut during spill" {
     provide { faultdisk.Disk, std.sys.SimFs } {
-        let (tree, path) = {
-            let OpenStore { store: s, writer: pw } = create_store_with(TREE_PATH, NEW_FILE, BARE_NAMED, 1)?
-            defer s.close()
-            let t = s.create_tree(7)?
-            let (w, x) = (Worker.new(s.page_size(), 4), Txn.new())
-            assert do_write(s, mut pw, mut w, mut x, t, 1, .Insert { body: number_body(11) })? is .Done
-            let _ = s.commit(mut w, mut x)?
-            // More than replay can keep, less than one history block.
-            for i in 0u64..28 {
-                let body = row_bytes(Cell { seed: 20 + i, len: 800, big: [] }, [])
-                assert do_write(s, mut pw, mut w, mut x, t, 1, .Update { body })? is .Done
-            }
-            s.flush()?
-            s.retire(mut w)
-            let .Some(at) = x.last else { assert false; return }
-            (t, redo_path(s.history.path, at.file))
-        }
+        let (tree, file) = unfinished_updates(BARE_NAMED)?
+        let path = redo_path(sidecar_base(TREE_PATH, NEW_FILE.database, true), file)
         faultdisk.Control.power_off(3)
         let saved: Vec<u8> = [7, 8, 9]
         std.sys.Fs.write(path, saved)?
