@@ -88,7 +88,8 @@ def main():
                        "datname name, datid oid, connections int8, oldest_xact_start timestamptz, "
                        "database_bytes int8, memory_used_bytes int8, memory_limit_bytes int8, "
                        "temp_used_bytes int8, temp_limit_bytes int8, wal_pending_bytes int8, "
-                       "wal_stuck bool, wal_stopped bool, history_stopped bool", []))
+                       "wal_stuck bool, wal_stopped bool, history_stopped bool, "
+                       "memory_fixed_bytes int8, memory_warning bool", []))
         out.append(f"priv const STOCK_TABLES: [StockTable; {len(tables)}] = [")
         for name, oid, columns, rows in tables:
             out.append(f"    StockTable {{ name: \"{name}\", id: {oid}, columns: {quoted(columns)}, rows: {'STOCK_' + name[3:].upper() if rows else quoted('')}, is_view: {'true' if name in VIEWS or name == 'marrow_health' else 'false'} }}")
