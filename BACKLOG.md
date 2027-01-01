@@ -166,8 +166,9 @@ Along with the full checks in `docs/building.md`, run the following once a relea
 ### S0-B Fix what we worked around in Blood
 - status: todo
 - deps: S0-C
-- note: how is in `AGENTS.md` under "Bugs in Blood". Every workaround we have goes, on the user's order (2026-12-27).
-- do: go through "Things that already bit us" and pick out what is a bug and not a design. First candidates: whole `f32`s from 2^24 up print more digits than needed, `blood check` accepts code that `blood test` refuses with `BorrowedDef`, an interpolated string inside `fail ..` is refused as `BorrowedReturn`, and indexing a big `const` array copies all of it. Known already: `s.clone()` of a `str` parameter counts as borrowed when the caller passes a view (anomalyco/blood#1610 and #9347, said to be fixed on their `dev`); when a release has it, `calls.owned` can go. `BorrowedReturn` in `fail ..` is their #518, with a fix waiting in #724; for `BorrowedDef` see #1342, #787 and #3566. The digits of `f32` are fixed.
+- Recheck the old `BorrowedDef` and `BorrowedReturn` examples against the current release. Distinguish language rules from compiler defects. See Blood issues #1342, #787, #3566 and #518.
+- The `f32` printing workaround was removed in `83f7b661`. The `calls.owned` helper was removed in `32bdd880`. Constant array indexing still needs our fix for #9609 on 0.0.30.
+- The option parser finishes reading a type before borrowing the syntax tree. Blood 0.0.30 deliberately rejects overlapping borrows of that kind (upstream `fd5c117b8`).
 - done when: each one has a small program that shows it on the newest release, and is either fixed and reported with the diff, with our workaround taken out, or struck off with the reason.
 
 ## Step 2: storage
@@ -673,7 +674,7 @@ Before step 5, because everything should work before we test connections and spe
 - Named recovery rechecks the exact data and WAL lengths before writing. A creation retry also checks the WAL length before publishing. Tests cover one-byte changes, a resized but valid empty WAL and committed rows after power loss.
 - Named drops stop if the data file or WAL changes length after inspection. Tests cover one-byte changes in either direction before sidecar cleanup and a retry after a power cut between WAL and data file removal.
 - Named databases now stop writes if the open WAL shrinks below its known length. This prevents a commit or reserve extension from hiding a missing batch. Power-cut tests cover a lost insert before commit and one-byte truncation after growth with and without reserves.
-- For the Blood fork, `e217e7e607ae` rejects `Shared.new<House>` for handing an open child to the loops. Even `linear struct One { value: u64 }` fails the `Shareable` bound.
+- Blood 0.0.30 deliberately makes unpinned linear handles portable but not shareable (`compiler/own/types_tests.blood`). A child `House` is linear. Handing it to the loops through `Shared.new<House>` would require `Shareable`.
 - EF Core matches PostgreSQL on 44 of 45 steps. The remaining step calls `EnsureDeleted()` and stops at `DROP DATABASE` with `0A000`.
 - Next, route child logins through the directory helper off the event loops and authenticate against the selected store. Bound filesystem directory scans and account for the disk space retained by idle stores. SQL database commands and a root-wide `pg_database` are still pending.
 - done when: cross-database isolation and recovery tests pass, and Prisma, EF Core, Django and Rails can create and remove test databases on one server.
