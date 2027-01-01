@@ -10,9 +10,31 @@ Finding one field must not need the rest of the document: a long value is spread
 
 `json`, `jsonb` and arrays of them work in columns, parameters, casts and `COPY`, with the operators `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|`, `?&`, `||`, `-` and `#-`, places in brackets such as `doc['tags'][0]`, and the functions that build, change and measure documents. `jsonb` can be compared, sorted and a primary key; `json` can't, as in Postgres. `jsonb_to_recordset` and its kin [give a document's records as rows](queries.md#functions-that-give-rows).
 
+To collect rows, use `json_agg`, `jsonb_agg`, `json_object_agg` or `jsonb_object_agg`. For a stable array order, put `ORDER BY` inside the aggregate.
+
+### Changing one part of a document
+
+Use brackets on a `jsonb` column in `INSERT` or `UPDATE`. The new value must be valid JSON. Use `to_jsonb` for a SQL value like a string or a number.
+
+```sql
+CREATE TABLE orders (id int PRIMARY KEY, details jsonb);
+INSERT INTO orders (id, details['items'][0]['name'])
+VALUES (1, '"Tea"');
+UPDATE orders
+SET details['items'][0]['quantity'] = to_jsonb(3),
+    details['paid'] = 'true'
+WHERE id = 1
+RETURNING details;
+-- {"paid": true, "items": [{"name": "Tea", "quantity": 3}]}
+```
+
+Missing objects and arrays are created along the path. For a column that's SQL `NULL`, `details[2]` starts an array and `details['2']` starts an object. Within a missing path, a numeric string also starts an array. Array indexes start at zero, and negative indexes count from the end. A write past the end pads the gap with JSON nulls and counts them against the memory budget.
+
+Assigning SQL `NULL` stores a JSON null. A null subscript is an error (22004). Traversing an existing scalar, including JSON null, fails the statement (22023). Other fields and array elements survive the change. The update writes the new document as a whole.
+
 A key for sorting holds the whole document in the order of Postgres: an empty array first, then `null`, text, numbers, `false`, `true`, arrays and objects by their size, then what's in them. Numbers that are equal but look different, such as 1 and 1.0, have the same key, and how they look is kept behind it.
 
-Not there yet: `json_agg` and its kin, `UPDATE .. SET doc['a'] = ..`, `jsonpath`, the syntax of the SQL standard (`JSON_VALUE`, `IS JSON`, `JSON_OBJECT('a': 1)`), an index for `@>`, and reading only a part of a long value.
+Marrow still lacks `jsonpath`, SQL standard syntax such as `JSON_VALUE`, `IS JSON` and `JSON_OBJECT('a': 1)`, an index for `@>`, and partial reads of long documents.
 
 ## The layout
 

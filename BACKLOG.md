@@ -555,9 +555,12 @@ Before step 5, because everything should work before we test connections and spe
 - done when: `scripts/types-diff.sh` and `scripts/expr-diff.sh` cover it and match stock.
 
 ### S6-10d The rest of JSON
-- status: todo
+- status: doing
 - deps: S6-10b, S6-2, S6-4
-- do: in this order: `json_agg`, `jsonb_agg` and the two that make objects, which ORMs use to load related rows in one query; the functions that give rows, in `FROM` and in the select list; `UPDATE .. SET doc['a'] = ..`; reading one field of a long value without reading the rest (`Finder` in `pkg/types/jsonb`); an index for `@>` and `?`; `jsonpath` with its functions and operators; the SQL standard's functions, `IS JSON` and `JSON_TABLE`. Use `Containment.step` where a query must be cancellable.
+- done: `json_agg`, `jsonb_agg`, `json_object_agg` and `jsonb_object_agg` collect rows. [JSON functions that give rows](docs/queries.md#functions-that-give-rows) work in `FROM` and the select list.
+- done: [Write through `jsonb` subscripts](docs/json.md#changing-one-part-of-a-document) in `INSERT` and `UPDATE`. A missing path can create objects and arrays. Gaps in arrays count against the memory budget. The stored layout is unchanged.
+- checked: 628 writes matched PostgreSQL 19 on values, errors and stored rows, also after restart. Four psycopg clients made 48 prepared changes to different keys of one document. A 2,000-row update followed by ordered `jsonb_agg` gave 200 groups, and rollback to a savepoint restored the original counts.
+- left: reading one field of a long value without reading the rest (`Finder` in `pkg/types/jsonb`); an index for `@>` and `?`; `jsonpath` with its functions and operators; the SQL standard's functions, `IS JSON` and `JSON_TABLE`. Use `Containment.step` where a query must be cancellable.
 - done when: each gives the same as stock for random documents, and reading one field of a 10 MB document reads only the pages it needs.
 
 ### S6-13f The rest about roles

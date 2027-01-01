@@ -137,6 +137,9 @@ RUNS = ["execute p%d" % i for i in range(7)]
 CURSORS = ["begin", "declare c1 cursor for select b from t1 order by a", "fetch 1 from c1"]
 
 LIMITED = [
+    PLAIN + ["create table docs (k text, d jsonb)", "insert into docs values ('x','{}')", "grant update (d) on docs to ann",
+             "set role ann", "update docs set d['n']='2'", "update docs set d[k]='3'", "update docs set d['n']='4' returning d",
+             "reset role", "grant select (k) on docs to ann", "set role ann", "update docs set d[k]='5'", "reset role", "select d from docs"],
     SAFE + AS + READS + OVER,
     SAFE + AS + WRITES + OVER,
     SAFE + AS + WAYS + OVER,

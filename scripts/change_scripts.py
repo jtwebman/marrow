@@ -184,7 +184,20 @@ UNIONS = [
      "execute p3(72, 73)", "select * from u order by x"],
 ]
 
-CHOSEN = UNIONS + UPDATES + WITHS + PARTS + DELETES + ENDS + OWN + COUNTED + RULES
+DOCUMENTS = [
+    ["create table docs (id int primary key, d jsonb default '{}')",
+     "insert into docs(id, d['items'][1]['n']) values (1, '1') returning d",
+     "insert into docs(id, d[2]) values (2, 'false') returning d",
+     "insert into docs(id, d['2']) values (3, 'false') returning d",
+     "update docs set d['items'][-1]['n']='7', d['other']=null where id=1 returning d",
+     "update docs set d[2]='true' where id=2 returning d",
+     "update docs set d[2]='true' where id=3 returning d",
+     "update docs set d[1]['k']='5' where id=2",
+     "update docs set d[null]='1' where id=1",
+     "select * from docs order by id"]
+]
+
+CHOSEN = UNIONS + UPDATES + WITHS + PARTS + DELETES + ENDS + OWN + COUNTED + RULES + DOCUMENTS
 
 VALUES = ["max(b)", "min(a)", "count(*)", "sum(b)", "max(d)", "count(b)"]
 
