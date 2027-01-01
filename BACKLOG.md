@@ -26,6 +26,7 @@ What decides the order (the user, 2026-12-27): why does anyone have a database, 
 Use `python scripts/watch.py status` to see the running batch and any failure reports. Each incident needs a replay or a small reproducer. Fix confirmed correctness failures first. See [the workflow](docs/building.md#continuous-testing).
 
 - Fixed seed 873102557. Scalar `json_populate_record` and `jsonb_populate_record` return one typed composite, including beside a set-returning function. The PostgreSQL 19 replay had no differing scripts in 235 statements.
+- Fixed seed 667592362. `pg_get_expr` preserves whole-row and explicit `ROW` null tests in policies. The PostgreSQL 19 replay matched in 364 statements.
 
 PostgreSQL 19 comparisons on 2026-12-31 reproduced two timing differences. Both have focused tests in `apps/sql_diff` and remain visible to the worker.
 - Seed 528839456 inserts a self-reference while a separate unique key on the parent changes. PostgreSQL waits. Marrow lets the insert proceed when the referenced primary key stays put. `foreign_wait_tests.blood` covers commit and rollback when the referenced key moves too.
