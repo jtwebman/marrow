@@ -46,7 +46,7 @@ def prepare(root):
     # Verify the flushed map before publishing the header so even an injected read error can abort safely.
     insert(store, "    w.finish_checkpoint(s.pager, header)?\n",
            "    check_slots(s.pager, w, true)?\n")
-    insert(store, "    // Writing the pages and both headers can take time.",
+    insert(store, "    s.check_checkpoint_files()?\n    s.wal.release(from)\n",
            "    assert w.map_changes.len() == 0 && notes_hold(s.pager, w)\n")
     insert(root / STORE / "recover.blood", "    OpenStore { store: move s, writer }\n",
            "    check_slots(s.pager, writer, false)?\n", count=2)
@@ -74,17 +74,19 @@ def run(exe, root, chosen, seed):
     targets = sorted({path for path, _ in chosen})
     check = ["pkg/store/store.blood", "pkg/store/recover.blood", "pkg/store/slot_checks.blood", *targets]
     for action in ("check", "lint"):
+        print(f"blood {action}", flush=True)
         result = subprocess.run([exe, "--no-color", "--frozen", action, *check], cwd=root,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
         if result.returncode or "superseded" in result.stdout.lower():
             sys.exit(result.stdout or f"blood {action} failed")
-        for line in result.stdout.splitlines():
-            if "advice lint[" not in line:
-                print(line, flush=True)
+        print(result.stdout, end="", flush=True)
+    # Tests that try every crash position take much longer with the extra I/O.
     args = [exe, "--no-color", "--frozen", "test", *targets, "--exact", "--seed", str(seed)]
     for _, name in chosen:
         args.extend(["-k", name])
-    result = subprocess.run(args, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    env = os.environ.copy()
+    env.setdefault("BLOOD_TEST_TIMEOUT_MS", "400000")
+    result = subprocess.run(args, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, encoding="utf-8", errors="replace")
     print(result.stdout, end="", flush=True)
     if not passed(result.returncode, result.stdout) or int(COUNTS.search(result.stdout)[1]) != len(chosen):
@@ -99,8 +101,9 @@ def main():
     parser.add_argument("--list", action="store_true", help="list the selected tests without compiling")
     args = parser.parse_args()
     groups = list(selections(ROOT, dict.fromkeys(args.package or PACKAGES), args.k))
-    if not groups:
-        parser.error("no matching seeded tests")
+    for word in args.k or ():
+        if not word.strip() or not any(word in name for _, chosen in groups for _, name in chosen):
+            parser.error(f"no matching seeded tests for {word!r}")
     if args.list:
         for _, chosen in groups:
             for path, name in chosen:
@@ -111,7 +114,7 @@ def main():
         root = Path(temp)
         prepare(root)
         for package, chosen in groups:
-            print(f"Checking slots in {package} with seed {args.seed} ({len(chosen)} tests)", flush=True)
+            print(f"Checking slots in {package} with seed {args.seed} (selected {len(chosen)})", flush=True)
             run(exe, root, chosen, args.seed)
 
 
