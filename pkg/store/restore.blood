@@ -111,16 +111,20 @@ priv fn check_lists(move o: Opened, k: Checked) -> FoundBackup needs { std.sys.F
 /// in place. A crash anywhere before that leaves the backup as it was.
 pub fn FoundBackup.unpack(move b: FoundBackup, path: str, named: bool = false) needs { std.sys.Fs } fails { Error } {
     defer b.close()
-    let log = b.check_destination(path, named)?
+    let (log, history) = b.check_destination(path, named)?
     let name = root_name(path, named)?
     let base = sidecar_base(path, b.file.database, named)
     let id = if log.ready { log.id } else { b.unpack_log(path, base, named, log.id)? }
-    unpack_history(b.file.fd, base, b.pieces, b.end.pieces_at(), history_block(b.end.header.page_size))?
+    b.unpack_history(base, named, mut history)?
     sync_folder_of(path)?
     // Until now the backup itself may have been only in memory.
     io("flush the backup", try std.sys.Fs.sync(b.file.fd, .Stable))?
-    // Replacing either name while we unpacked history must leave the backup intact.
+    // Every file needed for recovery must still be in place before publishing.
     if named {
+        for file in history.keys_view() {
+            let found = history.lookup(file) ?? fail .InUse
+            check_identity(.Some(found.id), history_path(base, file), true, .Some(found.len))?
+        }
         check_entry(b.file.fd, path, true)?
         check_identity(id, log_path(path), true)?
     }
@@ -246,14 +250,14 @@ priv fn FoundBackup.check_history_links(b: FoundBackup, path: str) needs { std.s
 
 /// Check both at inspection and immediately before the first write. The
 /// database lock protects Marrow writers, including delayed restore attempts.
-priv fn FoundBackup.check_destination(b: FoundBackup, path: str, named: bool) -> RestoreLog needs { std.sys.Fs } fails { Error } {
+priv fn FoundBackup.check_destination(b: FoundBackup, path: str, named: bool) -> (RestoreLog, Map<u64, ReplayFile>) needs { std.sys.Fs } fails { Error } {
     check_entry(b.file.fd, path, named)?
     let wal = log_path(path)
     if !named {
         b.check_history_links(path)?
         let present = holds_data(wal)?
         if present { let _ = checked_log(wal, b.pieces, false)? }
-        return RestoreLog { ready: present }
+        return (RestoreLog { ready: present }, Map.new<u64, ReplayFile>())
     }
     let base = sidecar_base(path, b.file.database, true)
     let sidecars = inspect_neighbours(path, .Restoring { database: b.file.database })?
@@ -266,12 +270,13 @@ priv fn FoundBackup.check_destination(b: FoundBackup, path: str, named: bool) ->
         if present { fail .UnverifiedFile { path: staged } }
         log.id = checked_log(staged, b.pieces, true)?
     }
-    b.check_old_blocks(base, mut sidecars.history)?
-    log
+    b.check_old_blocks(base, sidecars.history)?
+    (log, sidecars.history)
 }
 
-priv fn FoundBackup.check_old_blocks(b: FoundBackup, base: str, mut files: Vec<u64>) needs { std.sys.Fs } fails { Error } {
+priv fn FoundBackup.check_old_blocks(b: FoundBackup, base: str, history: Map<u64, ReplayFile>) needs { std.sys.Fs } fails { Error } {
     // Old blocks in a backup are sorted by file and offset. Walk both lists once.
+    let files = history.keys_view().to_vec()
     files.sort()
     let size = history_block(b.end.header.page_size)
     let next: u64 = 0
@@ -281,17 +286,19 @@ priv fn FoundBackup.check_old_blocks(b: FoundBackup, base: str, mut files: Vec<u
             next += 1
         }
         let old = history_path(base, file)
-        if !is_history_of(old, file, size, b.pieces[next..])? { fail .UnverifiedFile { path: old } }
+        let found = history.lookup(file) ?? fail .InUse
+        if !is_history_of(old, found, file, size, b.pieces[next..])? { fail .UnverifiedFile { path: old } }
     }
 }
 
 /// A previous restore may have stopped after any whole block. Check the gaps
 /// that write_block filled with zeros too. No other bytes may be discarded.
-priv fn is_history_of(path: str, file: u64, size: u64, pieces: [Piece]) -> bool needs { std.sys.Fs } fails { Error } {
-    let fd = io("open old rows", try std.sys.Fs.open(path, .ReadNonBlockNoFollow))?
+priv fn is_history_of(path: str, found: ReplayFile, file: u64, size: u64, pieces: [Piece]) -> bool needs { std.sys.Fs } fails { Error } {
+    let id: Option<std.sys.FileId> = .Some(found.id)
+    let fd = open_named_old(path, .Read, mut id)?
     defer std.sys.close_quiet(move fd)
-    check_entry(fd, path)?
     let len = io("measure old rows", try std.sys.Fs.size(fd))?
+    if len != found.len { fail .InUse }
     let end: u64 = 0
     for p in pieces {
         let .Some(block) = p.block else { break }
@@ -312,15 +319,29 @@ priv fn is_history_of(path: str, file: u64, size: u64, pieces: [Piece]) -> bool 
     false
 }
 
-priv fn unpack_history(fd: std.os.Fd, path: str, pieces: Vec<Piece>, from: u64, size: u64) needs { std.sys.Fs } fails { Error } {
-    let at = from
+priv fn FoundBackup.unpack_history(b: FoundBackup, base: str, named: bool, mut history: Map<u64, ReplayFile>) needs { std.sys.Fs } fails { Error } {
+    let at = b.end.pieces_at()
+    let size = history_block(b.end.header.page_size)
     let file: u64 = 0
-    for p in pieces {
+    for p in b.pieces {
         if p.block is .Some(block) {
-            let here = place_in(block, 0, size).file
-            write_block(path, block, size, here != file, read_piece(fd, at, p)?)?
-            file = here
+            let here = place_in(block, 0, size)
+            let bytes = read_piece(b.file.fd, at, p)?
+            if named { restore_named_block(base, here, size, bytes, mut history)? }
+            else { write_block(base, block, size, here.file != file, bytes)? }
+            file = here.file
         }
         at += p.len
     }
+}
+
+/// A verified prefix may still need its first successful flush. Rewrite it
+/// without truncating it, and remember each extension for the next block.
+priv fn restore_named_block(base: str, at: row.Past, size: u64, bytes: [u8], mut history: Map<u64, ReplayFile>) needs { std.sys.Fs } fails { Error } {
+    let path = history_path(base, at.file)
+    let (id, expected): (Option<std.sys.FileId>, u64) = if history.lookup(at.file) is .Some(f) { (.Some(f.id), f.len) } else { (.None, 0) }
+    let fd = open_named_old(path, .ReadWriteCreate, mut id)?
+    defer std.sys.close_quiet(move fd)
+    let len = write_block_at(fd, at.offset.to_u64(), size, bytes, .Some(expected))?
+    history.insert(at.file, ReplayFile { id: id ?? fail .InUse, len })
 }
