@@ -7,6 +7,18 @@ CHOSEN = [
      "select '[1,4]'::int4range - '[2,3]'::int4range", "select '(1,2)'::numrange + '(2,3)'::numrange"],
     ["select encode(array_send(array[int4range(1,2),null,'empty'::int4range]),'hex')",
      "select encode(array_send('[0:1]={\"[1.00,2.5]\",\"(,)\"}'::numrange[]),'hex')"],
+    ["create type place as (street text, number int)", "create type stretch as range (subtype = float8)",
+     "create table shaped (id int primary key, home place, length stretch)",
+     "insert into shaped values (1, ('Main', 5), '[1,2]')",
+     "select home, length, lower(length), upper(length), length @> 1.5::float8 from shaped",
+     "select t.typname,t.typtype,t.typcategory,t.typalign,r.rngsubtype,r.rngsubopc,r.rngconstruct2,r.rngconstruct3 from pg_type t join pg_range r on t.oid=r.rngtypid where t.typname='stretch'",
+     "select p.proname,p.prosrc,p.proargtypes,pg_get_function_result(p.oid),pg_get_function_arguments(p.oid) from pg_proc p where p.proname='stretch' order by p.pronargs",
+     "prepare bounds(float8,float8) as select stretch($1,$2,'[]')", "execute bounds(1,3)",
+     "select stretch(1,2,null)", "select stretch(null,2,'[]'), public.stretch(1,null)",
+     "select '[1,2]'::stretch * '[2,4]'::stretch", "select stretch(1,2,'()')"],
+    ["create type steps as range (subtype = integer)", "create table t (a steps default steps(1,2,'()'))",
+     "insert into t default values", "select a,isempty(a),pg_typeof(a),pg_typeof(array[a]) from t",
+     "alter type steps rename to stair", "insert into t default values", "select distinct a,pg_typeof(a) from t"],
     ["select rngtypid::regtype, rngsubtype::regtype, rngconstruct2::oid, rngconstruct3::oid, rngcanonical, rngsubdiff from pg_range order by rngtypid"],
 ]
 
@@ -20,9 +32,32 @@ TYPES = {
 }
 
 
+CUSTOM = {**dict(TYPES.values()),
+    "int2": ["-32768", "-1", "0", "1", "32767"],
+    "float4": ["-Infinity", "-1", "-0", "0", "0.5", "Infinity", "NaN"],
+    "float8": ["-Infinity", "-5", "-0", "0", "2.25", "Infinity", "NaN"],
+    "time": ["00:00", "10:23:04.050", "12:00", "24:00"],
+    "interval": ["-1 day", "0", "20 seconds", "1 day", "30 days", "1 month"],
+    "boolean": ["false", "true"],
+    "uuid": ["00000000-0000-0000-0000-000000000000", "11111111-2222-3333-4444-555555555555", "ffffffff-ffff-ffff-ffff-ffffffffffff"],
+    "bytea": ["a", "aa", "b", "z"],
+    "oid": ["0", "1", "2345", "4294967295"],
+    "inet": ["10.0.0.0/8", "10.0.0.1", "127.0.0.1", "::1"],
+    "cidr": ["10.0.0.0/8", "10.0.0.0/16", "127.0.0.1/32", "::1/128"],
+    "macaddr": ["00:00:00:00:00:00", "00:01:02:03:04:05", "ff:ff:ff:ff:ff:ff"],
+    "macaddr8": ["00:00:00:00:00:00:00:00", "00:01:02:03:04:05:06:07", "ff:ff:ff:ff:ff:ff:ff:ff"],
+}
+
+
 def script(r):
-    name = r.choice(list(TYPES))
-    subtype, words = TYPES[name]
+    if r.randrange(2):
+        subtype, words = r.choice(list(CUSTOM.items()))
+        name = "span"
+        setup = [f"create type {name} as range (subtype = {subtype})"]
+    else:
+        name = r.choice(list(TYPES))
+        subtype, words = TYPES[name]
+        setup = []
 
     def item(text):
         return f"'{text}'::{subtype}" if text else "null"
@@ -41,7 +76,7 @@ def script(r):
     values = ", ".join(f"({i}, {span()}, {span()})" for i in range(r.randint(4, 15)))
     point = item(r.choice(words))
     other = span()
-    return [
+    return setup + [
         f"create table t (id int, a {name}, b {name}, primary key(a, id))",
         "create index ix on t (b range_ops desc, id)",
         f"insert into t values {values}",
