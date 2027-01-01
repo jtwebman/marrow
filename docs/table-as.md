@@ -46,4 +46,11 @@ Put `INTO` on the first `SELECT` of a `UNION`, `INTERSECT` or `EXCEPT`. The tabl
 
 Creation and insertion form one statement. If the query fails, the new table disappears with its rows. You can roll back a successful statement too.
 
-Temporary destinations and `EXPLAIN CREATE TABLE AS` aren't supported yet.
+[Explain the statement](explain.md) to see the source plan without creating the table. This also leaves data-changing `WITH` clauses and sequences alone.
+
+```sql
+EXPLAIN CREATE TABLE next_totals AS SELECT * FROM totals;
+EXPLAIN (FORMAT JSON) SELECT * INTO next_totals FROM totals;
+```
+
+Temporary destinations aren't supported yet.

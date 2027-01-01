@@ -505,7 +505,8 @@ Before step 5, because everything should work before we test connections and spe
 - done: `CREATE TABLE .. AS EXECUTE` uses a prepared `SELECT` or `VALUES`. A prepared write isn't a valid source. As in PostgreSQL 19, an existing destination with `IF NOT EXISTS` skips the arguments. A prepared statement with `WITH NO DATA` still runs any data-changing `WITH` clauses.
 - checked: 72 prepared queries matched PostgreSQL 19 on the command tags, column metadata and result rows. psycopg 3 also prepared a statement through the wire protocol that SQL `CREATE TABLE AS EXECUTE` used.
 - difference: plans are generic. For `PREPARE q(int) AS SELECT 1/$1 AS n`, `CREATE TABLE t AS EXECUTE q(0) WITH NO DATA` gives an empty table, as with PostgreSQL's `force_generic_plan`. A custom plan can fail while computing the constant (22012).
-- left: temporary tables and explaining the statement.
+- done: `EXPLAIN` for `CREATE TABLE AS`, `AS EXECUTE` and `SELECT INTO` gives the source plan, including in read-only transactions. Checked text, JSON, existing destinations and prepared calls. No table is created, no rows change and no sequence advances.
+- left: temporary tables.
 - done when: random queries made into tables give the same columns, types, collations and rows as stock, also with a crash in the middle.
 
 ### S6-4c An index for text that begins with something

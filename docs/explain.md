@@ -27,7 +27,8 @@ marrow=> EXPLAIN SELECT a.id, b.y FROM a LEFT JOIN b ON b.a_id = a.id ORDER BY b
 - **`Unique Key`** is Marrow's own too. It's there if rows are told apart by other columns than those that the step gives out.
 - **Queries inside conditions** are `InitPlan 1` if they run once and `SubPlan 1` if they run for each row, whatever they're for. `EXISTS`, `IN` and `NOT IN` are mostly semi and anti joins.
 - **A prepared statement's plan never depends on the values,** so it always shows `$1`. That's what Postgres shows with `plan_cache_mode = force_generic_plan`.
-- `CREATE TABLE .. AS` and `DECLARE` can't be explained.
+- [`CREATE TABLE AS` and `SELECT INTO`](table-as.md) show the plan for the source query, including a prepared query. No table is created. If the destination exists, `IF NOT EXISTS` gives a notice and no text rows. The JSON form gives `["CREATE TABLE AS"]`.
+- `DECLARE` can't be explained.
 
 ## How it works
 
