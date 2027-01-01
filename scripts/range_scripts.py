@@ -5,6 +5,8 @@ CHOSEN = [
      "select int4range(1, 2, null)", "select numrange(1, 2, '[[')", "select daterange('infinity','infinity','[]')"],
     ["select a * b, a + b, range_merge(a, b) from (select '[1.0,2.50]'::numrange a, '[1.00,2.5]'::numrange b) t",
      "select '[1,4]'::int4range - '[2,3]'::int4range", "select '(1,2)'::numrange + '(2,3)'::numrange"],
+    ["select encode(array_send(array[int4range(1,2),null,'empty'::int4range]),'hex')",
+     "select encode(array_send('[0:1]={\"[1.00,2.5]\",\"(,)\"}'::numrange[]),'hex')"],
     ["select rngtypid::regtype, rngsubtype::regtype, rngconstruct2::oid, rngconstruct3::oid, rngcanonical, rngsubdiff from pg_range order by rngtypid"],
 ]
 
