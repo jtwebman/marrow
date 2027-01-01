@@ -62,7 +62,7 @@ people: id bigint pk auto, email text unique
 
 `marrow schema app.db notes` tells all about a table, `--find mail` looks for names, `--json` is for programs, and `--port 5432` asks a server that has the file open. [More](docs/library.md#marrow-schema)
 
-[`marrow guide`](docs/library.md#offline-sql-help) gives offline SQL examples and type information. Try `marrow guide create table` or `marrow guide jsonb`.
+[`marrow guide`](docs/library.md#offline-sql-help) gives offline SQL examples, function signatures and type information. Try `marrow guide create table` or `marrow guide jsonb`.
 
 [`marrow docs app.db`](docs/library.md#documenting-a-database) writes a Markdown reference from your schema and comments. Use `--json` for programs.
 

@@ -57,6 +57,8 @@ marrow guide select
 marrow guide create table
 marrow guide statements
 marrow guide types
+marrow guide functions
+marrow guide function length
 marrow guide timestamp with time zone
 marrow guide --json int4
 ```
@@ -65,7 +67,11 @@ Statement topics include a runnable example and notes on supported syntax. Start
 
 Type lookup accepts the same names as queries do, including aliases and array names. A type entry shows its SQL and catalog names, the numeric identifier a driver sees, where you can use it, whether it supports equality and ordering, and its array type when available. The guide describes the underlying type for names with a length or precision such as `varchar(30)`. Use [`marrow docs`](#documenting-a-database) for types defined in a particular database.
 
-Use `--json` to get the `statements` and `types` lists. Without a topic, the JSON contains the full guide. Unknown topics give exit status 1 and invalid options give 2. From Blood, call `marrow.guide("create table", false)?` for text or `marrow.guide("types", true)?` for JSON.
+Use `marrow guide functions` for function signatures or `marrow guide length` for one name. Use `marrow guide function NAME` if a function name is also a type or statement. Each entry shows the argument types and result, including set returns, optional arguments, aggregates and window functions.
+
+The guide checks signatures by binding typed calls without running them. For generic arguments such as `anyarray`, it tries a representative type. Functions that need objects from your database or a special calling context can be missing. The output describes which calls Marrow can bind. Results still depend on actual values, permissions and session settings.
+
+Use `--json` to get the `statements`, `types` and `functions` lists. Without a topic, the JSON contains the full guide. Unknown topics give exit status 1 and invalid options give 2. From Blood, call `marrow.guide("create table", false)?` for text or `marrow.guide("types", true)?` for JSON.
 
 ## Documenting a database
 
