@@ -12,6 +12,7 @@ const LEAST_FOR_DELETES: u64 = 2
 pub linear struct History {
     priv path: str
     priv database: u64
+    priv epoch: u64
     /// How long a block is. Block `n` is in file `n / per`, where `per` of them fit in a file.
     priv block: u64
     priv reserve: Reserve
@@ -89,14 +90,15 @@ priv struct BlockInfo {
     priv len: u64
 }
 
-/// Where a worker adds old versions.
+/// A worker belongs to one lane in one opening of a database.
 @derive(Copy)
-pub struct HistoryWriter { priv lane: Option<u64>, priv block: u64, priv slot: u64 }
+pub struct HistoryWriter { priv owner: (u64, u64), priv lane: Option<u64>, priv block: u64, priv slot: u64 }
 
-pub fn HistoryWriter.new() -> HistoryWriter { HistoryWriter { lane: .None, block: NO_BLOCK, slot: 0 } }
+pub fn HistoryWriter.new() -> HistoryWriter { HistoryWriter { owner: (0, 0), lane: .None, block: NO_BLOCK, slot: 0 } }
 
 @derive(Copy)
 pub struct HistoryHow {
+    pub epoch: u64
     pub page_size: u64
     /// How many blocks fit in memory.
     pub blocks: u64
@@ -104,6 +106,8 @@ pub struct HistoryHow {
     pub first_file: u64
     pub reserve: Reserve
 }
+
+priv fn ordinary_lanes(slots: u64) -> u64 { std.num.clamp(slots / 2, 1, MOST_LANES) }
 
 pub fn History.new(path: str, database: u64, how: HistoryHow) -> History requires how.blocks > 0 && how.first_file > 0 {
     let (slots, block) = (how.blocks, history_block(how.page_size))
@@ -114,19 +118,19 @@ pub fn History.new(path: str, database: u64, how: HistoryHow) -> History require
         free.push(slots - 1 - i)
     }
     // The last one belongs to no worker. See `add_last`.
-    let lanes = Vec.filled<Lane>(std.num.clamp(slots / 2, 1, MOST_LANES) + 1, Lane { block: NO_BLOCK, workers: 0 })
+    let lanes = Vec.filled<Lane>(ordinary_lanes(slots) + 1, Lane { block: NO_BLOCK, workers: 0 })
     let list = BlockList {
         per: HISTORY_FILE / block, there: Map.new<u64, BlockInfo>(), lanes, free, ready: [], last: [], next_file: how.first_file, files: Map.new<u64, OnDisk>(), leftover: [], spares: [], holds: []
     }
     History {
-        path: path.clone(), database, block, reserve: how.reserve
+        path: path.clone(), database, epoch: how.epoch, block, reserve: how.reserve
         for_deletes: std.sync.Atomic.new<u64>(how.reserve.for_deletes(0, block)), to_keep: std.sync.Atomic.new<u64>(how.reserve.to_keep(0, block)), slots: move all, list: std.sync.Mutex.new<BlockList>(move list), gate: std.sync.Semaphore.new(1)
         safe: std.sync.Atomic.new<u64>(0), stopped: std.sync.Atomic.new<u64>(0)
     }
 }
 
 pub fn History.free(move h: History) {
-    let History { path: _, database: _, block: _, reserve: _, for_deletes: _, to_keep: _, slots, list, gate: _, safe: _, stopped: _ } = move h
+    let History { slots, list, .. } = move h
     std.Vec.drain_with(move slots) { move b => let _ = std.sync.Mutex.into_inner(move b) }
     let _ = std.sync.Mutex.into_inner(move list)
 }
@@ -177,6 +181,17 @@ pub fn History.top_file(h: History) -> u64 { h.list.with { mut l => l.next_file 
 /// Adds a record and says where it is, or nothing if no block is ready or no memory is free. `blocks` are the ones its transaction has used.
 pub fn History.add(h: History, mut w: HistoryWriter, mut record: Vec<u8>, mut blocks: Vec<u64>) -> Option<row.Past>
     requires record.len() <= h.block / 2 {
+    if w.lane is .Some(i) {
+        if w.owner != (h.database, h.epoch) {
+            // Borrow an ordinary lane for this call. Keep the original membership
+            // and never carry a block or slot number between databases.
+            return h.add_in_lane(i % ordinary_lanes(h.slots.len()), mut record, mut blocks)
+        }
+    } else { w.owner = (h.database, h.epoch) }
+    h.append(mut w, mut record, mut blocks)
+}
+
+priv fn History.append(h: History, mut w: HistoryWriter, mut record: Vec<u8>, mut blocks: Vec<u64>) -> Option<row.Past> {
     loop {
         if w.block != NO_BLOCK {
             // The transaction counts before the record is there, so that no flush can pass over it.
@@ -199,8 +214,12 @@ pub fn History.add(h: History, mut w: HistoryWriter, mut record: Vec<u8>, mut bl
 
 /// As `add`, but may use the blocks kept for deletes. Everyone who needs that shares one.
 pub fn History.add_last(h: History, mut record: Vec<u8>, mut blocks: Vec<u64>) -> Option<row.Past> requires record.len() <= h.block / 2 {
-    let w = HistoryWriter { lane: .Some(h.list.with { mut l => l.lanes.len() - 1 }), block: NO_BLOCK, slot: 0 }
-    h.add(mut w, mut record, mut blocks)
+    h.add_in_lane(ordinary_lanes(h.slots.len()), mut record, mut blocks)
+}
+
+priv fn History.add_in_lane(h: History, lane: u64, mut record: Vec<u8>, mut blocks: Vec<u64>) -> Option<row.Past> {
+    let w = HistoryWriter { lane: .Some(lane), ..HistoryWriter.new() }
+    h.append(mut w, mut record, mut blocks)
 }
 
 priv fn add_to_block(mut b: Block, block: u64, mut record: Vec<u8>, database: u64, size: u64) -> Option<row.Past> {
@@ -281,6 +300,7 @@ pub fn History.leave(h: History, blocks: [u64], end: u64, committed: bool) {
 
 /// Its worker is going away. If it was the last of its lane, nobody adds to that block any more.
 pub fn History.retire(h: History, mut w: HistoryWriter) {
+    if w.owner != (h.database, h.epoch) { return }
     if w.lane is .Some(i) { h.list.with { mut l => leave_lane(mut l, i) } }
     w = HistoryWriter.new()
 }
@@ -768,11 +788,13 @@ priv fn close_ends(mut l: BlockList, oldest: Unread) -> bool {
 
 /// Returns the files that are no longer needed.
 priv fn History.drop_blocks(h: History, mut l: BlockList, oldest: Unread) -> Vec<Spare> {
-    // Nobody leaves the last lane, so this is when its block can go.
-    let last = l.lanes.len() - 1
-    if l.there.lookup(l.lanes[last].block) is .Some(k) && k.last_end > 0 && k.is_over(oldest) {
-        close_block(mut l, l.lanes[last].block)
-        l.lanes[last].block = NO_BLOCK
+    // Nobody leaves a borrowed lane or the last lane to close its block.
+    for i in 0..l.lanes.len() {
+        if l.lanes[i].workers > 0 || l.lanes[i].block == NO_BLOCK { continue }
+        if l.there.lookup(l.lanes[i].block) is .Some(k) && k.last_end > 0 && k.is_over(oldest) {
+            close_block(mut l, l.lanes[i].block)
+            l.lanes[i].block = NO_BLOCK
+        }
     }
     let gone: Vec<u64> = []
     l.there.for_each { block, k => if k.full && k.is_over(oldest) { gone.push(block) } }

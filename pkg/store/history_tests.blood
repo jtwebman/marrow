@@ -87,7 +87,7 @@ priv fn history_files(h: History) -> u64 needs { std.sys.Fs } fails { Error } {
     history_files_of("app.db")?.filter({ file => !spare.contains(file) }).len()
 }
 
-priv fn history_of(blocks: u64, reserve: Reserve) -> HistoryHow { HistoryHow { page_size: 65536, blocks, first_file: 1, reserve } }
+priv fn history_of(blocks: u64, reserve: Reserve) -> HistoryHow { HistoryHow { epoch: 1, page_size: 65536, blocks, first_file: 1, reserve } }
 
 /// Makes room for one more record, wherever that's missing.
 priv fn make_way(h: History) needs { std.sys.Fs } fails { Error } {
@@ -189,6 +189,94 @@ test "a worker that leaves doesn't close the block that others still fill" {
         h.retire(mut one)
     }
     assert h.list.with { mut l => l.there.len() } == 1
+    }
+}
+
+test "a shared history writer cannot retire another database's lane" {
+    provide { std.sys.MemFs } {
+        let a = History.new("a.db", 41, history_of(4, .Nothing))
+        defer a.free()
+        let b = History.new("b.db", 42, history_of(4, .Nothing))
+        defer b.free()
+        let (one, two) = (HistoryWriter.new(), HistoryWriter.new())
+        let (left, right) = (Vec.new<u64>(), Vec.new<u64>())
+        let first = a.add(mut one, mut old_record(1, 1, 100), mut left)
+        let other = b.add(mut two, mut old_record(2, 1, 100), mut right)
+        assert first.is_some() && first == other
+        b.retire(mut one)
+        assert b.spill()? == 0
+        a.retire(mut one)
+        assert a.spill()? == 1
+        b.retire(mut two)
+        assert b.spill()? == 1
+    }
+}
+
+test "a shared history writer frees borrowed blocks and keeps the delete reserve" {
+    provide { std.sys.MemFs } {
+        let a = History.new("a.db", 41, history_of(4, .Nothing))
+        defer a.free()
+        let b = History.new("b.db", 42, history_of(3, .Share))
+        defer b.free()
+        b.make_ready()?
+        // The second ordinary lane in a has the number of the delete lane in b.
+        let (one, two) = (HistoryWriter.new(), HistoryWriter.new())
+        let (left, right) = (Vec.new<u64>(), Vec.new<u64>())
+        assert a.add(mut one, mut old_record(1, 1, 100), mut left).is_some()
+        assert a.add(mut two, mut old_record(2, 1, 100), mut left).is_some()
+        assert two.lane == .Some(1)
+        assert b.add(mut two, mut old_record(3, 1, 100), mut right).is_some()
+        b.leave(right, 10, true)
+        b.drop_unread(Unread { at: 11, taken: 11 })
+        assert b.list.with { mut l => l.there.is_empty() && l.free.len() == 3 }
+        right.clear()
+        assert !b.is_ready(.Ordinary) && b.is_ready(.Delete)
+        assert b.add(mut two, mut old_record(4, 2, 100), mut right).is_none()
+        assert right.is_empty()
+        assert b.add_last(mut old_record(4, 2, 100), mut right).is_some()
+        a.retire(mut one)
+        a.retire(mut two)
+    }
+}
+
+test "a shared history writer skips closed blocks in another WAL epoch through a crash" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let file = NewFile { page_size: 4096, database: 41 }
+        let means = Means { memory: .Frames { frames: MIN_FRAMES }, reserve: .Nothing, named: true }
+        let t = {
+            let OpenStore { store: a, writer: pa } = create_store_with("a.db", file, means, 1)?
+            defer a.close()
+            let OpenStore { store: b, writer: pb } = create_store_with("b.db", file, means, 2)?
+            defer b.close()
+            let (ta, tb) = (a.create_tree(7)?, b.create_tree(7)?)
+            assert ta == tb && a.open_id() != b.open_id()
+            let (w, other, x, y) = (Worker.new(4096, 4), Worker.new(4096, 4), Txn.new(), Txn.new())
+            assert do_write(a, mut pa, mut w, mut x, ta, 1, .Insert { body: number_body(11) })? is .Done
+            assert do_write(b, mut pb, mut other, mut y, tb, 1, .Insert { body: number_body(22) })? is .Done
+            let .Some(first) = x.last else { assert false; return }
+            assert y.last == .Some(first)
+            let _ = a.commit(mut w, mut x)?
+            let _ = b.commit(mut other, mut y)?
+            a.flush()?
+            b.flush()?
+            b.retire(mut other)
+            // With no reserve each block gets a file. The first one in b is closed.
+            assert do_write(b, mut pb, mut w, mut y, tb, 1, .Update { body: number_body(99) })? is .Done
+            assert y.last is .Some(at) && at.file != first.file
+            b.retire(mut w)
+            a.retire(mut w)
+            save(b, mut pb)?
+            tb
+        }
+        faultdisk.Control.power_off(3)
+        for (path, expected) in [("a.db", 11u64), ("b.db", 22u64)] {
+            let OpenStore { store: s, writer: pw } = open_store_with(path, means, 4)?
+            defer s.close()
+            let v = View { at: s.snapshot(std.u64.MAX), txn: 0 }
+            defer s.let_go(v.at)
+            let w = Worker.new(4096, 4)
+            std.test.assert_eq(path, do_read_seen(s, mut pw, mut w, v, t, 1)?, .Some(expected))
+        }
     }
 }
 
