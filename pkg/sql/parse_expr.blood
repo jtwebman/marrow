@@ -782,21 +782,26 @@ const ODD_CALL: u32 = 0xFFFF_FFFE
 /// The arguments, and where their ORDER BY is.
 pub fn Parser.call_args(mut p: Parser, function: Names) -> (Call, u32) fails { Error } {
     let _ = p.expect(.LParen)?
+    p.call_arguments(function, .None)?
+}
+
+priv fn Parser.call_arguments(mut p: Parser, function: Names, first: Option<Id<Expr>>) -> (Call, u32) fails { Error } {
     let call = Call { function }
     let order_at = NOWHERE
-    if p.eat(.Star) {
+    if first.is_none() && p.eat(.Star) {
         call.star = true
         order_at = ODD_CALL
-    } else if p.tok() is .RParen {
+    } else if first.is_none() && p.tok() is .RParen {
         order_at = ODD_CALL
     } else {
         let mark = p.mark()
-        let plain = !(p.tok() is .All | .Distinct)
+        let plain = first.is_some() || !(p.tok() is .All | .Distinct)
         if !plain {
             call.distinct = p.take().tok is .Distinct
             order_at = ODD_CALL
         }
-        loop {
+        if first is .Some(arg) { p.push(arg) }
+        while p.mark() == mark || p.eat(.Comma) {
             if plain && p.tok() is .Variadic {
                 let _ = p.skip()
                 call.variadic = true
@@ -804,7 +809,7 @@ pub fn Parser.call_args(mut p: Parser, function: Names) -> (Call, u32) fails { E
             }
             let arg = p.argument()?
             p.push(arg)
-            if call.variadic || !p.eat(.Comma) { break }
+            if call.variadic { break }
         }
         call.args = p.list_since(mark)
         if p.tok() is .Order {
@@ -880,22 +885,100 @@ priv fn is_xml_or_json(tok: Tok) -> bool {
     }
 }
 
-/// `json_object(keys, values)` is a function like any other, but nothing may follow it. `JSON_OBJECT('a': 1)` isn't one.
-priv fn Parser.json_object(mut p: Parser) -> Id<Expr> fails { Error } {
-    let from = p.at()
+/// The ordinary json_object(text[]) call and the SQL/JSON constructor
+/// share the same opening up to the separator after the first expression.
+priv fn Parser.json_constructor(mut p: Parser, object: bool) -> Id<Expr> fails { Error } {
+    let at = p.at()
     let name = p.take_name()
-    if p.peek() is .RParen | .Returning { fail p.cannot_parse("JSON_OBJECT()", from) }
-    let function = p.one_name(name)
-    let (call, _) = p.call_args(function) catch {
-        e => fail if p.tok() is .Colon | .Value { p.cannot_parse("JSON_OBJECT()", from) } else { e }
+    if object && p.peek() is .Star | .Variadic | .All | .Distinct {
+        let function = p.one_name(name)
+        let (call, _) = p.call_args(function)?
+        return p.add_call(call, at)?
     }
-    p.add_call(call, from)?
+    let _ = p.expect(.LParen)?
+    if !object && p.starts_select() { fail p.cannot_parse("JSON_ARRAY()", at) }
+    let mark = p.mark()
+    let absent = !object
+    let unique = false
+    if !(p.tok() is .RParen | .Returning) {
+        loop {
+            if object {
+                let key = p.json_key(mark == p.mark())?
+                if !(p.tok() is .Colon | .Value) {
+                    if mark != p.mark() { fail p.unexpected() }
+                    let function = p.one_name(name)
+                    let (call, _) = p.call_arguments(function, .Some(key))?
+                    return p.add_call(call, at)?
+                }
+                let _ = p.skip()
+                p.push(key)
+            }
+            let value = p.expr()?
+            if p.tok() is .FormatLa {
+                let at_format = p.at()
+                let format = p.json_format()?
+                let made = p.add(.FormatJson { arg: value, format }, at_format)?
+                p.push(made)
+            } else { p.push(value) }
+            if !p.eat(.Comma) { break }
+        }
+        if p.tok() is .Absent | .Null {
+            absent = p.take().tok is .Absent
+            let _ = p.expect(.On)?
+            let _ = p.expect(.Null)?
+        }
+        if object && p.tok() is .With | .Without {
+            unique = p.take().tok is .With
+            let _ = p.expect(.Unique)?
+            let _ = p.eat(.Keys)
+        }
+    }
+    let args: List<Expr> = p.list_since(mark)
+    let output: Option<Id<TypeName>> = if p.eat(.Returning) { .Some(p.type_name()?) } else { .None }
+    let at_format = p.at()
+    let format: JsonFormat = if output.is_some() && p.tok() is .FormatLa { p.json_format()? } else { .Default }
+    let _ = p.expect(.RParen)?
+    p.add(.JsonConstructor { object, args, absent, unique, output, format, at_format }, at)?
+}
+
+/// VALUE follows a c_expr. A colon also accepts operators and casts.
+/// Parentheses turn an expression such as (x::text) into a single operand.
+priv fn Parser.json_key(mut p: Parser, first: bool) -> Id<Expr> fails { Error } {
+    if first && p.cur.is_function_name() && p.peek() is .ColonEq | .FatArrow {
+        let key = p.argument()?
+        if p.tok() is .Value | .Colon { fail p.unexpected() }
+        return key
+    }
+    let prefix = p.tok() is .Plus | .Minus | .Op | .Not | .NotLa | .Default || p.tok() is .Operator && p.peek() is .LParen
+    p.enter()?
+    let start = p.at()
+    let left = p.operand(.Any)?
+    let simple = !prefix && p.tok() is .Value
+    let key = p.operators(left, ANY_LEVEL, .Any, .Never, start)?
+    p.leave()
+    if !simple && p.tok() is .Value { fail p.unexpected() }
+    key
+}
+
+priv fn Parser.json_format(mut p: Parser) -> JsonFormat fails { Error } {
+    let _ = p.expect(.FormatLa)?
+    let _ = p.expect(.Json)?
+    if !p.eat(.Encoding) { return .Json }
+    let at = p.at()
+    let name = p.name()?
+    let encoding = p.lex.text(name).to_owned()
+    match std.text.ascii_upper_str(encoding) {
+        "UTF8" => .Utf8
+        "UTF16" => .Utf16
+        "UTF32" => .Utf32
+        _ => fail p.early_refusal(.InvalidParameterValue, "unrecognized JSON encoding: $encoding", at)
+    }
 }
 
 /// The functions with syntax of their own.
 pub fn Parser.special(mut p: Parser) -> Id<Expr> fails { Error } {
     let t = p.cur
-    if t.tok is .JsonObject { return p.json_object()? }
+    if t.tok is .JsonObject | .JsonArray { return p.json_constructor(t.tok is .JsonObject)? }
     if is_xml_or_json(t.tok) {
         let what = "${std.text.ascii_upper_str(keyword_text(t.word))}()"
         fail p.cannot_parse(what, t.from)
