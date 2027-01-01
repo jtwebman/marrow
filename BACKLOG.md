@@ -346,7 +346,7 @@ Along with the full checks in `docs/building.md`, run the following once a relea
 - note: the user's wish (2026-12-27): Drizzle, Prisma, Kysely, Laravel, and what Go, Rust and C# programmers use. Someone offered to test Drizzle (issue 1); the user would rather we do it ourselves.
 - do: the same small app (users, posts, tags, comments) in Drizzle, Prisma, Kysely, Laravel's Eloquent, GORM, Diesel and Entity Framework Core, with Dapper beside it, made the way each one's own guide says: its migrations, inserts that return ids, related rows, paging, search, totals by group, upserts, transactions. A step that fails doesn't stop the others. `docs/compat.md` says which steps work in each, and for the others the SQL that was sent and the task that brings it.
 - landed: `scripts/compat.sh` runs the 15 setups, those of S4-2c too, and `docs/compat.md` has the results: 581 of 608 steps are the same as with stock.
-- left: what the others wait for is S6-14d and S6-14g (12 steps), S6-10h (4), S6-14f (3) and S6-12 (2). `db:show` of Laravel should work since S6-14e.
+- Pending the next full comparison, the affected steps cover S6-14d and S6-14g (12), S6-10h (4), S6-14f (3) and S6-12 (2). The serializable checks passed separately with Npgsql and tokio-postgres. `db:show` of Laravel should work since S6-14e.
 - also: open pgAdmin and DBeaver themselves. So far we only asked what they ask.
 - done when: every step of every app gives the same as with stock.
 
@@ -551,12 +551,6 @@ Before step 5, because everything should work before we test connections and spe
 - deps: S6-10b, S6-2, S6-4
 - do: in this order: `json_agg`, `jsonb_agg` and the two that make objects, which ORMs use to load related rows in one query; the functions that give rows, in `FROM` and in the select list; `UPDATE .. SET doc['a'] = ..`; reading one field of a long value without reading the rest (`Finder` in `pkg/types/jsonb`); an index for `@>` and `?`; `jsonpath` with its functions and operators; the SQL standard's functions, `IS JSON` and `JSON_TABLE`. Use `Containment.step` where a query must be cancellable.
 - done when: each gives the same as stock for random documents, and reading one field of a 10 MB document reads only the pages it needs.
-
-### S6-12 Serializable
-- status: todo
-- deps: S6-4
-- do: Real serializable transactions. Refused until then.
-- done when: the known anomalies and random histories on several threads are checked for an order that explains them.
 
 ### S6-13f The rest about roles
 - status: todo
@@ -919,6 +913,7 @@ One line each. What was done, measured and decided stands in full in this file a
 - S6-10b `json` and `jsonb`
 - S6-11 Window functions
 - S6-11b `IGNORE NULLS` for the five offset and value functions, and queues for moving `min` and `max`. A missing candidate still requires a scan when the queue fills or a value weighs more than 512 bytes. See [window functions](docs/queries.md#window-functions). PostgreSQL 19 matched 914 null-handling statements, 922 moving aggregate statements including Swedish ordering, and 1,515 of 1,517 general window statements. Both differences use the unsupported aggregate `rank`.
+- S6-12 [Serializable transactions](docs/queries.md#serializable-transactions). Writers validate against all previous commits in this database, including unflushed ones. Retry on `40001`. Tested write skew, recovery and random four-thread histories. No on-disk change.
 - S6-13 Users and passwords
 - S6-13d Owners, `GRANT` and `REVOKE`
 - S6-14 System tables for ORMs and `\d`, `EXPLAIN`

@@ -77,7 +77,7 @@ This is what's on `main`. The installers bring 0.2.0, which has all of it but wh
 - **UUIDs:** `uuidv7()`, which sort by time, `uuidv4()` and `gen_random_uuid()`, also as a column's default. [How they're made](docs/queries.md#uuids-random-numbers-and-the-clock).
 - **[Regular expressions](docs/regex.md)** as in Postgres: `~`, `~*`, `SIMILAR TO` and the `regexp_` functions.
 - **Text in the right order,** in every language: `Ä` beside `A`, and `b` before `C`. [How it sorts](docs/collations.md), and how to choose another order.
-- **Transactions** with savepoints, read committed and repeatable read, many writers at once, `SELECT .. FOR UPDATE`, `FOR SHARE` and the two others, with `NOWAIT` and `SKIP LOCKED` ([job queues](docs/queries.md#for-update-and-its-kin)), `LOCK TABLE`, and advisory locks (`pg_advisory_lock`).
+- **Transactions** with savepoints, read committed, repeatable read and [serializable](docs/queries.md#serializable-transactions), many writers at once, `SELECT .. FOR UPDATE`, `FOR SHARE` and the two others, with `NOWAIT` and `SKIP LOCKED` ([job queues](docs/queries.md#for-update-and-its-kin)), `LOCK TABLE`, and advisory locks (`pg_advisory_lock`).
 - **`LISTEN` and `NOTIFY`,** sent once the change is on disk, in the order of the commits ([more](docs/notify.md)).
 - **Prepared statements,** as drivers make them and with `PREPARE` and `EXECUTE` ([how they work](docs/prepared.md)), and **cursors** for results that are too big to hold: `DECLARE`, `FETCH`, `MOVE` and `CLOSE`, also `SCROLL` and `WITH HOLD` ([more](docs/cursors.md)).
 - **`COPY`** in and out, `SET`, time limits, cancelling. `marrow dump` writes a database as SQL, which stock Postgres can load too.
@@ -103,7 +103,7 @@ These features are on `main`. Development builds can change their file layout be
 
 ### Not yet
 
-Triggers, functions of your own, materialized views, additional extensions, serializable transactions, additional range subtypes and options, multiranges, `CREATE TABLE .. AS`, `EXPLAIN ANALYZE`, and some of what tools ask the system tables. **It's also slower than Postgres** ([how much](#how-fast-is-it)). [The backlog](BACKLOG.md) has the order they're coming in.
+Triggers, functions of your own, materialized views, additional extensions, additional range subtypes and options, multiranges, `CREATE TABLE .. AS`, `EXPLAIN ANALYZE`, and some of what tools ask the system tables. **It's also slower than Postgres** ([how much](#how-fast-is-it)). [The backlog](BACKLOG.md) has the order they're coming in.
 
 ## How fast is it?
 
@@ -152,7 +152,7 @@ It isn't a port of Postgres or SQLite, and it uses its own file format. Tables a
 Work in progress includes
 
 1. TLS 1.2, further composite type checks and multiple databases in one server
-2. **Functions of your own and triggers** in PL/pgSQL and serializable transactions
+2. **Functions of your own and triggers** in PL/pgSQL
 3. **Search** that's built in, by words and by meaning
 4. **Tables made for time series,** databases in memory, and `marrow lint`
 5. **Speed,** once the features are there

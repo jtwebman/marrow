@@ -217,7 +217,7 @@ Then the app says for each request whose it is, with `SET LOCAL app.tenant = '7'
 - **`MERGE` passes over rows that aren't there for you, but fails (`42501`) for one that you may see and not change,** and so does `ON CONFLICT` with the row in the way, also with `DO SELECT`. `UPDATE` and `DELETE` pass over both. All as in Postgres.
 - **`SET row_security = off`** makes it an error (`42501`) when a rule would leave rows out, for those who must be sure to get them all.
 - **`COPY .. TO` goes by the rules, `COPY .. FROM` is `0A000`** if there are any for you, as in Postgres. Use `INSERT`.
-- **A change of rules, roles or memberships counts at once,** also for prepared statements. In a transaction that keeps to an old snapshot (`REPEATABLE READ`), a table whose rules changed since gives `40001`. Postgres would put the new rules on the old rows.
+- **A change of rules, roles or memberships counts at once,** also for prepared statements. In a transaction that keeps to an old snapshot (`REPEATABLE READ` or `SERIALIZABLE`), a table whose rules changed since gives `40001`. Postgres would put the new rules on the old rows.
 - **Not yet:** a query, a sequence, a whole row as a value (`ROW(a, b)`, `t.*`), or a name as `regclass` in a rule.
 
 ### For whoever adds a feature
@@ -305,7 +305,7 @@ If a client's computer or network goes away without closing the connection, the 
 
 - **It takes little memory,** whatever its size. Only a row that isn't complete yet is held, and that's limited by the statement's memory (`53200`).
 - **It's all or nothing.** If the data has a mistake, or the client goes away, nothing of it stays. `ON_ERROR ignore` leaves out rows with values that can't be read.
-- **A load can take as long as it likes,** as long as data comes at least every 10 minutes. While it waits for its client, it holds no snapshot, so it keeps no old rows alive. In `REPEATABLE READ` it does, and that lasts 10 minutes. `COPY .. TO` is a query like any other.
+- **A load can take as long as it likes,** as long as data comes at least every 10 minutes. While it waits for its client, it holds no snapshot, so it keeps no old rows alive. In `REPEATABLE READ` and `SERIALIZABLE` it does, and that lasts 10 minutes. `COPY .. TO` is a query like any other.
 - **`FREEZE`** is checked as in Postgres and changes nothing, because rows here have nothing to freeze.
 - **When data has two mistakes,** we tell of the first. Stock sometimes tells of a later one, because it reads ahead and adds up to 1,000 rows at once.
 

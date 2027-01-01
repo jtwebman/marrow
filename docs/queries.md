@@ -12,6 +12,23 @@ How `pkg/run` turns a statement into rows and changes. `docs/storage.md` covers 
 
 **Never start over after a stop.** A worker holds one old version at a time. Work that needs two and begins again whenever it stops would fetch the first, then the second, then the first again, for ever.
 
+## Serializable transactions
+
+Use `BEGIN ISOLATION LEVEL SERIALIZABLE` or set `default_transaction_isolation` to `'serializable'` for the connection. Read committed remains the default.
+
+```sql
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+UPDATE duty SET available = false
+WHERE id = 1 AND (SELECT count(*) FROM duty WHERE available) > 1;
+COMMIT;
+```
+
+If two people try to take the last two staff off duty at the same time, each can see two people available. Both updates may succeed. Only one can commit against that snapshot. **Check the result of COMMIT.** On SQLSTATE `40001`, roll back if a transaction is still open and retry the whole transaction from `BEGIN`, including the decision about whom to take off duty. Wait for a successful commit before acting on the result outside the database.
+
+The first query takes a snapshot of durable commits. As in repeatable read, later queries see that snapshot and their own changes. A writer must also have seen every earlier writer in the same database when it commits. Marrow checks this under the lock that appends the commit record to the WAL. A commit still waiting to reach disk counts as a conflict. This check covers ranges, empty results and changes to different rows. It can also cause retries for unrelated writes to different tables in the same database. Other databases have independent logs.
+
+Read-only transactions can take their place in the serial order at the snapshot. `BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE` therefore needs no extra wait. Use serializable for every transaction that participates in a rule like the one above. Live monitoring views and sequence allocation still follow their own rules.
+
 ## Tables and indexes
 
 - **A table is a tree under its primary key.** Without one, rows get a hidden number that only goes up, and come out in the order they went in.
@@ -464,7 +481,7 @@ These get `0A000`:
 - `FOR UPDATE` on system tables.
 - `DEFERRABLE` for `UNIQUE` and `PRIMARY KEY`.
 - In `ALTER TABLE`: `ALTER CONSTRAINT`. `docs/altering.md` tells how the rest works.
-- Aggregates and `GROUPING` that belong to the query around the one they're in, `SEARCH` and `CYCLE`, whole rows of `old` and `new`, `name(t)` for `t.name` and serializable transactions.
+- Aggregates and `GROUPING` that belong to the query around the one they're in, `SEARCH` and `CYCLE`, whole rows of `old` and `new`, and `name(t)` for `t.name`.
 - `CREATE INDEX CONCURRENTLY`, and kinds of index other than `btree`.
 - `VIRTUAL` generated columns. **Write `STORED`:** Postgres 18 and later take a column without either word as virtual, so that's refused too.
 - Random numbers, UUIDs, the clock, sequences and `current_user` in `CHECK` (all work in `DEFAULT`), reading a sequence like a table (`SELECT last_value FROM s`), and temporary and unlogged ones.
@@ -472,6 +489,8 @@ These get `0A000`:
 - `EXPLAIN` with `ANALYZE` and some other options (`docs/explain.md`). What `SET` can change is in `docs/server.md`.
 
 ## How it's tested
+
+- **Serializable transactions** (`pkg/store/isolation_tests.blood`, `pkg/store/view_tests.blood`, `pkg/marrow/serializable_tests.blood`). Four threads read and change shared rows, undo work and commit. The test checks each read against the history and verifies that no successful writer took its snapshot before a previous writer committed. A separate test interrupts a losing transaction before rollback and reopens the database. SQL tests cover write skew, empty ranges, savepoints, deferred read-only transactions, held cursors and notifications.
 
 - **Against stock Postgres:** columns, types, rows, tags, notices and errors with their positions. The random scripts insert, change, delete and read through all the types, with transactions and savepoints.
 - **With little memory:** the same scripts must give the same answers with 64 pages of memory, two rows at a time, with no share for held rows and blocks of 100 bytes in the temporary file, and with spills, checkpoints and cleaning thrown in at random. Afterwards no block and no memory may be left.

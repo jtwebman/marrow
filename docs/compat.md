@@ -6,7 +6,11 @@ Small apps made with the libraries people use, run against stock Postgres 19 and
 
 **Development build, January 1, 2027.** With [a root server](server.md#starting-with-a-database-directory), EF Core 11 deleted its idle database and recreated the blog schema. `EnsureDeletedAsync()` returned true, then two calls to `EnsureCreatedAsync()` returned true and false. Prisma applied three migrations in both configurations. It created and removed its own shadow database on a fresh server and also worked with a separate `shadowDatabaseUrl`. Use the latter if the app database or `postgres` has stored roles.
 
-Django 6.1.4 created a test database, applied migrations, wrote and read a row, then removed the test database. Rails Active Record 8.1.4.1 created a database with `ENCODING = 'utf8'`, wrote and read a record, and dropped the database. These are focused development checks. The comparison tables below are from the earlier run.
+Django 6.1.4 created a test database, applied migrations, wrote and read a row, then removed the test database. Rails Active Record 8.1.4.1 created a database with `ENCODING = 'utf8'`, wrote and read a record, and dropped the database.
+
+Npgsql 11 with Dapper reported all three isolation levels correctly and reused a connection after a failed serializable commit. With tokio-postgres 0.7.19 a serializable transaction counted the rows in `tags` and committed. Four psycopg connections retried on `40001` and recorded all 56 successive counts exactly once, including after restart.
+
+These are focused development checks. The comparison tables below are from the earlier run.
 
 **Development build, December 30, 2026.** The focused EF Core run matched PostgreSQL 19 on 44 of 45 steps. Both migration APIs worked, including rolling back a migration and running the same idempotent script twice. The remaining step uses `EnsureDeleted()`, which requires `DROP DATABASE`. The results below describe the earlier driver comparison.
 
@@ -56,7 +60,7 @@ The 23 steps that fail have five causes: `DO` and functions in PL/pgSQL (12 step
   Then `migrate dev` makes and applies migrations, and `migrate diff --from-migrations` works, as with Postgres. `migrate deploy`, `migrate status`, `migrate reset`, `db push` and `db pull` need no second one.
 - **Diesel: `diesel setup` fails in a new project,** because it runs a migration that makes two functions in PL/pgSQL, for setting `updated_at`. Delete the folder `migrations/00000000000000_diesel_initial_setup` that it made, and go on with `diesel migration generate`. Everything else works, but there are no triggers, so your program sets `updated_at` itself.
 - **Laravel: `php artisan db:show` fails,** because it counts the connections in `pg_stat_activity`. `migrate` with all its variants, `db:table`, `db:wipe` and `Schema::getTables()` and the like work.
-- **No library can use serializable transactions.** The error is `0A000`, never a weaker level instead. `READ COMMITTED` and `REPEATABLE READ` work.
+- Development builds support [serializable transactions](queries.md#serializable-transactions). A writer can receive `40001` at commit if another writer committed after its first query, even on unrelated tables. Retry the whole transaction.
 - **Postgres's `pg_dump` can't read from Marrow.** It stops at a system table that we don't have. `marrow dump` writes the whole database as SQL, and `marrow load` reads it. Postgres can read it too, as long as it has nothing that only Marrow takes.
 - Development builds support [named composites](types.md#composite-types), [built-in ranges](types.md#built-in-ranges) and [custom ranges](types.md#custom-ranges). The shared `place` and `stretch` example and the captured type queries from pgx, Npgsql, tokio-postgres and SQLx have passed focused checks. The table above reports the last full driver comparison.
 
