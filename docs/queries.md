@@ -105,7 +105,7 @@ UPDATE jobs SET state = 'taken' WHERE id =
 
 `LOCK TABLE t IN .. MODE` with all eight modes, `NOWAIT` and several tables, until the transaction ends. EF Core's migrations use it, and apps do to keep others from adding rows while they check something. The modes keep each other out as in Postgres, with one difference: **a query takes no lock,** because its snapshot is enough. So `ACCESS EXCLUSIVE` keeps out everyone who changes or locks something in the table, but not those who only read it, and doesn't wait for them either. If readers must wait too, have them take `LOCK TABLE t IN ACCESS SHARE MODE` first.
 
-- **A transaction that keeps to one snapshot should lock first,** as in Postgres: `LOCK TABLE` doesn't take the snapshot, so the next query sees all that was committed before the lock. If it reads first and the table's definition changes before it's locked, changing its rows or the table itself gives `40001`.
+- **A transaction that keeps to one snapshot should lock first,** as in Postgres: `LOCK TABLE` doesn't take the snapshot, so the next query sees all that was committed before the lock. If it reads first and the table's definition changes before it's locked, changing its rows or the table itself gives `40001`. Creating or moving an object into a schema that another session created after the snapshot also gives `40001`. Retry the transaction with a fresh snapshot.
 - **`CREATE INDEX`, `ALTER TABLE` and `TRUNCATE`** take `ACCESS EXCLUSIVE`, also where Postgres takes less.
 - System tables can't be locked (`42501`).
 
