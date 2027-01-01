@@ -8,6 +8,7 @@ namespace store
 /// for this.
 pub struct Redone {
     priv path: str
+    priv named: bool
     priv database: u64
     /// How long a block is.
     priv block: u64
@@ -25,7 +26,7 @@ pub struct Redone {
     priv sizes: Map<u64, u64>
     /// Blocks whose old versions went to files only for this, and those files.
     priv away: Set<u64>
-    own_files: Set<u64>
+    own_files: Map<u64, Option<std.sys.FileId>>
 }
 
 /// How many old versions of a transaction there are, where the last one belongs, and those in memory by place.
@@ -45,10 +46,10 @@ priv const MOST_HELD: u64 = 16 << 20
 const REDO: str = "-redo"
 
 /// `memory` is what the pages have.
-pub fn Redone.new(path: str, database: u64, page_size: u64, memory: u64) -> Redone {
+pub fn Redone.new(path: str, database: u64, page_size: u64, memory: u64, named: bool = false) -> Redone {
     Redone {
-        path: path.clone(), database, block: history_block(page_size), there: Map.new<u64, OldStack>(), held: 0, step: std.num.min(memory / 16, MOST_HELD), most: std.num.min(memory / 16, MOST_HELD)
-        covered: Map.new<u64, Vec<Stretch>>(), near: Near.new(), near_away: false, sizes: Map.new<u64, u64>(), away: Set.new<u64>(), own_files: Set.new<u64>()
+        path: path.clone(), named, database, block: history_block(page_size), there: Map.new<u64, OldStack>(), held: 0, step: std.num.min(memory / 16, MOST_HELD), most: std.num.min(memory / 16, MOST_HELD)
+        covered: Map.new<u64, Vec<Stretch>>(), near: Near.new(), near_away: false, sizes: Map.new<u64, u64>(), away: Set.new<u64>(), own_files: Map.new<u64, Option<std.sys.FileId>>()
     }
 }
 
@@ -56,15 +57,17 @@ priv fn redo_path(path: str, file: u64) -> str { "${history_path(path, file)}$RE
 
 /// Removes files that an opening that was cut short needed only for itself.
 pub fn remove_redo_files(path: str) needs { std.sys.Fs } fails { Error } {
-    clear_redo(path, numbered_files(path, REDO)?)
+    for file in numbered_files(path, REDO)? { remove_redo(path, file, .None) }
 }
 
-priv fn clear_redo(path: str, files: [u64]) needs { std.sys.Fs } {
-    for file in files { let _ = try std.sys.Fs.remove(redo_path(path, file)) }
+priv fn remove_redo(base: str, file: u64, id: Option<std.sys.FileId>) needs { std.sys.Fs } {
+    let path = redo_path(base, file)
+    if id.is_some() && (try check_identity(id, path, true)).is_err() { return }
+    let _ = try std.sys.Fs.remove(path)
 }
 
 pub fn Redone.close(mut r: Redone) needs { std.sys.Fs } {
-    clear_redo(r.path, r.own_files.items_view())
+    r.own_files.for_each { file, id => remove_redo(r.path, file, id) }
 }
 
 priv fn number_of(at: row.Past) -> u64 { at.file * HISTORY_FILE + at.offset.to_u64() }
@@ -163,21 +166,30 @@ priv fn Redone.write_run(mut r: Redone, run: [(u64, u64)]) needs { std.sys.Fs } 
     for (number, txn) in run { if r.there.get_view(txn) is .Some(s) && s.kept.get_view(number) is .Some(old) { bytes.push_bytes(old.view_of()) } }
     let (file, block) = (start / HISTORY_FILE, start / r.block)
     let is_away = (start % HISTORY_FILE / r.block + 1) * r.block > r.size_of(file)?
-    if is_away {
-        let _ = r.own_files.insert(file)
-        let _ = r.away.insert(block)
-    }
     {
-        let fd = io("open old rows", try std.sys.Fs.open(if is_away { redo_path(r.path, file) } else { history_path(r.path, file) }, .ReadWriteCreate))?
+        let fd = if is_away { r.open_redo(file)? }
+            else { io(OPENING, try std.sys.Fs.open(history_path(r.path, file), .ReadWriteCreate))? }
         defer std.sys.close_quiet(move fd)
         let _ = io("write old rows", try std.sys.Fs.write_at(fd, start % HISTORY_FILE, bytes))?
     }
+    if is_away { let _ = r.away.insert(block) }
     for (number, txn) in run {
         let .Some(taken) = r.there.remove(txn) else { continue }
         let s = taken
         if s.kept.remove(number) is .Some(old) { r.held -= old.len() + TAIL }
         r.there.insert(txn, s)
     }
+}
+
+/// Remember the file only after creating it, but before the first write
+/// can run out of space. Later spills must find that same file.
+priv fn Redone.open_redo(mut r: Redone, file: u64) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    let path = redo_path(r.path, file)
+    let id = r.own_files.lookup(file) ?? .None
+    let fd = if r.named { open_named_old(path, .ReadWriteCreate, mut id)? }
+        else { io(OPENING, try std.sys.Fs.open(path, .ReadWriteCreate))? }
+    r.own_files.insert(file, id)
+    fd
 }
 
 priv fn Redone.size_of(mut r: Redone, file: u64) -> u64 needs { std.sys.Fs } fails { Error } {
@@ -233,7 +245,10 @@ pub fn Redone.fetch(mut r: Redone, at: row.Past, mut into: Vec<u8>) needs { std.
 priv fn Redone.fetch_from(mut r: Redone, at: row.Past, is_away: bool, mut into: Vec<u8>) needs { std.sys.Fs } fails { Error } {
     if r.near_away != is_away { r.near.forget() }
     r.near_away = is_away
-    r.near.fetch(if is_away { redo_path(r.path, at.file) } else { history_path(r.path, at.file) }, at, r.block, mut into)?
+    if is_away {
+        let .Some(id) = r.own_files.lookup(at.file) else { fail .HistoryLost { file: at.file, offset: at.offset } }
+        r.near.fetch(redo_path(r.path, at.file), at, r.block, mut into, id)?
+    } else { r.near.fetch(history_path(r.path, at.file), at, r.block, mut into)? }
 }
 
 /// Makes the old version that a change saved, from the page as it was before.

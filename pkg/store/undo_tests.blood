@@ -47,6 +47,124 @@ priv fn old_of(txn: u64, prev: Option<row.Past>, key: [u8], body: [u8], at: row.
 
 priv fn remade(a: Again) -> Option<Vec<u8>> { if a.bytes.is_empty() { .None } else { .Some(a.bytes.clone()) } }
 
+/// Replay may spill only whole sectors. Give it one complete sector per push.
+priv fn redo_sector(at: row.Past, txn: u64 = 10) -> Vec<u8> {
+    let head = old_of(txn, .None, [1], [], at).len()
+    old_of(txn, .None, [1], Vec.zeroed_u8(SECTOR - head), at)
+}
+
+test "named replay leaves an occupied redo path alone on first spill" {
+    for linked in [false, true] {
+        provide { faultdisk.Disk, std.sys.SimFs } {
+            let base = sidecar_base(TREE_PATH, 9, true)
+            let path = redo_path(base, 1)
+            let r = Redone.new(base, 9, 4096, 16, true)
+            let at = row.Past { file: 1, offset: 0 }
+            let other = if linked { "kept" } else { path.clone() }
+            let saved: Vec<u8> = [7, 8, 9]
+            std.sys.Fs.write(other, saved)?
+            if linked { let _ = std.sim.Disk.run(.Symlink { target: other.clone(), link: path.clone() })? }
+            let spill = try r.push(10, at, .None, redo_sector(at))
+            r.close()
+            assert std.sys.Fs.exists(path)? && std.sys.Fs.read(other)? == saved
+            assert spill.is_err() && r.own_files.is_empty()
+        }
+    }
+}
+
+test "named replay checks its redo file on retry, read and cleanup" {
+    for replace in [false, true] {
+        provide { faultdisk.Disk, std.sys.SimFs } {
+            let base = sidecar_base(TREE_PATH, 9, true)
+            let path = redo_path(base, 1)
+            let r = Redone.new(base, 9, 4096, 16, true)
+            let at = row.Past { file: 1, offset: 0 }
+            let first = redo_sector(at)
+            // The name is taken, but the write runs out of room.
+            faultdisk.Control.fill(2)
+            r.push(10, at, .None, first)?
+            faultdisk.Control.make_space()
+            assert r.held > 0 && std.sys.Fs.stat(path)?.len == 0
+            // Another transaction triggers a retry of the first write.
+            let other = row.Past { file: 2, offset: 0 }
+            r.push(11, other, .None, redo_sector(other, 11))?
+            assert r.held == 0 && std.sys.Fs.read(path)? == first
+            if replace { replace_with_copy(path)? }
+            let got = try r.pop(10, at)
+            let next = row.Past { file: 1, offset: SECTOR.to_u32() }
+            let second = redo_sector(next)
+            let spill = try r.push(10, next, .None, second)
+            if replace {
+                assert got is .Err(.InUse) && spill is .Err(.InUse)
+            } else {
+                assert got? is .Some(bytes) && bytes == first
+                spill?
+                assert r.pop(10, next)? == .Some(second)
+            }
+            r.close()
+            assert std.sys.Fs.exists(path)? == replace
+            assert !std.sys.Fs.exists(redo_path(base, 2))?
+            if replace { assert std.sys.Fs.read(path)? == first }
+        }
+    }
+}
+
+test "named replay survives failed redo cleanup and a power cut during spill" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let (tree, path) = {
+            let OpenStore { store: s, writer: pw } = create_store_with(TREE_PATH, NEW_FILE, BARE_NAMED, 1)?
+            defer s.close()
+            let t = s.create_tree(7)?
+            let (w, x) = (Worker.new(s.page_size(), 4), Txn.new())
+            assert do_write(s, mut pw, mut w, mut x, t, 1, .Insert { body: number_body(11) })? is .Done
+            let _ = s.commit(mut w, mut x)?
+            // More than replay can keep, less than one history block.
+            for i in 0u64..28 {
+                let body = row_bytes(Cell { seed: 20 + i, len: 800, big: [] }, [])
+                assert do_write(s, mut pw, mut w, mut x, t, 1, .Update { body })? is .Done
+            }
+            s.flush()?
+            s.retire(mut w)
+            let .Some(at) = x.last else { assert false; return }
+            (t, redo_path(s.history.path, at.file))
+        }
+        faultdisk.Control.power_off(3)
+        let saved: Vec<u8> = [7, 8, 9]
+        std.sys.Fs.write(path, saved)?
+        faultdisk.Control.save(1)
+        faultdisk.Control.trace(true)
+        let OpenStore { store: first, writer: _ } = open_store_with(TREE_PATH, BARE_NAMED, 2)?
+        first.close()
+        let ops = faultdisk.Control.ops()
+        let (remove, write): (u64, u64) = (0, 0)
+        for i in 0..ops.len() {
+            if ops[i].path != path { continue }
+            if remove == 0 && ops[i].what is .Name { remove = i + 1 }
+            if ops[i].what is .Write { write = i + 1; break }
+        }
+        assert remove > 0 && remove < write && !std.sys.Fs.exists(path)?
+        // Opening by full path must respect the name in the file header too.
+        let how = Means { named: false, ..BARE_NAMED }
+        for (fault, at) in [(faultdisk.Fault.Error, remove), (.CutAfter, write)] {
+            assert faultdisk.Control.restore(1)
+            faultdisk.Control.arm(fault, at, 5)
+            let got = try {
+                let OpenStore { store: cut, writer: _ } = open_store_with(TREE_PATH, how, 2)?
+                cut.close()
+            }
+            assert got is .Err(.Io { .. })
+            if fault is .Error { assert std.sys.Fs.read(path)? == saved }
+        }
+        faultdisk.Control.power_off(5)
+        let OpenStore { store: s, writer: pw } = open_store_with(TREE_PATH, how, 3)?
+        defer s.close()
+        let v = View { at: s.snapshot(std.u64.MAX), txn: 0 }
+        defer s.let_go(v.at)
+        assert do_read_seen(s, mut pw, mut Worker.new(s.page_size(), 4), v, tree, 1)? == .Some(11)
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
 /// Makes old versions again in random places near each other, takes some back, and compares with a list of them.
 priv fn remake(mut r: std.rand.Rng, is_full: bool) -> u64 needs { std.sys.Fs, faultdisk.Control } fails { Error } {
     // One file has all its room, one is cut off in the middle of a block, as in a backup, and one is gone.
