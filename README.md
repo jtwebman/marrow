@@ -88,7 +88,7 @@ This is what's on `main`. The installers bring 0.2.0, which has all of it but wh
 
 These features are on `main`. Development builds can change their file layout between commits. Use fresh test databases when switching between incompatible builds.
 
-- **[Built-in ranges](docs/types.md#built-in-ranges)** represent intervals of integers, decimals, dates and timestamps. Use `@>` for containment and `&&` for overlap.
+- **[Built-in ranges](docs/types.md#built-in-ranges)** represent intervals of integers, decimals, dates and timestamps. Use `@>` for containment and `&&` for overlap. [Custom ranges](docs/types.md#custom-ranges) support 19 endpoint types.
 - **[Window functions](docs/queries.md#window-functions)** accept `IGNORE NULLS` for `lag`, `lead`, `first_value`, `last_value` and `nth_value`.
 - **[PL/pgSQL `DO` blocks](docs/plpgsql.md)** run anonymous blocks with variables, loops, dynamic SQL and exception handlers. Each block with a handler gets its own savepoint.
 - **[Named databases](docs/library.md#named-databases-in-a-directory)** in the shell and library have separate data files and write-ahead logs under one directory.
@@ -101,7 +101,7 @@ These features are on `main`. Development builds can change their file layout be
 
 ### Not yet
 
-Triggers, functions of your own, materialized views, additional extensions, serializable transactions, user-defined ranges, multiranges, `CREATE DATABASE`, `CREATE TABLE .. AS`, `EXPLAIN ANALYZE`, and some of what tools ask the system tables. **It's also slower than Postgres** ([how much](#how-fast-is-it)). [The backlog](BACKLOG.md) has the order they're coming in.
+Triggers, functions of your own, materialized views, additional extensions, serializable transactions, additional range subtypes and options, multiranges, `CREATE DATABASE`, `CREATE TABLE .. AS`, `EXPLAIN ANALYZE`, and some of what tools ask the system tables. **It's also slower than Postgres** ([how much](#how-fast-is-it)). [The backlog](BACKLOG.md) has the order they're coming in.
 
 ## How fast is it?
 
@@ -150,7 +150,7 @@ It isn't a port of Postgres or SQLite, and it uses its own file format. Tables a
 Work in progress includes
 
 1. TLS 1.2, further composite type checks and multiple databases in one server
-2. **Functions of your own and triggers** in PL/pgSQL, user-defined ranges, and serializable transactions
+2. **Functions of your own and triggers** in PL/pgSQL and serializable transactions
 3. **Search** that's built in, by words and by meaning
 4. **Tables made for time series,** databases in memory, and `marrow lint`
 5. **Speed,** once the features are there

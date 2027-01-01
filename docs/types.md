@@ -2,7 +2,7 @@
 
 `CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')` makes a type for a column that takes one of a few words. Most ORMs make them. This is how they work inside, and where they differ from Postgres.
 
-Marrow supports `CREATE TYPE .. AS ENUM`, `ALTER TYPE` (`ADD VALUE`, `RENAME VALUE`, `RENAME TO`, `SET SCHEMA` and `OWNER TO`) and `DROP TYPE`, enums and arrays of them in columns, defaults, checks, keys, indexes, parameters and `COPY`, comparing, sorting, `min` and `max`, casts, the `enum_` functions, `COMMENT ON TYPE`, `pg_type` and `pg_enum`, and dumps. See also [domains](#domains), [composite types](#composite-types) and [built-in ranges](#built-in-ranges).
+Marrow supports `CREATE TYPE .. AS ENUM`, `ALTER TYPE` (`ADD VALUE`, `RENAME VALUE`, `RENAME TO`, `SET SCHEMA` and `OWNER TO`) and `DROP TYPE`, enums and arrays of them in columns, defaults, checks, keys, indexes, parameters and `COPY`, comparing, sorting, `min` and `max`, casts, the `enum_` functions, `COMMENT ON TYPE`, `pg_type` and `pg_enum`, and dumps. See also [domains](#domains), [composite types](#composite-types), [built-in ranges](#built-in-ranges) and [custom ranges](#custom-ranges).
 
 ## What a value is
 
@@ -97,7 +97,27 @@ A null endpoint leaves that side open. `int4range(NULL, NULL)` covers all intege
 
 `*` takes the intersection, `+` the union and `-` the difference. A union or difference that would need two pieces raises `22000`. `range_merge(a, b)` gives the smallest range covering both, including any gap.
 
-B-tree indexes support equality and ordering. Equal numeric bounds with different scales have the same index key, and each stored value keeps its own scale. User-defined ranges, multiranges and GiST indexes are still pending.
+B-tree indexes support equality and ordering. Equal numeric bounds with different scales have the same index key, and each stored value keeps its own scale. Multiranges and GiST indexes are still pending.
+
+## Custom ranges
+
+Use `CREATE TYPE .. AS RANGE` to give a span its own name and choose the type of its endpoints.
+
+```sql
+CREATE TYPE stretch AS RANGE (subtype = float8);
+CREATE TABLE paths (id integer PRIMARY KEY, length stretch);
+INSERT INTO paths VALUES (1, stretch(1, 2, '[]'));
+SELECT length, lower(length), upper(length)
+FROM paths
+WHERE length @> 1.5::float8;
+-- [1,2] | 1 | 2
+```
+
+The two-argument constructor uses `[)`. The three-argument form takes the bounds as text. Custom ranges keep the bounds you supply, including for integer and date subtypes. For example, a custom integer range `(1,2)` stays `(1,2)`. PostgreSQL only converts such bounds when the type has a canonicalization function.
+
+Supported subtypes are `int2`, `int4`, `int8`, `float4`, `float8`, `numeric`, `date`, `time`, `timestamp`, `timestamptz`, `interval`, `boolean`, `uuid`, `bytea`, `oid`, `inet`, `cidr`, `macaddr` and `macaddr8`. You can use these ranges in arrays, keys, defaults and views. Look up the subtype in `pg_range.rngsubtype` and the two constructors in `pg_proc`.
+
+Only the `subtype` option is supported. Marrow rejects collatable and user-defined endpoint types and extra range options. It does not create a matching multirange type.
 
 ## What depends on a type
 
