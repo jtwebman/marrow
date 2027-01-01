@@ -99,6 +99,8 @@ marrow docs --json shop.db > schema.json
 
 Each table or view has its own heading and a list of columns with their types, nullability, defaults, generated expressions and comments. Keys, references, checks and indexes follow the columns. The document also lists domains, enums, composite types, ranges and standalone sequences. Names include the schema so you can distinguish tables with the same name. Line breaks and formatting characters in comments display as text.
 
+If the database is running on a server, connect with `psql` and run `\d+ public.tasks` to see column comments. Use `\dt+ public.tasks` to see the table comment.
+
 The JSON output uses the same structure as `marrow schema FILE --json`. Neither format includes sample rows. Review comments and default expressions before sharing the output.
 
 The file must already exist and be closed by other programs. Exit status 0 means success, 1 means the schema query failed and 2 means the arguments or database couldn't be used. To inspect a database that a server has open, use [`marrow schema --port`](#marrow-schema).
