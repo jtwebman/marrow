@@ -497,9 +497,11 @@ Before step 5, because everything should work before we test connections and spe
 - done when: random ones give the same as stock.
 
 ### S6-3s `CREATE TABLE .. AS` and `SELECT INTO`
-- status: todo
+- status: in progress
 - deps: S6-3
-- do: `CREATE TABLE [IF NOT EXISTS] t [(names)] AS query [WITH NO DATA]`, also with `TEMP`, of `EXECUTE` and `VALUES`, and `SELECT .. INTO t`. pandas, dbt and people at a prompt use them, and today both are `0A000`.
+- done: [`CREATE TABLE [IF NOT EXISTS] t [(names)] AS query [WITH [NO] DATA]`](docs/table-as.md) for permanent tables, including `VALUES`, `WITH` and parameters. The definition and rows share a transaction. The existing table and row formats are unchanged.
+- checked: PostgreSQL 19 and Marrow agreed on the tags, column names, types, type modifiers, collations and results of 72 generated queries. The tests cover rollback after a partial write, failed and skipped queries, permissions and crash recovery. The saved two-step `MERGE` script now uses its real source table.
+- left: `SELECT .. INTO t`, temporary tables, `AS EXECUTE` and explaining the statement.
 - done when: random queries made into tables give the same columns, types, collations and rows as stock, also with a crash in the middle.
 
 ### S6-4c An index for text that begins with something

@@ -88,6 +88,7 @@ This is what's on `main`. The installers bring 0.2.0, which has all of it but wh
 
 These features are on `main`. Development builds can change their file layout between commits. Use fresh test databases when switching between incompatible builds.
 
+- **[`CREATE TABLE AS`](docs/table-as.md)** saves a query or `VALUES` as a table. Use `WITH NO DATA` for just the columns.
 - [Serve a directory](docs/server.md#starting-with-a-database-directory) with `marrow serve --root ./data`. Connect to `postgres` to create or drop databases. Each has its own data file and WAL. The default budgets allow an app and its shadow database to stay open together.
 
 - **[Built-in ranges](docs/types.md#built-in-ranges)** represent intervals of integers, decimals, dates and timestamps. Use `@>` for containment and `&&` for overlap. [Custom ranges](docs/types.md#custom-ranges) support 19 endpoint types.
@@ -103,7 +104,7 @@ These features are on `main`. Development builds can change their file layout be
 
 ### Not yet
 
-Triggers, functions of your own, materialized views, additional extensions, additional range subtypes and options, multiranges, `CREATE TABLE .. AS`, `EXPLAIN ANALYZE`, and some of what tools ask the system tables. **It's also slower than Postgres** ([how much](#how-fast-is-it)). [The backlog](BACKLOG.md) has the order they're coming in.
+Triggers, functions of your own, materialized views, additional extensions, additional range subtypes and options, multiranges, temporary tables, `EXPLAIN ANALYZE`, and some of what tools ask the system tables. **It's also slower than Postgres** ([how much](#how-fast-is-it)). [The backlog](BACKLOG.md) has the order they're coming in.
 
 ## How fast is it?
 

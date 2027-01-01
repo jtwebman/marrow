@@ -814,6 +814,14 @@ def statement(n):
     if kind == "MERGESTMT":
         return group("merge", withs(n), table(n["relation"]), source(n["sourceRelation"]), labelled("on", expr(n["joinCondition"])),
                      *[merge_when(w) for w in n["mergeWhenClauses"]], returning(n["returningClause"]))
+    if kind == "CREATETABLEASSTMT":
+        into = n["into"]
+        if (into["accessMethod"] or into["onCommit"] != "0" or into["tableSpaceName"]
+                or into["rel"]["relpersistence"] != "p" or int(n["objtype"]) != 42):
+            raise Unknown("CREATE TABLE AS options")
+        return group("create-table", table(into["rel"]), flag(n["if_not_exists"], "if-not-exists"),
+                     settings("options", into["options"]), name_list(into["colNames"]) if into["colNames"] else "",
+                     ":as", statement(n["query"]), flag(into["skipData"], "no-data"))
     if kind == "CREATESTMT":
         return create_table(n)
     if kind == "VIEWSTMT":

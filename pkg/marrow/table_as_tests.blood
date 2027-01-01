@@ -1,0 +1,117 @@
+/// Tables built from query results.
+namespace marrow
+
+test "create table as keeps the query's names and types but takes no defaults or constraints" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", Options { memory_mb: 64, most_connections: 3 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("create table src(id int primary key, label varchar(6) collate \"C\" not null default 'seed'); insert into src values (1,'one'), (2,'two'), (3,'three')")?
+        let r = c.query("create table dest (k) as with picked as (select * from src where id >= $1) select * from picked order by id with data", [.Int4(2)])?
+        assert r.columns.is_empty() && r.tag == "SELECT 2"
+        assert asked(mut c, "select k,label from dest order by k") == "2|two/3|three"
+        assert asked(mut c, "select attname,atttypid,atttypmod,attcollation,attnotnull,atthasdef from pg_attribute where attrelid='dest'::regclass and attnum>0 order by attnum") == "k|23|-1|0|f|f/label|1043|10|950|f|f"
+        let _ = c.run("insert into dest (k) values (2), (null)")?
+        assert asked(mut c, "select count(*) from dest where label is null") == "2"
+        assert asked(mut c, "insert into dest values (1, 'toolong')") == "22001"
+        assert asked(mut c, "create table words as values (1,'red'),(2,'blue')") == "SELECT 2"
+        assert asked(mut c, "select column2 from words order by column1") == "red/blue"
+        assert asked(mut c, "create table emptyset as select * from src where false") == "SELECT 0"
+    }
+}
+
+test "create table as skips evaluation for no data and existing tables" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", Options { memory_mb: 64, most_connections: 3 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        assert asked(mut c, "create table dest as select 1/0 as k with no data") == "CREATE TABLE AS"
+        assert asked(mut c, "select count(k) from dest") == "0"
+        let _ = c.run("insert into dest values (12)")?
+        assert asked(mut c, "create table if not exists dest as select 1/0 as j") == "CREATE TABLE AS"
+        assert asked(mut c, "select k from dest") == "12"
+        let r = c.query("create table if not exists fresh as select k + $1 as n from dest", [.Int4(4)])?
+        assert r.tag == "SELECT 1" && asked(mut c, "table fresh") == "16"
+        assert asked(mut c, "create table if not exists bad as select 1/0 as n") == "22012"
+        assert asked(mut c, "select * from bad") == "42P01"
+        assert asked(mut c, "create table dest as select 1 as j") == "42P07"
+        assert asked(mut c, "create table bad (a,b) as select 1") == "42601"
+        assert asked(mut c, "create table bad as select 1 as n, 2 as n") == "42701"
+        assert asked(mut c, "create table bad as select 1 as xmin") == "42701"
+        assert asked(mut c, "create table bad as select * from missing with no data") == "42P01"
+        let _ = c.run("begin read only")?
+        assert asked(mut c, "create table bad as select 1 as x") == "25006"
+        let _ = c.run("rollback")?
+    }
+}
+
+test "create table as undoes all the rows and the definition on error or rollback" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", Options { memory_mb: 64, most_connections: 3 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("begin; savepoint before_copy")?
+        assert asked(mut c, "create table dest as select i, 1/(703-i) as n from generate_series(1,800) as g(i)") == "22012"
+        let _ = c.run("rollback to before_copy")?
+        assert asked(mut c, "create table dest as select i from generate_series(1,800) as g(i)") == "SELECT 800"
+        assert asked(mut c, "select count(*),sum(i) from dest") == "800|320400"
+        let _ = c.run("rollback")?
+        assert asked(mut c, "select * from dest") == "42P01"
+    }
+}
+
+test "create table as checks the rights to read the source and create the destination" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", Options { memory_mb: 64, most_connections: 3 })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("create role reader; create schema copies authorization reader; create table src(k int); insert into src values (5); set role reader")?
+        assert asked(mut c, "create table copies.dest as select k from public.src") == "42501"
+        let _ = c.run("reset role; grant select on src to reader; set role reader")?
+        assert asked(mut c, "create table public.dest as select k from public.src") == "42501"
+        assert asked(mut c, "create table copies.dest as select k from public.src") == "SELECT 1"
+        assert asked(mut c, "select k from copies.dest") == "5"
+    }
+}
+
+priv layer CopyQuery: faultdisk.Scenario needs { std.sys.Fs, std.sys.Clock, std.sys.Random, faultdisk.Ledger } {
+    fn setup() fails { faultdisk.Stopped } {}
+    fn run(script: u64) fails { faultdisk.Stopped } {
+        if (try copy_query(script)) is .Err(e) { fail faultdisk.Stopped { why: "${e.code} ${e.message}" } }
+    }
+    fn reopen(script: u64) -> faultdisk.Found {
+        match try copied_query(script) { .Ok(found) => found, .Err(e) => .Refused { why: "${e.code} ${e.message}" } }
+    }
+}
+
+priv fn copy_query(script: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, faultdisk.Ledger } fails { expr.Error } {
+    let db = open("app.db", FEW)?
+    defer db.close()
+    let c = db.connect()?
+    defer c.close()
+    let n = 300 + script % 500
+    faultdisk.Ledger.started(1)
+    let _ = c.run("create table dest as select i, i * 2 as j from generate_series(1,$n) as g(i)")?
+    faultdisk.Ledger.confirmed(1)
+}
+
+priv fn copied_query(script: u64) -> faultdisk.Found needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { expr.Error } {
+    if !((try std.sys.Fs.exists("app.db")).ok() ?? false) { return .Shows { commits: [] } }
+    let db = open("app.db", Options { create: false, memory_mb: 13 })?
+    defer db.close()
+    let c = db.connect()?
+    defer c.close()
+    let n = 300 + script % 500
+    match try c.query("select count(*),count(distinct i),count(*) filter (where i between 1 and $n and j = i * 2) from dest", []) {
+        .Ok(r) => if shown(r) == "$n|$n|$n" { .Shows { commits: [1] } } else { .Broken { why: "expected $n complete rows, got ${shown(r)}" } }
+        .Err(e) => if e.code == "42P01" { .Shows { commits: [] } } else { .Refused { why: "${e.code} ${e.message}" } }
+    }
+}
+
+test "create table as survives a crash with the whole result or no table" (seed: u64) {
+    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Live, CopyQuery } { faultdisk.random(seed, 1, 8).expect_passed() }
+}
