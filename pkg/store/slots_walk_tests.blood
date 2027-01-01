@@ -1,98 +1,4 @@
-/// Whether every slot that counts as used has exactly one page, list or map page in it.
 namespace store
-
-/// A map page that isn't looked at yet, and where it's on disk.
-priv struct Unseen { level: u8, index: u64, spot: Option<Spot> }
-
-/// What has which slot.
-priv struct Tenants { by_slot: Map<u64, str>, wrong: Vec<str> }
-
-priv fn Tenants.add(mut t: Tenants, w: PageWriter, slot: u64, who: str) {
-    if t.by_slot.lookup(slot) is .Some(other) { t.wrong.push("slot $slot has $other and $who") }
-    if !w.slots.live.has(slot) { t.wrong.push("slot $slot of $who counts as free") }
-    t.by_slot.insert(slot, who.clone())
-}
-
-/// A map page as it is in memory, or `.None` if it isn't there. This doesn't touch the cache, so what's checked goes on as
-/// it would have.
-priv fn in_memory(p: Pager, number: u64) -> Option<Vec<u8>> {
-    let at = p.cache.seek(number, NO_PAGE)
-    if at == NO_PAGE { return .None }
-    let frames: [Frame] = p.cache.frames.view_linear()
-    frames[at].body.with { mut b => if b.has_page(number) { Option<Vec<u8>>.Some(b.bytes.clone()) } else { Option<Vec<u8>>.None } }
-}
-
-/// The highest map pages in memory that nothing points to yet. They may point to others.
-priv fn unplaced(p: Pager, seen: Set<u64>) -> Vec<Unseen> {
-    let out: Vec<Unseen> = []
-    let highest: u8 = 0
-    for frame in 0..p.cache.frames() {
-        let page = p.cache.page_in(frame)
-        if page == NO_PAGE || !is_map_page(page) || seen.contains(page) { continue }
-        let level = level_of(page)
-        if level < highest { continue }
-        if level > highest { out.clear() }
-        highest = level
-        out.push(Unseen { level, index: page & (1 << LEVEL_SHIFT) - 1, spot: .None })
-    }
-    out
-}
-
-/// What's wrong with the slots as the map has it right now, or nothing.
-fn slots_wrong(p: Pager, w: PageWriter) -> Vec<str> needs { std.sys.Fs } fails { Error } {
-    let t = Tenants { by_slot: Map.new<u64, str>(), wrong: [] }
-    for slot in w.bits_slots { t.add(w, slot, "a list") }
-    let top = p.top()
-    if top.levels == 0 { return t.wrong.clone() }
-    let per = entries_per_page(p.file.page_size)
-    let left: Vec<Unseen> = [Unseen { level: top.levels - 1, index: 0, spot: top.spot }]
-    let seen: Set<u64> = Set.new<u64>()
-    loop {
-        // A new one gets its place in the map only when it's written.
-        if left.is_empty() { left = unplaced(p, seen) }
-        let .Ok(x) = try left.pop() else { break }
-        let number = map_page_number(x.level, x.index)
-        let _ = seen.insert(number)
-        if x.spot is .Some(spot) { t.add(w, spot.slot, "map page ${x.index} of level ${x.level}") }
-        let bytes: Vec<u8> = match in_memory(p, number) {
-            .Some(b) => b.clone()
-            .None => {
-                let .Some(spot) = x.spot else { continue }
-                let read = std.bytes.Bytes.with_capacity(p.file.page_size)
-                match try p.file.read_page(number, spot, mut read) {
-                    .Ok(_) => read.view_of().to_vec()
-                    .Err(_) => {
-                        t.wrong.push("map page ${x.index} of level ${x.level} can't be read from slot ${spot.slot}")
-                        continue
-                    }
-                }
-            }
-        }
-        for i in 0..per {
-            let e = (try read_entry(bytes, i)).ok() ?? .Unused
-            let index = x.index * per + i
-            if x.level > 0 {
-                let spot: Option<Spot> = if e is .Live { spot } { .Some(spot) } else { .None }
-                if spot.is_some() { left.push(Unseen { level: x.level - 1, index, spot }) }
-            } else if e is .Live { spot } { t.add(w, spot.slot, "page $index") }
-        }
-    }
-    if t.by_slot.len() != w.slots.live.used() { t.wrong.push("${w.slots.live.used()} slots count as used, but ${t.by_slot.len()} are") }
-    t.wrong.clone()
-}
-
-/// Whether each changed map page has a note of its frame, and no note is about anything else.
-fn notes_hold(p: Pager, w: PageWriter) -> bool {
-    let frames: [Frame] = p.cache.frames.view_linear()
-    let changed: u64 = 0
-    for i in 0..p.cache.frames() {
-        let page = p.cache.page_in(i)
-        if page == NO_PAGE || !is_map_page(page) || !(frames[i].body.with { mut b => b.changed_from.is_some() }) { continue }
-        changed += 1
-        if w.map_changes.lookup(page) != .Some(i) { return false }
-    }
-    changed == w.map_changes.len()
-}
 
 priv fn must_add_up(p: Pager, w: PageWriter, when: str) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
     let wrong = slots_wrong(p, w)?
@@ -256,5 +162,34 @@ test "if the writer finds another page where a changed map page should be, it st
             assert fetch(p, mut w, page)? is .Loaded
             assert stamped(p, page) == .Some((page, 1))
         }
+    }
+}
+
+test "slot checks notice a missing note, a phantom owner and a clean map page unlike disk" {
+    provide { std.sys.MemFs } {
+        let OpenPager { pager: p, writer: w, header: _, pages: _, txns: _ } = open_pager(create_file(PATH, NewFile { page_size: 4096, database: 99 })?, MIN_FRAMES)?
+        defer p.close()
+        check_slots(p, w, true)?
+        let slot = w.slots.live.len()
+        w.slots.live.grow(slot + 1)
+        w.slots.live.add(slot)
+        assert !slots_wrong(p, w)?.is_empty()
+        w.slots.live.remove(slot)
+        w.slots.live.shrink(slot)
+        put_new(p, mut w, 0, 1, 1)?
+        write_all(p, mut w)?
+        let page = map_page_number(0, 0)
+        let frame = p.cache.seek(page, NO_PAGE)
+        assert frame != NO_PAGE && notes_hold(p, w)
+        let _ = w.map_changes.remove(page)
+        assert !notes_hold(p, w)
+        w.map_changes.insert(page, frame)
+        check_slots(p, w, false)?
+        save_far(p, mut w, 2)?
+        check_slots(p, w, true)?
+        let frames: [Frame] = p.cache.frames.view_linear()
+        frames[frame].body.with { mut b => b.bytes[PAGE_HEAD + 8] ^= 1 }
+        let wrong = slots_wrong(p, w)?
+        assert wrong.len() == 1 && wrong[0].contains("differs from slot")
     }
 }

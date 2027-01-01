@@ -1,0 +1,114 @@
+/// Whether every slot that counts as used has exactly one page, list or map page in it.
+namespace store
+
+/// A map page that isn't looked at yet, and where it's on disk.
+priv struct Unseen { level: u8, index: u64, spot: Option<Spot> }
+
+/// What has which slot.
+priv struct Tenants { by_slot: Map<u64, str>, wrong: Vec<str> }
+
+priv fn Tenants.add(mut t: Tenants, w: PageWriter, slot: u64, who: str) {
+    if t.by_slot.lookup(slot) is .Some(other) { t.wrong.push("slot $slot has $other and $who") }
+    if !w.slots.live.has(slot) { t.wrong.push("slot $slot of $who counts as free") }
+    t.by_slot.insert(slot, who.clone())
+}
+
+/// A map page as it is in memory, or `.None` if it isn't there. This doesn't touch the cache, so what's checked goes on as
+/// it would have.
+priv fn in_memory(p: Pager, number: u64) -> Option<(Vec<u8>, bool)> {
+    let at = p.cache.seek(number, NO_PAGE)
+    if at == NO_PAGE { return .None }
+    let frames: [Frame] = p.cache.frames.view_linear()
+    frames[at].body.with { mut b => if b.has_page(number) { Option<(Vec<u8>, bool)>.Some((b.bytes.clone(), b.changed_from.is_some())) } else { Option<(Vec<u8>, bool)>.None } }
+}
+
+/// The highest map pages in memory that nothing points to yet. They may point to others.
+priv fn unplaced(p: Pager, seen: Set<u64>) -> Vec<Unseen> {
+    let out: Vec<Unseen> = []
+    let highest: u8 = 0
+    for frame in 0..p.cache.frames() {
+        let page = p.cache.page_in(frame)
+        if page == NO_PAGE || !is_map_page(page) || seen.contains(page) { continue }
+        let level = level_of(page)
+        if level < highest { continue }
+        if level > highest { out.clear() }
+        highest = level
+        out.push(Unseen { level, index: page & (1 << LEVEL_SHIFT) - 1, spot: .None })
+    }
+    out
+}
+
+priv fn Tenants.check_count(mut t: Tenants, w: PageWriter) {
+    if t.by_slot.len() != w.slots.live.used() { t.wrong.push("${w.slots.live.used()} slots count as used, but ${t.by_slot.len()} are") }
+}
+
+/// What's wrong with the slots as the map has it right now, or nothing.
+fn slots_wrong(p: Pager, w: PageWriter) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let t = Tenants { by_slot: Map.new<u64, str>(), wrong: [] }
+    for slot in w.bits_slots { t.add(w, slot, "a list") }
+    let top = p.top()
+    if top.levels == 0 {
+        t.check_count(w)
+        return t.wrong.clone()
+    }
+    let per = entries_per_page(p.file.page_size)
+    let left: Vec<Unseen> = [Unseen { level: top.levels - 1, index: 0, spot: top.spot }]
+    let seen: Set<u64> = Set.new<u64>()
+    loop {
+        // A new one gets its place in the map only when it's written.
+        if left.is_empty() { left = unplaced(p, seen) }
+        let .Ok(x) = try left.pop() else { break }
+        let number = map_page_number(x.level, x.index)
+        let _ = seen.insert(number)
+        if x.spot is .Some(spot) { t.add(w, spot.slot, "map page ${x.index} of level ${x.level}") }
+        let cached = in_memory(p, number)
+        let bytes: Vec<u8> = if cached is .Some((b, changed)) && changed { b.clone() } else {
+            let .Some(spot) = x.spot else {
+                t.wrong.push("map page $number has neither a slot nor a changed frame")
+                continue
+            }
+            let read = std.bytes.Bytes.with_capacity(p.file.page_size)
+            let _ = p.file.read_page(number, spot, mut read)?
+            // The cache does not get the checksum and LSN that seal the page for disk.
+            if cached is .Some((b, _)) && b[PAGE_HEAD..] != read.view_of()[PAGE_HEAD..] {
+                t.wrong.push("clean map page $number differs from slot ${spot.slot}")
+            }
+            read.view_of().to_vec()
+        }
+        for i in 0..per {
+            let e = (try read_entry(bytes, i)).ok() ?? {
+                t.wrong.push("invalid entry $i on map page $number")
+                continue
+            }
+            let index = x.index * per + i
+            if x.level > 0 {
+                let spot: Option<Spot> = if e is .Live { spot } { .Some(spot) } else { .None }
+                if spot.is_some() { left.push(Unseen { level: x.level - 1, index, spot }) }
+            } else if e is .Live { spot } { t.add(w, spot.slot, "page $index") }
+        }
+    }
+    t.check_count(w)
+    t.wrong.clone()
+}
+
+/// Whether each changed map page has a note of its frame, and no note is about anything else.
+fn notes_hold(p: Pager, w: PageWriter) -> bool {
+    let frames: [Frame] = p.cache.frames.view_linear()
+    let changed: u64 = 0
+    for i in 0..p.cache.frames() {
+        let page = frames[i].body.with { mut b => if b.changed_from.is_some() { b.page } else { NO_PAGE } }
+        if page == NO_PAGE || !is_map_page(page) { continue }
+        changed += 1
+        if w.map_changes.lookup(page) != .Some(i) { return false }
+    }
+    changed == w.map_changes.len()
+}
+
+/// Used by the temporary build from scripts/slot_check.py. I/O failures go back to the caller,
+/// including simulated read errors. A disagreement on a readable map is a test failure.
+fn check_slots(p: Pager, w: PageWriter, saved: bool) needs { std.sys.Fs } fails { Error } {
+    assert notes_hold(p, w)
+    if saved { assert w.map_changes.len() == 0 }
+    let wrong = slots_wrong(p, w)?
+    assert wrong.is_empty()
+}
