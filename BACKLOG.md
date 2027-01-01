@@ -446,6 +446,7 @@ Before step 5, because everything should work before we test connections and spe
 ### S6-3m What's left of rows as values
 - status: todo
 - deps: S6-3h
+- checked: whole-row equality now refuses a field such as `json` when comparison reaches it. Two diagnostics still name different types from PostgreSQL 19. Given `d(id int, k json)`, `array[d] = array[d]` names `json` instead of `d`, and `d < d` names `d` instead of `json`. Both report 42883.
 - do: whole rows of `old` and `new` in `RETURNING`, `name(t)` as another way to write `t.name`, `UNION` and `CASE` of rows whose fields have different types, sorting rows by another collation, rows made in definitions (`Part.is_kept`: their shapes must be numbered with the statement's, and dumps must write them), and the whole row of a full join that's inside another outer join. Each gets `0A000` or, for `name(t)`, `42883` until then. Columns that hold rows need types that people make (`CREATE TYPE .. AS (..)`), so they aren't part of this.
 - also (from S6-3i): each step that has a row at hand holds a copy of its long values, 0.6 to 1.6 MB more for an array of 300 KB. Less needs values that several rows share, or working out before a join what needs one side only.
 - done when: `KIND=whole` asks for them too and gives the same as stock.
