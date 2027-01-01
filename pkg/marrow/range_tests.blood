@@ -1,0 +1,117 @@
+/// Client-visible range behavior, including values read back from primary keys.
+namespace marrow
+
+test "built-in ranges, arrays, keys and catalog entries survive reopening" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        {
+            let db = open("ranges.db", FEW)?
+            defer db.close()
+            let c = db.connect()?
+            defer c.close()
+            says(mut c, "create table spans (n numrange primary key, slots int4range[], dates daterange)", "CREATE TABLE")
+            says(mut c, "create index ix on spans (dates range_ops desc)", "CREATE INDEX")
+            says(mut c, "insert into spans values (numrange(1.00,3.50,'[]'),array[int4range(0,2,'(]'),'empty'::int4range],daterange('2027-01-01','2027-01-02','[]'))", "INSERT 0 1")
+            says(mut c, "insert into spans values ('[1,3.5]',null,null)", "23505 duplicate key value violates unique constraint \"spans_pkey\"")
+        }
+        let db = open("ranges.db", Options { create: false, ..FEW })?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        says(mut c, "select n,slots,dates from spans where n='[1,3.5]'", "[1.00,3.50]|{\"[1,3)\",empty}|[2027-01-01,2027-01-03)")
+        says(mut c, "select lower(n), upper(n), slots[1] @> 1, 3 <@ slots[1], isempty(slots[2]), dates @> date '2027-01-02' from spans", "1.00|3.50|t|f|t|t")
+        says(mut c, "select typname, typtype, typarray::regtype, typcategory from pg_type where typname='int4range'", "int4range|r|int4range[]|R")
+        says(mut c, "select rngtypid::regtype, rngsubtype::regtype, pg_get_function_arguments(rngconstruct2), pg_get_function_arguments(rngconstruct3) from pg_range where rngtypid=3904", "int4range|integer|integer, integer|integer, integer, text")
+        says(mut c, "select c.opcname from pg_index i join pg_opclass c on c.oid=i.indclass[0] where i.indrelid='spans'::regclass", "range_ops/range_ops")
+        says(mut c, "select pg_typeof(lower(tsrange(null,null))), pg_typeof(upper(tstzrange(null,null))), pg_typeof(upper(int8range(2,4)))", "timestamp without time zone|timestamp with time zone|bigint")
+    }
+}
+
+test "built-in ranges keep open ends, scales and empty values distinct" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("ranges.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        says(mut c, "select a*b, a+b, range_merge(a,b) from (select '[1.0,2.50]'::numrange a, '[1.00,2.5]'::numrange b) t", "[1.0,2.50]|[1.00,2.5]|[1.00,2.5]")
+        says(mut c, "select a @> b,b @> a,a && b,lower_inf(a),upper_inf(a),lower_inf(b),upper_inf(b),a-b from (select int4range(null,null) a,'empty'::int4range b) t", "t|f|f|t|t|f|f|(,)")
+        says(mut c, "select a -|- b, a && b, a -|- c, a && c, a -|- d, a && d from (select '(1,2)'::numrange a,'[2,3]'::numrange b,'(2,3)'::numrange c,'[1,2]'::numrange d) t", "t|f|f|f|f|t")
+        says(mut c, "select int4range(1,3)+int4range(4,5)", "22000 result of range union would not be contiguous")
+        says(mut c, "select int4range(1,5)-int4range(2,3)", "22000 result of range difference would not be contiguous")
+        says(mut c, "select int4range(1,2,'abc')", "42601 invalid range bound flags")
+        says(mut c, "select int4range(1,2,null)", "22000 range constructor flags argument must not be null")
+        says(mut c, "select 3::bigint <@ int4range(1,3)", "42883 operator does not exist: bigint <@ int4range")
+        says(mut c, "select int4range(1,3) @> '[1,2)'", "t")
+    }
+}
+
+test "built-in ranges survive text, CSV and binary COPY in fragments" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("copy.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let r = std.rand.seeded(7)
+        says(mut c, "create table t (id int primary key, a int4range[], b int8range, c numrange, d daterange, e tsrange, f tstzrange)", "CREATE TABLE")
+        says(mut c, "insert into t values (1,array[int4range(1,2),null,'empty'::int4range],int8range(4294967297,null),'[0.00,2.50]','(,infinity]','[2000-01-01,2000-01-02)','(,2026-12-31 19:00-05]'),(2,null,'empty',null,'(,)','empty','(,)')", "INSERT 0 2")
+        let rows = asked(mut c, "select * from t order by id")
+        assert rows.contains("4294967297") && rows.contains("0.00,2.50")
+        for how in ["", "(format csv, header)", "(format binary)"] {
+            let out = std.bytes.Bytes.new()
+            c.copy_out("copy t to stdout $how")?
+            while c.take_data(mut out)? {}
+            assert c.tag() == "COPY 2"
+            says(mut c, "truncate t", "TRUNCATE TABLE")
+            std.test.assert_eq(how, loaded(mut c, "copy t from stdin $how", out, mut r), "COPY 2")
+            std.test.assert_eq(how, asked(mut c, "select * from t order by id"), rows)
+        }
+    }
+}
+
+priv layer RangeChanges: faultdisk.Scenario needs { std.sys.Fs, std.sys.Clock, std.sys.Random, faultdisk.Ledger } {
+    fn setup() fails { faultdisk.Stopped } {
+        if (try start_ranges()) is .Err(e) { fail faultdisk.Stopped { why: "${e.code} ${e.message}" } }
+    }
+    fn run(script: u64) fails { faultdisk.Stopped } {
+        if (try change_ranges()) is .Err(e) { fail faultdisk.Stopped { why: "${e.code} ${e.message}" } }
+    }
+    fn reopen(script: u64) -> faultdisk.Found {
+        match try recovered_ranges() { .Ok(found) => found, .Err(e) => .Refused { why: "${e.code} ${e.message}" } }
+    }
+}
+
+priv fn start_ranges() needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { expr.Error } {
+    let db = open("ranges.db", FEW)?
+    defer db.close()
+    let c = db.connect()?
+    defer c.close()
+    let _ = c.run("create table spans (n numrange primary key, r int4range); insert into spans values ('[1.00,2.50]','[1,1]')")?
+}
+
+priv fn change_ranges() needs { std.sys.Fs, std.sys.Clock, std.sys.Random, faultdisk.Ledger } fails { expr.Error } {
+    let db = open("ranges.db", Options { create: false, ..FEW })?
+    defer db.close()
+    let c = db.connect()?
+    defer c.close()
+    faultdisk.Ledger.started(1)
+    let _ = c.run("update spans set n='(,4.00)', r='empty' where n='[1,2.5]'")?
+    faultdisk.Ledger.confirmed(1)
+}
+
+priv fn recovered_ranges() -> faultdisk.Found needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { expr.Error } {
+    let db = open("ranges.db", Options { create: false, ..FEW })?
+    defer db.close()
+    let c = db.connect()?
+    defer c.close()
+    let state = shown(c.query("select n,r from spans", [])?)
+    match state {
+        "[1.00,2.50]|[1,2)" => .Shows { commits: [] }
+        "(,4.00)|empty" => .Shows { commits: [1] }
+        _ => .Broken { why: "unexpected range state $state" }
+    }
+}
+
+test "built-in ranges recover the primary key and row together after a failed flush or crash" {
+    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Live, RangeChanges } {
+        faultdisk.sweep(faultdisk.Plan { faults: [.CutBefore, .Error], seeds: 1 }).expect_passed()
+    }
+}
