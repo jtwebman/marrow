@@ -222,11 +222,11 @@ Along with the full checks in `docs/building.md`, run the following once a relea
 - note: measured 2026-12-29 on this PC. A `GROUP BY` on 864 rows with texts of 9,000 characters takes 4.2 s, of which the processor works 0.8 s; on Linux 0.17 s, stock Postgres there 0.08 s. Without Marrow, 18 MB in blocks of 64 KB: 1.2 to 1.5 s when the file is opened for each, 0.01 s with one handle.
 
 ### S2-8n A repeatable read and tables that others change: what's left
-- status: todo
+- status: doing
 - deps: S2-8j
-- do: rule R57 (`docs/storage.md`) holds, and a8094's review couldn't break it. Smaller things from that review, and one that a1c8 saw. 1. Nothing holds a caller of `Store.lock_as_it_is` to the reason it gives, above all `.AsksLater`: let the type force it, so that `Change` can't begin its tasks without having asked. 2. `40001` though the table is the same, because the other transaction only held it strongly and changed something else: `LOCK TABLE t IN SHARE MODE` and then `CREATE TABLE`, `ADD COLUMN IF NOT EXISTS` of a column that's there, or an index that was undone with a savepoint. 3. The list of tables that changed (`Changing`) isn't counted against the memory budget. It keeps 4,096 at most, which should be 100 to 200 KB (not measured).
 - done: creating or moving an object into another session's new schema now gives `40001` if the schema is newer than the transaction's snapshot. Two connections in `pkg/marrow/held_tests.blood` cover a table, a range, a move, a successful retry, read committed and the transaction's own schema.
-- done when: a caller that forgets the check doesn't compile or fails at once, and tests show that none of these gives `40001` without need or a table that can't be found.
+- done: `Change.work` requires checked definition locks. A lock from a separate statement, an entirely skipped `ALTER TABLE` and an index rolled back to a savepoint no longer cause unnecessary retries. A mixed alteration and an index created before a savepoint still invalidate older snapshots.
+- do: count the memory for `Changing` against the budget, including when a statement changes more than 4,096 objects. Keep the conservative answer for objects that no longer fit.
 
 ### S2-8m Open a database whose log lost a region's headers
 - status: todo
