@@ -389,7 +389,10 @@ Along with the full checks in `docs/building.md`, run the following once a relea
 - deps: S4-1, S2-8b
 - `pg_catalog.marrow_health` samples the connected database once per statement. It reports memory and temporary space usage and limits, database size, connected sessions, the oldest transaction, pending WAL bytes and stalled or stopped writers. No on-disk change.
 - With psycopg 3, a prepared query counted one, two and one connections as a second client came and went. An idle transaction was visible until rollback. With 195 prepared statements, the view remained readable above 90% of a 32 MB budget. After `DEALLOCATE ALL`, usage returned to within 1 KB of the starting value. A scrollable cursor used 6,193,152 temporary bytes and rollback freed all of them.
-- The remaining work includes disk free space (S2-8e), damage reporting, the 80/85/90/95% actions in `plan.md` and spare admin connections.
+- At 80% of a database's memory budget, `marrow_health.memory_warning` is true. The server logs it once a minute per open database at most. Active clients receive a Postgres warning (`01000`) at most once a minute per connection, subject to `client_min_messages`. `memory_fixed_bytes` shows how much was reserved at open.
+- With psycopg 3, 226 prepared statements in a child took usage above 90% of 32 MB. Only the child logged a warning. Two clients each got one warning, a quiet connection got none and `DEALLOCATE ALL` cleared the flag. A 16 MB database still under pressure warned on the first statement and again after 61 seconds.
+- The memory warning checks passed on Windows (20 focused tests) and Linux (18). These include 13 MB databases that warn on the first statement. The PL/pgSQL tests check that initial warning before comparing the exact notices from each block.
+- The remaining work includes disk free space and warnings (S2-8e), damage reporting, the 85/90/95% actions in `plan.md` and spare admin connections.
 - done when: floods of connections, tiny memory and a full disk give the right errors, and it recovers by itself.
 
 ### S4-5 Prove ACID on the real server

@@ -57,7 +57,7 @@ Run `SELECT * FROM pg_catalog.marrow_health` in the shell, through a Postgres dr
 ```sql
 SELECT datname, connections, oldest_xact_start,
        round(100.0 * memory_used_bytes / memory_limit_bytes, 1) AS memory_pct,
-       memory_used_bytes, memory_limit_bytes,
+       memory_used_bytes, memory_fixed_bytes, memory_limit_bytes, memory_warning,
        temp_used_bytes, temp_limit_bytes,
        wal_pending_bytes, wal_stuck, wal_stopped, history_stopped
 FROM marrow_health;
@@ -65,8 +65,12 @@ FROM marrow_health;
 
 - `datname` and `datid` identify the current database. `connections` includes the connection running the query. `oldest_xact_start` includes idle transactions and can be the start of the health query itself.
 - `database_bytes` counts pages in use, as `pg_database_size(current_database())` does. It excludes the WAL and temporary files. Filesystem free space is still unavailable.
-- `memory_used_bytes` counts memory charged to the database, including its fixed allocations. `temp_used_bytes` counts temporary blocks in use. The limits use bytes. A temporary limit too large for a SQL `bigint` is `NULL`.
+- `memory_used_bytes` counts memory charged to the database, including `memory_fixed_bytes`, the amount reserved when the database opens. With a very small budget, even an idle database can reach the warning threshold. `temp_used_bytes` counts temporary blocks in use. Limits are in bytes. A limit too large for a SQL `bigint` is `NULL`.
 - `wal_pending_bytes` estimates how much log data awaits a flush. `wal_stuck` means a flush failed. Check available disk space. `wal_stopped` and `history_stopped` indicate that the respective writer stopped after an error. Check the storage error before reopening the database.
+
+At 80% of the memory budget, `memory_warning` turns true. The server logs a warning for that database and active clients receive a Postgres `WARNING` (SQLSTATE `01000`) when starting a statement. Each open database logs at most once a minute. Each connection gets at most one memory warning a minute. The flag clears as soon as a sample falls below 80%. The warning alone doesn't cancel any work.
+
+Check for unused prepared statements and cursors, or increase `--memory` at the next restart. To suppress warnings on one connection, run `SET client_min_messages = error`. This also suppresses other warnings and notices on that connection.
 
 Each execution takes a fresh sample. Repeated references in one statement use the same sample. Counters can change while Marrow collects them. The view does not run a corruption check or expose individual sessions' SQL.
 
