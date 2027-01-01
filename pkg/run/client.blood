@@ -14,7 +14,16 @@ pub enum State {
 
 /// How a transaction reads.
 @derive(Copy, Eq)
-struct Modes { keeps_snapshot: bool, read_only: bool }
+struct Modes { isolation: sql.Isolation, read_only: bool, deferrable: bool = false }
+
+fn Modes.level(m: Modes) -> str {
+    match m.isolation {
+        .Serializable => "serializable"
+        .RepeatableRead => "repeatable read"
+        .ReadCommitted => "read committed"
+        .ReadUncommitted => "read uncommitted"
+    }
+}
 
 /// What the settings come to: how transactions begin, and how long things may take.
 @derive(Copy)
@@ -219,7 +228,7 @@ priv enum Phase { Start, Meet, Become, Recall, Show, Look, Keep, Call, Permit, P
 pub fn Client.limit_looks(mut c: Client, n: u64) { c.most_looks = .Some(n) }
 
 pub fn Client.new(move session: catalog.Session, most_memory: u64) -> Client {
-    let modes = Modes { keeps_snapshot: false, read_only: false }
+    let modes = Modes { isolation: .ReadCommitted, read_only: false }
     // Until someone keeps the time for it.
     let all = settings.Settings.new()
     for name in ["transaction_timeout", "tcp_keepalives_idle", "tcp_keepalives_interval", "tcp_keepalives_count"] { all.at_login(name, "0") }
@@ -484,6 +493,8 @@ pub fn Client.refuse(mut c: Client, move error: expr.Error) {
 /// What `End` asked for didn't work. The transaction is over all the same, and nobody knows whether a commit will be
 /// there once the database is opened again.
 pub fn Client.end_failed(mut c: Client, move error: expr.Error) {
+    // A failed COMMIT AND CHAIN never opens the successor.
+    if c.settles is .Some(.Keep) { c.state = .Idle }
     c.answer = .Some(.Error { error })
     c.doing = .Say
 }
@@ -1061,10 +1072,10 @@ priv fn Client.begin_statement(mut c: Client, s: store.Store, numbers: RowNumber
         }
         .SetTransaction { modes, session } => {
             if session {
-                if modes.isolation is .Some(.Serializable) { return c.fail_with("0A000", "not supported yet: serializable transactions") }
                 let new = changed_modes(c.usual.modes, modes)
-                if modes.isolation is .Some(_) { c.settings.set("default_transaction_isolation", if new.keeps_snapshot { "repeatable read" } else { "read committed" }, false) }
+                if modes.isolation is .Some(_) { c.settings.set("default_transaction_isolation", new.level(), false) }
                 if modes.read_only is .Some(on) { c.settings.set("default_transaction_read_only", if on { "on" } else { "off" }, false) }
+                if modes.deferrable is .Some(on) { c.settings.set("default_transaction_deferrable", if on { "on" } else { "off" }, false) }
                 c.usual = Usual { modes: new, ..c.usual }
                 c.finish_with("SET")
                 return .None
@@ -1163,21 +1174,23 @@ priv fn Client.savepoint(c: Client, name: str) -> Option<u64> {
 }
 
 priv fn changed_modes(old: Modes, m: sql.Modes) -> Modes {
-    let keeps = if m.isolation is .Some(level) { level is .RepeatableRead } else { old.keeps_snapshot }
-    Modes { keeps_snapshot: keeps, read_only: m.read_only ?? old.read_only }
+    Modes { isolation: m.isolation ?? old.isolation, read_only: m.read_only ?? old.read_only, deferrable: m.deferrable ?? old.deferrable }
 }
 
 /// Changes how the current transaction reads, or says why not.
 priv fn Client.set_modes(mut c: Client, m: sql.Modes) -> Option<expr.Error> {
-    if m.isolation is .Some(.Serializable) { return .Some(unsupported("serializable transactions", 0)) }
     c.enter_modes(changed_modes(c.modes, m))
 }
 
 fn Client.enter_modes(mut c: Client, new: Modes) -> Option<expr.Error> {
     let begun = c.has_read
-    if new.keeps_snapshot != c.modes.keeps_snapshot {
+    if new.isolation != c.modes.isolation {
         if begun { return .Some(refused("25001", "SET TRANSACTION ISOLATION LEVEL must be called before any query")) }
         if c.savepoints.len() > 0 { return .Some(refused("25001", "SET TRANSACTION ISOLATION LEVEL must not be called in a subtransaction")) }
+    }
+    if new.deferrable != c.modes.deferrable {
+        if begun { return .Some(refused("25001", "SET TRANSACTION [NOT] DEFERRABLE must be called before any query")) }
+        if c.savepoints.len() > 0 { return .Some(refused("25001", "SET TRANSACTION [NOT] DEFERRABLE must not be called in a subtransaction")) }
     }
     if c.modes.read_only && !new.read_only {
         if c.savepoints.len() > 0 { return .Some(refused("25001", "cannot set transaction read-write mode inside a read-only transaction")) }
@@ -1277,8 +1290,10 @@ priv fn Client.finish(mut c: Client, s: store.Store) -> Option<Reply> {
 priv fn Client.keep_snapshot(mut c: Client, s: store.Store) {
     if c.describes && c.peeks { return }
     c.has_read = true
-    if c.modes.keeps_snapshot && c.kept.is_none() { c.kept = .Some(s.snapshot(c.until)) }
-    if c.kept is .Some(at) { c.txn.keep_to(at) }
+    // Every serializable writer validates at commit, so a read-only
+    // serializable transaction can always use the first durable snapshot.
+    if c.modes.isolation is .RepeatableRead | .Serializable && c.kept.is_none() { c.kept = .Some(s.snapshot(c.until)) }
+    if c.kept is .Some(at) { c.txn.keep_to(at, c.modes.isolation is .Serializable) }
 }
 
 priv fn Client.attempt(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql.Ast) -> Option<expr.Error> fails { store.Stop } {

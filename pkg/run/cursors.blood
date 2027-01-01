@@ -17,8 +17,7 @@ pub struct Cursor {
     /// Whether it can go back, or nothing if that wasn't said.
     scrolls: Option<bool>
     holds: bool
-    /// It was made in a transaction that's over.
-    outlives: bool
+    lifetime: CursorLife = .Current
     pub stage: CursorStage
     /// Its query, while there may be more rows, or while it could start again.
     aside: Option<Aside>
@@ -46,6 +45,22 @@ pub struct Cursor {
     cost: u64
 }
 
+/// A WITH HOLD cursor can already have all its rows when COMMIT fails.
+/// Only a successful commit makes it available to later transactions.
+@derive(Copy)
+enum CursorLife { Current, Holding, Held }
+
+fn Client.settle_cursors(mut c: Client, s: store.Store, failed: bool) {
+    let i = c.cursors.len()
+    while i > 0 {
+        i -= 1
+        if !(c.cursors[i].lifetime is .Holding) { continue }
+        if !failed { c.cursors[i].lifetime = .Held; continue }
+        let gone = try c.cursors.remove(i)
+        if (move gone).ok() is .Some(x) { x.close(s) }
+    }
+}
+
 pub enum CursorStage {
     /// Its query didn't start yet.
     Ready
@@ -63,7 +78,7 @@ pub fn Cursor.can_pause(c: Cursor) -> bool { c.of.kind is .Some(.Reads | .Locks)
 
 /// The weight of `params`, and of whatever else the client gave, is `more`.
 pub fn Client.add_portal(mut c: Client, s: store.Store, name: str, move of: Prepared, move params: Vec<types.Value>, more: u64, move formats: Vec<i16>, now: i64) fails { expr.Error } {
-    let x = Cursor { name: name.clone(), of, params, formats, made: now, scrolls: .Some(false), holds: false, outlives: false, stage: .Ready, aside: .None, can_change: false, stand: [], enums: [], domains: [], row_types: [], ranges: [], paid_types: 0, read: 0, is_read: false, is_done: false, at: 0, is_over: false, tag: "SELECT ", depth: c.savepoints.len(), cost: 0 }
+    let x = Cursor { name: name.clone(), of, params, formats, made: now, scrolls: .Some(false), holds: false, stage: .Ready, aside: .None, can_change: false, stand: [], enums: [], domains: [], row_types: [], ranges: [], paid_types: 0, read: 0, is_read: false, is_done: false, at: 0, is_over: false, tag: "SELECT ", depth: c.savepoints.len(), cost: 0 }
     c.add_cursor(s, x, more)?
 }
 
@@ -144,7 +159,7 @@ fn Client.end_cursors(mut c: Client, s: store.Store, depth: u64, rows_only: bool
     let i = c.cursors.len()
     while i > 0 {
         i -= 1
-        if c.cursors[i].outlives || c.cursors[i].depth < depth { continue }
+        if !(c.cursors[i].lifetime is .Current) || c.cursors[i].depth < depth { continue }
         if rows_only {
             c.cursors[i].end(s)
             c.cursors[i].stage = .Dead
@@ -246,7 +261,7 @@ fn Client.finish_opening(mut c: Client, s: store.Store, written: str) {
             let said = Promise { params: [], ..c.promised() }
             let formats: Vec<i16> = if binary { Vec.filled<i16>(std.num.max(said.outputs.len(), 1), 1) } else { [] }
             let of = Prepared { written: written.clone(), from: 0, known: [], said, kind: .Some(if c.run is .Some(r) && r.locks_rows { .Locks } else { .Reads }), leans: .None, made: c.clerk.began, by_sql: true, ran: 0 }
-            let x = Cursor { name, of, params: [], formats, made: c.clerk.began, scrolls, holds, outlives: false, stage: .Open, aside: .None, can_change: false, stand: [], enums: [], domains: [], row_types: [], ranges: [], paid_types: 0, read: 0, is_read: false, is_done: false, at: 0, is_over: false, tag: "SELECT ", depth: c.savepoints.len(), cost: 0 }
+            let x = Cursor { name, of, params: [], formats, made: c.clerk.began, scrolls, holds, stage: .Open, aside: .None, can_change: false, stand: [], enums: [], domains: [], row_types: [], ranges: [], paid_types: 0, read: 0, is_read: false, is_done: false, at: 0, is_over: false, tag: "SELECT ", depth: c.savepoints.len(), cost: 0 }
             if scrolls is .Some(true) { x.stand.push(Stand.new(c.most_memory, 0, true)) }
             let added: Result<(), expr.Error> = try c.add_cursor(s, x, 0)
             if added is .Err(e) { return c.refuse(e.clone()) }
@@ -420,7 +435,7 @@ priv fn Client.can_go_back(mut c: Client, s: store.Store, i: u64) -> bool fails 
 
 /// Lets the query begin again and keeps its rows from then on. False if they could be other ones.
 priv fn Cursor.start_over(mut x: Cursor, s: store.Store, most_memory: u64) -> bool fails { expr.Error } {
-    if x.can_change || x.outlives { return false }
+    if x.can_change || !(x.lifetime is .Current) { return false }
     let .Some(a) = std.mem.take(mut x.aside) else { return false }
     a.start_over(s) catch {
         e => {
@@ -573,7 +588,7 @@ priv fn Client.give_kept(mut c: Client, s: store.Store, from: Trip, n: u64, mut 
 /// The trip is over.
 priv fn Client.arrive(mut c: Client, s: store.Store) -> Option<Reply> fails { expr.Error } {
     let .Some(t) = c.trip else { return .None }
-    if !t.is_asked { c.cursors[t.i].outlives = true }
+    if !t.is_asked { c.cursors[t.i].lifetime = .Holding }
     c.leave_query(s, t.i)?
     if !t.is_asked {
         c.trip = .None
@@ -591,7 +606,7 @@ priv fn Client.leave_query(mut c: Client, s: store.Store, i: u64) fails { expr.E
     c.cursors[i].learn(s, c.session.env)?
     if c.run is .Some(_) { c.cursors[i].aside = .Some(c.put_away()) }
     if c.cursors[i].is_read && std.mem.take(mut c.cursors[i].aside) is .Some(a) {
-        if c.cursors[i].scrolls is .None && !c.cursors[i].can_change && !c.cursors[i].outlives {
+        if c.cursors[i].scrolls is .None && !c.cursors[i].can_change && c.cursors[i].lifetime is .Current {
             a.start_over(s) catch {
                 e => {
                     a.close(s)
@@ -644,14 +659,14 @@ fn Client.stow(mut c: Client, s: store.Store, i: u64) fails { store.Stop, expr.E
 
 /// The next cursor that's to outlive the transaction and still needs it.
 fn Client.next_to_hold(c: Client) -> Option<u64> {
-    for i in 0..c.cursors.len() { if c.cursors[i].holds && !c.cursors[i].outlives && c.cursors[i].stage is .Open { return .Some(i) } }
+    for i in 0..c.cursors.len() { if c.cursors[i].holds && c.cursors[i].lifetime is .Current && c.cursors[i].stage is .Open { return .Some(i) } }
     .None
 }
 
 /// Keeps the rest of its rows, now that the transaction commits.
 fn Client.begin_holding(mut c: Client, s: store.Store, i: u64) fails { expr.Error } {
     if c.cursors[i].is_read && (c.cursors[i].scrolls is .Some(_) || c.cursors[i].can_change) {
-        c.cursors[i].outlives = true
+        c.cursors[i].lifetime = .Holding
         return
     }
     if c.cursors[i].stand.is_empty() {
@@ -659,7 +674,7 @@ fn Client.begin_holding(mut c: Client, s: store.Store, i: u64) fails { expr.Erro
         if is_new { c.cursors[i].scrolls = .Some(true) }
         if !(c.cursors[i].scrolls is .None && c.cursors[i].start_over(s, c.most_memory)?) {
             if c.cursors[i].is_read {
-                c.cursors[i].outlives = true
+                c.cursors[i].lifetime = .Holding
                 return
             }
             c.cursors[i].stand.push(Stand.new(c.most_memory, c.cursors[i].read, is_new))
