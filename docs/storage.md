@@ -97,7 +97,9 @@ In a root, a retry with creation enabled can publish an unfinished pair. Only `a
 
 After publication the database ID separates files left by different uses of the same name. For example, a database with ID 99 can use `app.db-99-history-1`, `app.db-99-history-1-redo` and `app.db-99-temp`. Opening by full path uses the same names. Before recovery, Marrow checks the reserved names under the file lock and refuses unexpected files, alternative spellings and links. The directory must stay private while the database is open.
 
-During restore the temporary WAL uses `app.db-99-wal-new`. Before resuming, Marrow checks the WAL against the backup and checks previously restored history blocks and their zero padding. If a file cannot be verified, the restore stops and leaves it intact.
+During restore Marrow creates `app.db-99-wal-new` exclusively. Before resuming, it checks the WAL against the backup and checks previously restored history blocks and their zero padding. If a file cannot be verified, the restore stops and leaves it intact.
+
+Marrow rewrites a verified temporary WAL in case its last flush failed. Before renaming it, Marrow checks its file ID and requires the final WAL name to be free. It checks the backup and WAL identities again before writing the database headers.
 
 Every start is the same, crash or not. **R43. Whatever is refused stays as it was, byte for byte,** with every file beside it: first come all the checks, and only then the first write. So `find_store` does steps 1 to 4 and changes nothing, and `begin` does the rest. In between, whoever uses the store looks at its **stamp**, up to 1 KB in the header that's given when the database is made and never changes. It can't be kept in a table, because after a crash that may be only in the log. A backup is checked the same way before it's unpacked, except for its pages.
 

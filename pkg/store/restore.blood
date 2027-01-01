@@ -110,20 +110,23 @@ priv fn check_lists(move o: Opened, k: Checked) -> FoundBackup needs { std.sys.F
 /// Turns the backup at `path` into an ordinary database: takes its log and history out, and only then puts the header
 /// in place. A crash anywhere before that leaves the backup as it was.
 pub fn FoundBackup.unpack(move b: FoundBackup, path: str, named: bool = false) needs { std.sys.Fs } fails { Error } {
-    let ready = b.check_destination(path, named) catch { e => { b.close(); fail e } }
-    let FoundBackup { file, end, pieces } = move b
-    defer file.close()
+    defer b.close()
+    let log = b.check_destination(path, named)?
     let name = root_name(path, named)?
-    let base = sidecar_base(path, file.database, named)
-    let from = end.pieces_at()
-    if !ready { unpack_log(file.fd, path, base, pieces, from)? }
-    unpack_history(file.fd, base, pieces, from, history_block(end.header.page_size))?
+    let base = sidecar_base(path, b.file.database, named)
+    let id = if log.ready { log.id } else { b.unpack_log(path, base, named, log.id)? }
+    unpack_history(b.file.fd, base, b.pieces, b.end.pieces_at(), history_block(b.end.header.page_size))?
     sync_folder_of(path)?
     // Until now the backup itself may have been only in memory.
-    io("flush the backup", try std.sys.Fs.sync(file.fd, .Stable))?
-    let header = end.header.clone()
+    io("flush the backup", try std.sys.Fs.sync(b.file.fd, .Stable))?
+    // Replacing either name while we unpacked history must leave the backup intact.
+    if named {
+        check_entry(b.file.fd, path, true)?
+        check_identity(id, log_path(path), true)?
+    }
+    let header = b.end.header.clone()
     header.root_name = name
-    write_copies(file.fd, mut header, 0)?
+    write_copies(b.file.fd, mut header, 0)?
 }
 
 /// Where the log and the history are.
@@ -151,34 +154,64 @@ priv fn read_piece(fd: std.os.Fd, at: u64, p: Piece) -> std.bytes.Bytes needs { 
     bytes
 }
 
-/// The log appears whole or not at all.
-priv fn unpack_log(fd: std.os.Fd, path: str, base: str, pieces: Vec<Piece>, from: u64) needs { std.sys.Fs } fails { Error } {
-    let log_at = log_path(path)
-    let building = new_path(log_path(base))
-    write_log(fd, building, pieces, from)?
-    io("name the log", try std.sys.Fs.rename(building, log_at))?
+/// In a root the ID belongs to the verified WAL, staged until it is ready.
+@derive(Copy)
+priv struct RestoreLog { priv ready: bool, priv id: Option<std.sys.FileId> = .None }
+
+priv fn restore_log_id(fd: std.os.Fd, path: str, named: bool) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { Error } {
+    if !named { check_entry(fd, path)?; return .None }
+    let id = held_id(fd, path)?
+    check_identity(.Some(id), path, true)?
+    .Some(id)
 }
 
-priv fn write_log(fd: std.os.Fd, building: str, pieces: Vec<Piece>, from: u64) needs { std.sys.Fs } fails { Error } {
-    let exists = io("look for the temporary log", try std.sys.Fs.exists(building))?
+/// The log appears whole or not at all.
+priv fn FoundBackup.unpack_log(b: FoundBackup, path: str, base: str, named: bool, staged: Option<std.sys.FileId>) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { Error } {
+    let log_at = log_path(path)
+    let building = new_path(log_path(base))
+    let id = b.write_log(building, named, staged)?
+    if named {
+        check_identity(id, building, true)?
+        if io("look for the log", try std.sys.Fs.exists(log_at))? { fail .UnverifiedFile { path: log_at } }
+    }
+    io("name the log", try std.sys.Fs.rename(building, log_at))?
+    id
+}
+
+priv fn FoundBackup.write_log(b: FoundBackup, building: str, named: bool, staged: Option<std.sys.FileId>) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { Error } {
+    let exists = if named { staged.is_some() } else { io("look for the temporary log", try std.sys.Fs.exists(building))? }
     let out = io("create the log", try std.sys.Fs.open(building, if exists { .ReadWriteNoFollow } else { .ReadWriteCreateNew }))?
     defer std.sys.close_quiet(move out)
-    check_entry(out, building)?
-    io("empty the log", try std.sys.Fs.truncate(out, 0))?
+    let held = restore_log_id(out, building, named)?
+    if staged.is_some() && staged != held { fail .InUse }
+    // A verified staging file already has the exact length. Rewrite every
+    // byte in case its last flush failed, without first destroying the copy.
+    if !named { io("empty the log", try std.sys.Fs.truncate(out, 0))? }
+    let from = b.end.pieces_at()
     let at: u64 = 0
-    for p in pieces {
+    for p in b.pieces {
         if p.block.is_some() { continue }
-        let bytes = read_piece(fd, from + at, p)?
+        let bytes = read_piece(b.file.fd, from + at, p)?
         let _ = io("write the log", try std.sys.Fs.write_at(out, at, bytes))?
         at += p.len
     }
     io("flush the log", try std.sys.Fs.sync(out, .Stable))?
+    if named && io("measure the log", try std.sys.Fs.size(out))? != at { fail .UnverifiedFile { path: building.clone() } }
+    held
 }
 
-priv fn is_log_of(log_at: str, pieces: Vec<Piece>) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn checked_log(log_at: str, pieces: Vec<Piece>, named: bool) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { Error } {
     let fd = io("open the log", try std.sys.Fs.open(log_at, .ReadNonBlockNoFollow))?
     defer std.sys.close_quiet(move fd)
-    check_entry(fd, log_at)?
+    let id = restore_log_id(fd, log_at, named)?
+    if !is_log_of(fd, pieces)? {
+        if named { fail .UnverifiedFile { path: log_at.clone() } }
+        fail .LogWithoutDatabase
+    }
+    id
+}
+
+priv fn is_log_of(fd: std.os.Fd, pieces: Vec<Piece>) -> bool needs { std.sys.Fs } fails { Error } {
     let at: u64 = 0
     for p in pieces {
         if p.block.is_some() { continue }
@@ -213,26 +246,28 @@ priv fn FoundBackup.check_history_links(b: FoundBackup, path: str) needs { std.s
 
 /// Check both at inspection and immediately before the first write. The
 /// database lock protects Marrow writers, including delayed restore attempts.
-priv fn FoundBackup.check_destination(b: FoundBackup, path: str, named: bool) -> bool needs { std.sys.Fs } fails { Error } {
-    check_entry(b.file.fd, path)?
+priv fn FoundBackup.check_destination(b: FoundBackup, path: str, named: bool) -> RestoreLog needs { std.sys.Fs } fails { Error } {
+    check_entry(b.file.fd, path, named)?
     let wal = log_path(path)
     if !named {
         b.check_history_links(path)?
         let present = holds_data(wal)?
-        if present && !is_log_of(wal, b.pieces)? { fail .LogWithoutDatabase }
-        return present
+        if present { let _ = checked_log(wal, b.pieces, false)? }
+        return RestoreLog { ready: present }
     }
     let base = sidecar_base(path, b.file.database, true)
     let sidecars = inspect_neighbours(path, .Restoring { database: b.file.database })?
     // Even a log with no changes can belong to someone else.
     let present = io("look for the backup log", try std.sys.Fs.exists(wal))?
-    if present && !is_log_of(wal, b.pieces)? { fail .UnverifiedFile { path: wal } }
+    let log = RestoreLog { ready: present }
+    if present { log.id = checked_log(wal, b.pieces, true)? }
     let staged = new_path(log_path(base))
-    if io("look for the temporary log", try std.sys.Fs.exists(staged))? && (present || !is_log_of(staged, b.pieces)?) {
-        fail .UnverifiedFile { path: staged }
+    if io("look for the temporary log", try std.sys.Fs.exists(staged))? {
+        if present { fail .UnverifiedFile { path: staged } }
+        log.id = checked_log(staged, b.pieces, true)?
     }
     b.check_old_blocks(base, mut sidecars.history)?
-    present
+    log
 }
 
 priv fn FoundBackup.check_old_blocks(b: FoundBackup, base: str, mut files: Vec<u64>) needs { std.sys.Fs } fails { Error } {

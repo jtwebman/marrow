@@ -449,6 +449,65 @@ test "a named backup leaves unverified files alone even when the backup itself b
     }
 }
 
+/// Move another file into the restore path between inspection and publication.
+priv layer ChangeRestoreLog(when: str, watched: str, target: str): std.sim.Disk {
+    let state: Shared<Mutex<std.sim.SimFs>> = Shared.new_mutex<std.sim.SimFs>(std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0, space: 0 }))
+
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        state.with_mutex<std.sim.SimFs, std.sim.SimOut> { mut fs =>
+            if when == "reopen" && op is .Open { path, how: .ReadWriteNoFollow } && path == watched {
+                let _ = std.sim.sim_fs_run(mut fs, .Rename { from: "other", to: target.clone() })?
+            }
+            let reply = std.sim.sim_fs_run(mut fs, op)?
+            let change = match op {
+                .Exists { path } => when == "absent" && path == watched && reply is .Flag { yes: false }
+                .Sync { fd } | .SyncAs { fd, .. } => when == "flush" && fd >= 3 && fs.fds[(fd - 3).to_u64()] is .Some(d) && d.path == watched
+                _ => false
+            }
+            if change { let _ = std.sim.sim_fs_run(mut fs, .Rename { from: "other", to: target.clone() })? }
+            reply
+        }
+    }
+    fn crash(seed: u64) { assert false }
+    fn crash_from(mut t: std.Tape) { assert false }
+    fn faults(f: std.sim.SimFsFaults) { assert false }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) { assert false }
+}
+
+test "named restore keeps a WAL replacement intact through header publication" {
+    let (bytes, log): (Vec<u8>, Vec<u8>) = ([], [])
+    let wal = log_path(COPY_PATH)
+    provide { std.sys.MemFs } {
+        bytes = sample_backup()?.bytes
+        write_backup(COPY_PATH, bytes)?
+        restore_directly(COPY_PATH, COPY_PATH)?
+        log = std.sys.Fs.read(wal)?
+    }
+    let .Some(note) = Note.either(bytes, []) else { assert false; return }
+    let staged = new_path(log_path(sidecar_base(COPY_PATH, note.database, true)))
+    for (when, watched, target, existing) in [
+        ("absent", staged.clone(), staged.clone(), ""), ("reopen", staged.clone(), staged.clone(), staged.clone()),
+        ("flush", staged.clone(), staged.clone(), ""), ("flush", staged.clone(), wal.clone(), ""),
+        ("flush", COPY_PATH, wal.clone(), ""), ("flush", COPY_PATH, wal.clone(), wal.clone()),
+        ("flush", COPY_PATH, COPY_PATH, "")
+    ] {
+        provide { ChangeRestoreLog(when, watched, target), std.sys.SimFs } {
+            std.sys.Fs.write(COPY_PATH, bytes)?
+            if !existing.is_empty() { std.sys.Fs.write(existing, log)? }
+            let other: Vec<u8> = if target == COPY_PATH { bytes.clone() } else if watched == COPY_PATH { log.clone() } else { [7, 8] }
+            std.sys.Fs.write("other", other)?
+            // Inspect the portable backup first. Only unpack checks the named destination.
+            let .Some(b) = find_backup(COPY_PATH, .Frames { frames: MIN_FRAMES })? else { fail Error.NotMarrow }
+            let got = try b.unpack(COPY_PATH, true)
+            std.test.assert_eq("$when $watched -> $target", got.is_err(), true)
+            if watched == COPY_PATH { assert got is .Err(.InUse) }
+            assert !std.sys.Fs.exists("other")? && std.sys.Fs.read(target)? == other
+            assert std.sys.Fs.read(COPY_PATH)? == bytes
+            if target == staged { assert !std.sys.Fs.exists(wal)? }
+        }
+    }
+}
+
 test "a named backup resumes with its own staged log or restored history after a crash" {
     provide { faultdisk.Disk, std.sys.SimFs } {
         let x = sample_backup()?
@@ -464,23 +523,24 @@ test "a named backup resumes with its own staged log or restored history after a
             s.close()
         }
         let ops = faultdisk.Control.ops()
-        let (rename, header): (u64, u64) = (0, 0)
-        let flushed = false
+        let (flush, rename, header): (u64, u64, u64) = (0, 0, 0)
         for i in 0..ops.len() {
-            if ops[i].path == log && ops[i].what is .Flush { flushed = true }
-            if flushed && ops[i].path == log && ops[i].what is .Name { rename = i + 1 }
+            if ops[i].path == log && ops[i].what is .Flush { flush = i + 1 }
+            if flush > 0 && ops[i].path == log && ops[i].what is .Name { rename = i + 1 }
             if ops[i].path == COPY_PATH && ops[i].what is .Write { header = i + 1; break }
         }
-        assert rename > 0 && header > rename
-        for (at, file, fault) in [(rename, log, faultdisk.Fault.Kill), (header, old, .CutBefore)] {
+        assert flush > 0 && rename > flush && header > rename
+        for (at, file, fault) in [(flush, log.clone(), faultdisk.Fault.Error), (rename, log, .Kill), (header, old, .CutBefore)] {
             assert faultdisk.Control.restore(1)
-            faultdisk.Control.arm(fault, at, 0)
+            // Even a complete staged WAL may only be in the disk cache.
+            if fault is .Error { arm_ending(.Failed { after: .LooksSaved }, at, 1) }
+            else { faultdisk.Control.arm(fault, at, 0) }
             let got = try {
                 let OpenStore { store: s, writer: _ } = open_store_with(COPY_PATH, means, 8)?
                 s.close()
             }
             assert got is .Err(.Io { .. })
-            if fault is .Kill { faultdisk.Control.kill() } else { faultdisk.Control.power_off(5) }
+            if fault is .CutBefore { faultdisk.Control.power_off(5) } else { faultdisk.Control.kill() }
             assert std.sys.Fs.read(COPY_PATH)? == x.bytes && std.sys.Fs.exists(file)?
             faultdisk.Control.save(2)
             // The same filename with a different last byte is no longer ours to replace.
@@ -493,8 +553,14 @@ test "a named backup resumes with its own staged log or restored history after a
             assert faultdisk.Control.restore(2)
             {
                 faultdisk.Control.disarm()
+                faultdisk.Control.trace(true)
                 let OpenStore { store: s, writer: pw } = open_store_with(COPY_PATH, means, 9)?
                 defer s.close()
+                if fault is .Error {
+                    let retry = faultdisk.Control.ops()
+                    assert retry.any { op => op.path == file && op.what is .Write }
+                    assert !retry.any { op => op.path == file && op.what is .Truncate }
+                }
                 // One scan each for inspection, the recheck before unpacking and recovery.
                 std.test.assert_eq("restore root listings", faultdisk.Control.counts().listings, 3)
                 assert look_at(s, mut pw, x.t, x.rows)?.wrong.is_none()
