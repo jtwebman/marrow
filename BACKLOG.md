@@ -630,8 +630,9 @@ Before step 5, because everything should work before we test connections and spe
 - `marrow serve --root DIR` keeps `postgres.db` locked and reserves one child slot for startup recovery. It reports each failed child and stops on a damaged directory key. Only `postgres` accepts connections. Tests cover power loss, both kinds of failure, conflicting options and the username fallback in standalone mode.
 - The running server retains the directory and its memory reservation after recovery. The helper can select a committed child without taking the maintenance writer. Tests cover a recovered child's idle lock, reopening after shutdown and a local retry after refused public startup.
 - The directory helper queues catalog reads at the maintenance desk and checks committed state again when woken. It holds no snapshot or connection slot while waiting. Tests cover cancellation during a shared read, creation before retry and a failed read of a missing name.
+- Cached statements now match the database name, file ID and WAL epoch. A shared plan cache could read the wrong column in another child. Tests cover different column orders and reopening the same file after column renames.
 - EF Core matches PostgreSQL on 44 of 45 steps. The remaining step calls `EnsureDeleted()` and stops at `DROP DATABASE` with `0A000`.
-- Next, route child logins through the directory helper off the event loops. Keep authentication and plan caches separate for each store. Bound directory scans and account for the disk space retained by idle stores. SQL database commands and a root-wide `pg_database` are still pending.
+- Next, route child logins through the directory helper off the event loops. Keep authentication and cached table definitions separate for each store. Bound directory scans and account for the disk space retained by idle stores. SQL database commands and a root-wide `pg_database` are still pending.
 - done when: cross-database isolation and recovery tests pass, and Prisma, EF Core, Django and Rails can create and remove test databases on one server.
 
 ### S6-14k `pg_cancel_backend` and `pg_terminate_backend`
