@@ -1,9 +1,15 @@
 namespace session
 
-/// The directory helper owns the open stores. Serialize opens and closes
-/// here, off the event loops. Each store keeps its own writer and sweeper.
+/// During recovery the directory helper also owns postgres and its writer.
 linear struct Root {
     maintenance: Resident
+    directory: Directory
+}
+
+/// Keep the open children and their limits when the listener takes postgres.
+/// Serialize opens and closes here, off the event loops.
+pub linear struct Directory {
+    priv maintenance: u64
     priv folder: str
     priv how: OpenHow
     priv limit: u64
@@ -24,7 +30,7 @@ linear struct Resident {
 
 /// Held from selection through the last work left by that connection.
 /// Only the maintenance database can be selected without a child slot.
-linear struct Lease {
+pub linear struct Lease {
     priv maintenance: u64
     priv child: Option<std.SlotMap.Key<Resident>>
 }
@@ -61,10 +67,10 @@ priv fn Resident.close(move d: Resident) needs { std.sys.Fs } {
     house.close(.Some(helpers.writer))
 }
 
-/// Reserve one child slot for recovery. Only postgres goes to the listener.
+/// Reserve one child slot for recovery and subsequent selection.
 /// Report each child failure as it happens, but fail startup if we cannot
 /// read or flush the maintenance catalog itself.
-pub fn open_maintenance(folder: str, how: OpenHow, connections: u64, mut helpers: Option<Helpers>, report: (str, expr.Error) -> ()) -> House needs { std.sys.Fs, std.sys.Random } fails { expr.Error } {
+pub fn open_maintenance(folder: str, how: OpenHow, connections: u64, mut helpers: Option<Helpers>, report: (str, expr.Error) -> ()) -> (House, Directory) needs { std.sys.Fs, std.sys.Random } fails { expr.Error } {
     let r = Root.start(folder, how, 2, connections)?
     errdefer r.close()
     let after = ""
@@ -72,9 +78,10 @@ pub fn open_maintenance(folder: str, how: OpenHow, connections: u64, mut helpers
         if step.error is .Some(e) { report(step.name, e) }
         after = step.name.clone()
     }
-    let Resident { house, helpers: hands, .. } = r.take_maintenance()
+    let Root { maintenance, directory } = move r
+    let Resident { house, helpers: hands, .. } = move maintenance
     helpers = .Some(hands)
-    house
+    (move house, move directory)
 }
 
 priv fn directory_room(children: u64) -> u64 { children * (3 * std.mem.size_of<Resident>() + 512) }
@@ -98,38 +105,57 @@ fn Root.start(folder: str, how: OpenHow, stores: u64, connections: u64) -> Root 
     errdefer main.close()
     // The slots, the name index and their growth are paid by postgres.
     if !main.house.store.take_shared(directory_room(stores - 1)) { fail expr.out_of_memory() }
-    Root {
-        folder: folder.clone(), maintenance: move main, limit: stores - 1, connections
+    let directory = Directory {
+        folder: folder.clone(), maintenance: main.house.store.pager.file.database, limit: stores - 1, connections
         how: OpenHow { create: false, ..each }
         names: Map.new<str, std.SlotMap.Key<Resident>>(), children: std.SlotMap.new<Resident>()
     }
+    Root { maintenance: move main, directory: move directory }
 }
 
-/// The directory helper serializes selection with directory changes. Always
-/// check committed state, even when the store is already open.
+/// Only during exclusive access may we satisfy stops with the page writer.
 fn Root.select_database(mut r: Root, name: str) -> Lease needs { std.sys.Fs, std.sys.Random } fails { expr.Error } {
+    let h: view House = r.maintenance.house
+    let w = store.Worker.new(h.store.page_size(), 4)
+    defer h.store.retire(mut w)
+    loop {
+        try { return r.directory.select_database(h, mut w, name)? } catch {
+            stop: store.Stop => catalog.clear(h.store, mut w, mut r.maintenance.helpers.writer.pages, stop) catch { e => fail unready(e) }
+            e: expr.Error => fail e
+        }
+    }
+}
+
+/// Always check committed state, even for an open child. A running server
+/// services a stop through the maintenance desk and retries the lookup.
+pub fn Directory.select_database(mut r: Directory, h: House, mut w: store.Worker, name: str) -> Lease needs { std.sys.Fs, std.sys.Random } fails { store.Stop, expr.Error } {
+    if h.store.pager.file.database != r.maintenance { fail refused("3D000", "the maintenance database has changed") }
     if r.taken == r.connections { fail refused("53300", "too many connections") }
     if !catalog.database_name_allowed(name) { fail refused("42602", "invalid or reserved database name") }
-    if r.pending is .Some((changed, at)) && changed == name && r.maintenance.house.store.wal.log.flushed() <= at {
+    if r.pending is .Some((changed, at)) && changed == name && h.store.wal.log.flushed() <= at {
         fail refused("58030", "the database directory change has not been flushed")
     }
-    let expected = if name == "postgres" { r.maintenance.house.store.pager.file.database } else {
-        let .Some(child) = r.maintenance.child(name)? else { fail refused("3D000", "database \"$name\" does not exist") }
+    let expected = if name == "postgres" { r.maintenance } else {
+        let .Some(child) = h.child(mut w, name)? else { fail refused("3D000", "database \"$name\" does not exist") }
         if !(child.state is .Ready) { fail refused("3D000", "database \"$name\" is not available") }
         child.database
     }
     r.acquire(name, expected)?
 }
 
+priv fn House.child(h: House, mut w: store.Worker, name: str) -> Option<catalog.Child> fails { store.Stop, expr.Error } {
+    let v = store.View { at: h.store.snapshot(std.u64.MAX), txn: store.Txn.new().id }
+    defer h.store.let_go(v.at)
+    let reader = catalog.Reader.new()
+    reader.child(h.store, mut w, v, name)?
+}
+
 priv fn Resident.child(mut d: Resident, name: str) -> Option<catalog.Child> needs { std.sys.Fs } fails { expr.Error } {
     let s: view store.Store = d.house.store
     let w = store.Worker.new(s.page_size(), 4)
     defer s.retire(mut w)
-    let v = store.View { at: s.snapshot(std.u64.MAX), txn: store.Txn.new().id }
-    defer s.let_go(v.at)
-    let reader = catalog.Reader.new()
     loop {
-        try { return reader.child(s, mut w, v, name)? } catch {
+        try { return d.house.child(mut w, name)? } catch {
             stop: store.Stop => catalog.clear(s, mut w, mut d.helpers.writer.pages, stop) catch { e => fail unready(e) }
             e: expr.Error => fail e
         }
@@ -137,9 +163,9 @@ priv fn Resident.child(mut d: Resident, name: str) -> Option<catalog.Child> need
 }
 
 priv fn Root.flush_directory(mut r: Root) needs { std.sys.Fs } fails { expr.Error } {
-    if r.pending is .Some((_, at)) {
+    if r.directory.pending is .Some((_, at)) {
         r.maintenance.house.store.wal.flush_past(at) catch { e => fail error_of(e) }
-        r.pending = .None
+        r.directory.pending = .None
     }
 }
 
@@ -147,7 +173,7 @@ priv fn Root.flush_directory(mut r: Root) needs { std.sys.Fs } fails { expr.Erro
 /// goes to the same rollback queue as a disconnected session.
 fn Root.record_child(mut r: Root, name: str, id: u64, owner: u32, before: Option<catalog.ChildState>, after: Option<catalog.ChildState>) needs { std.sys.Fs } fails { expr.Error } {
     r.flush_directory()?
-    if after is .Some(.Dropping) { r.retire_child(name, id)? }
+    if after is .Some(.Dropping) { r.directory.retire_child(name, id)? }
     let h: view House = r.maintenance.house
     let w = store.Worker.new(h.store.page_size(), 4)
     defer h.store.retire(mut w)
@@ -168,7 +194,7 @@ fn Root.record_child(mut r: Root, name: str, id: u64, owner: u32, before: Option
     if saved is .Some(at) {
         h.store.wal.flush_past(at) catch {
             e => {
-                r.pending = .Some((name.clone(), at))
+                r.directory.pending = .Some((name.clone(), at))
                 fail error_of(e)
             }
         }
@@ -181,15 +207,15 @@ fn Root.create_database(mut r: Root, name: str, owner: u32) needs { std.sys.Fs, 
     if !catalog.database_name_allowed(name) { fail refused("42602", "invalid or reserved database name") }
     r.flush_directory()?
     if name == "postgres" || r.maintenance.child(name)?.is_some() { fail refused("42P04", "database \"$name\" already exists") }
-    let (_, entry) = inspect_database(r.folder, name, true)?
+    let (_, entry) = inspect_database(r.directory.folder, name, true)?
     if !(entry is .Absent) { fail refused("58P02", "files already exist for database \"$name\"") }
-    r.room_for_database()?
+    r.directory.room_for_database()?
     let id = random_u64()?
     r.record_child(name, id, owner, .None, .Some(.Building))?
     r.finish_creation(name)?
 }
 
-priv fn Root.room_for_database(mut r: Root) needs { std.sys.Fs } fails { expr.Error } {
+priv fn Directory.room_for_database(mut r: Directory) needs { std.sys.Fs } fails { expr.Error } {
     if r.names.len() == r.limit && !r.make_space() { fail refused("53300", "all database places are busy") }
 }
 
@@ -200,9 +226,9 @@ fn Root.finish_creation(mut r: Root, name: str) needs { std.sys.Fs, std.sys.Rand
     r.flush_directory()?
     let .Some(child) = r.maintenance.child(name)? else { fail refused("3D000", "database \"$name\" does not exist") }
     if !(child.state is .Building) { fail refused("55000", "database \"$name\" is not being created") }
-    r.room_for_database()?
-    let (path, entry) = inspect_database(r.folder, name, true)?
-    let means = store.Means { memory: .Bytes { bytes: r.how.memory_mb << 20 }, reserve: reserve_of(r.how.reserve_mb, r.limit + 1), named: true }
+    r.directory.room_for_database()?
+    let (path, entry) = inspect_database(r.directory.folder, name, true)?
+    let means = store.Means { memory: .Bytes { bytes: r.directory.how.memory_mb << 20 }, reserve: reserve_of(r.directory.how.reserve_mb, r.directory.limit + 1), named: true }
     let options = store.NewFile { database: child.database, stamp: catalog.stamp_for(r.maintenance.house.collation) }
     let writer: Option<store.PageWriter> = .None
     let s = build_database(path, entry, means, options)?.take(mut writer)
@@ -283,8 +309,8 @@ fn Root.drop_database(mut r: Root, name: str, id: u64, owner: u32, retry: bool =
     let state: catalog.ChildState = if retry { .Dropping } else { .Ready }
     let child = catalog.Child { database: id, owner, state }
     if r.maintenance.child(name)? != .Some(child) { fail refused("3D000", "database \"$name\" is missing or has changed") }
-    r.retire_child(name, id)?
-    let path = std.path.join(r.folder, "$name.db")
+    r.directory.retire_child(name, id)?
+    let path = std.path.join(r.directory.folder, "$name.db")
     let pair = store.prepare_removal(path, id, retry) catch { e => fail error_of(e) }
     defer pair.close()
     if !retry { r.record_child(name, id, owner, .Some(.Ready), .Some(.Dropping))? }
@@ -292,7 +318,7 @@ fn Root.drop_database(mut r: Root, name: str, id: u64, owner: u32, retry: bool =
     r.record_child(name, id, owner, .Some(.Dropping), .None)?
 }
 
-priv fn Root.retire_child(mut r: Root, name: str, id: u64) needs { std.sys.Fs } fails { expr.Error } {
+priv fn Directory.retire_child(mut r: Directory, name: str, id: u64) needs { std.sys.Fs } fails { expr.Error } {
     let .Some(key) = r.names.lookup(name) else { return }
     if !(r.children.get_view(key) is .Some(d) && d.house.store.pager.file.database == id) {
         fail refused("3D000", "the selected database has changed")
@@ -302,13 +328,12 @@ priv fn Root.retire_child(mut r: Root, name: str, id: u64) needs { std.sys.Fs } 
 
 /// Only select_database or a storage test supplies this ID. This reserves a place, without granting
 /// login or CONNECT. The caller must release the place on a failed login too.
-fn Root.acquire(mut r: Root, name: str, expected: u64) -> Lease needs { std.sys.Fs, std.sys.Random } fails { expr.Error } {
+fn Directory.acquire(mut r: Directory, name: str, expected: u64) -> Lease needs { std.sys.Fs, std.sys.Random } fails { expr.Error } {
     if r.taken == r.connections { fail refused("53300", "too many connections") }
-    let maintenance = r.maintenance.house.store.pager.file.database
+    let maintenance = r.maintenance
     let child: Option<std.SlotMap.Key<Resident>> = .None
     if name == "postgres" {
         if expected != maintenance { fail refused("3D000", "the maintenance database has changed") }
-        r.maintenance.users += 1
     } else if r.names.lookup(name) is .Some(key) {
         if !(r.children.get_view(key) is .Some(d) && d.house.store.pager.file.database == expected) {
             fail refused("3D000", "the selected database has changed")
@@ -332,16 +357,26 @@ fn Root.acquire(mut r: Root, name: str, expected: u64) -> Lease needs { std.sys.
 fn Root.database(r: Root, lease: Lease) -> Option<view Resident> from { r } {
     assert lease.maintenance == r.maintenance.house.store.pager.file.database
     let .Some(key) = lease.child else { return .Some(r.maintenance) }
-    r.children.get_view(key)
+    r.directory.children.get_view(key)
 }
 
-fn Root.release(mut r: Root, move lease: Lease) {
+/// The maintenance store stays with the listener and has no child slot.
+pub fn Directory.child_house(r: Directory, lease: Lease) -> Option<view House> from { r } {
+    assert lease.maintenance == r.maintenance
+    let .Some(key) = lease.child else { return .None }
+    let .Some(d) = r.children.get_view(key) else { assert false; return .None }
+    .Some(d.house)
+}
+
+fn Root.release(mut r: Root, move lease: Lease) { r.directory.release(move lease) }
+
+pub fn Directory.release(mut r: Directory, move lease: Lease) {
     let Lease { maintenance, child } = move lease
-    assert maintenance == r.maintenance.house.store.pager.file.database
+    assert maintenance == r.maintenance
     if child is .Some(key) {
         let updated = try r.children.update(key, { mut d => d.users -= 1 })
         assert updated.is_ok()
-    } else { r.maintenance.users -= 1 }
+    }
     r.taken -= 1
 }
 
@@ -349,9 +384,9 @@ fn Root.release(mut r: Root, move lease: Lease) {
 /// after its last connection leaves, so this also works without a lease.
 fn Root.turn<B: ?Discard + desk.Bell>(mut r: Root, name: str, b: B, mut reader: desk.Reader, mut flusher: desk.Flusher) -> bool needs { std.sys.Fs } {
     if name == "postgres" { return r.maintenance.turn(b, mut reader, mut flusher) }
-    let key = r.names.get(name) ?? return false
+    let key = r.directory.names.get(name) ?? return false
     let did = false
-    r.children.update(key, { mut d => did = d.turn(b, mut reader, mut flusher) }) ?? ()
+    r.directory.children.update(key, { mut d => did = d.turn(b, mut reader, mut flusher) }) ?? ()
     did
 }
 
@@ -369,7 +404,7 @@ priv fn Resident.idle(d: Resident) -> bool {
 }
 
 /// Called between turns of the helpers, with no worker borrowing a store.
-fn Root.close_idle(mut r: Root, name: str) -> bool needs { std.sys.Fs } {
+fn Directory.close_idle(mut r: Directory, name: str) -> bool needs { std.sys.Fs } {
     let key = r.names.get(name) ?? return false
     if !(r.children.get_view(key) is .Some(d) && d.idle()) { return false }
     let .Some(old) = r.children.remove(key) else { assert false; return false }
@@ -378,7 +413,7 @@ fn Root.close_idle(mut r: Root, name: str) -> bool needs { std.sys.Fs } {
     true
 }
 
-priv fn Root.make_space(mut r: Root) -> bool needs { std.sys.Fs } {
+priv fn Directory.make_space(mut r: Directory) -> bool needs { std.sys.Fs } {
     for i in 0..r.names.len() {
         let name = r.names.keys_view()[i].clone()
         if r.close_idle(name) { return true }
@@ -386,14 +421,17 @@ priv fn Root.make_space(mut r: Root) -> bool needs { std.sys.Fs } {
     false
 }
 
-/// Keep postgres locked when handing it and its writer to the server.
-priv fn Root.take_maintenance(move r: Root) -> Resident needs { std.sys.Fs } {
-    let Root { maintenance, children, taken, limit, .. } = move r
-    assert taken == 0
+/// Close children and return their directory budget before unlocking postgres.
+pub fn Directory.close(move r: Directory, h: House) needs { std.sys.Fs } {
+    let Directory { maintenance, children, taken, limit, .. } = move r
+    assert maintenance == h.store.pager.file.database && taken == 0
     std.Vec.drain_with(children.into_values()) { move d => d.close() }
-    maintenance.house.store.give_shared(directory_room(limit))
-    maintenance
+    h.store.give_shared(directory_room(limit))
 }
 
 /// As for the single-file server, stop the helpers and sessions first.
-fn Root.close(move r: Root) needs { std.sys.Fs } { r.take_maintenance().close() }
+fn Root.close(move r: Root) needs { std.sys.Fs } {
+    let Root { maintenance, directory } = move r
+    directory.close(maintenance.house)
+    maintenance.close()
+}
