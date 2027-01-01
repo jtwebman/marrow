@@ -634,6 +634,75 @@ test "the old versions of a transaction that isn't done are never dropped" {
     }
 }
 
+/// Give two stores matching tree numbers, snapshots and history addresses.
+priv fn history_snapshot(s: Store, mut pw: PageWriter, value: u64, update: bool) -> (Tree, View) needs { std.sys.Fs } fails { Error, Stop } {
+    let t = s.create_tree(7)?
+    let (w, x) = (Worker.new(4096, 4), Txn.new())
+    assert do_write(s, mut pw, mut w, mut x, t, 1, .Insert { body: number_body(value) })? is .Done
+    let _ = s.commit(mut w, mut x)?
+    s.flush()?
+    let v = View { at: s.snapshot(std.u64.MAX), txn: 0 }
+    if update {
+        assert do_write(s, mut pw, mut w, mut x, t, 1, .Update { body: number_body(99) })? is .Done
+        let _ = s.commit(mut w, mut x)?
+        s.flush()?
+    }
+    s.retire(mut w)
+    let _ = s.history.spill()?
+    (t, v)
+}
+
+test "a shared worker reads the old row from the right WAL epoch" {
+    provide { std.sys.MemFs } {
+        let file = NewFile { page_size: 4096, database: 41 }
+        let OpenStore { store: a, writer: pa } = create_store("a.db", file, 4 * MIN_FRAMES, 1)?
+        defer a.close()
+        let OpenStore { store: b, writer: pb } = create_store("b.db", file, 4 * MIN_FRAMES, 2)?
+        defer b.close()
+        let (t, v) = history_snapshot(a, mut pa, 11, true)?
+        defer a.let_go(v.at)
+        let (other, now) = history_snapshot(b, mut pb, 22, true)?
+        defer b.let_go(now.at)
+        assert t == other && v.at == now.at && a.open_id() != b.open_id()
+        let (w, into) = (Worker.new(4096, 4), Vec.new<u8>())
+        let .Err(.Old { at }) = try a.read(mut w, v, t, story_key(1), mut into) else { assert false; return }
+        let before = a.memory_used()
+        a.fetch_old_and_near(mut w, at)?
+        assert a.memory_used() > before
+        assert a.read(mut w, v, t, story_key(1), mut into)? && number_in(into) == 11
+        let saved = w.set_aside()
+        w.go_on(saved)
+        std.test.assert_eq("second snapshot", do_read_seen(b, mut pb, mut w, now, other, 1)?, .Some(22))
+        b.fetch_old_and_near(mut w, at)?
+        assert b.read(mut w, now, other, story_key(1), mut into)? && number_in(into) == 22
+        b.forget_near(mut w)
+        assert a.memory_used() > before
+        a.forget_near(mut w)
+        assert a.memory_used() == before
+    }
+}
+
+test "a paused history lookup cannot skip the leaf in another database" {
+    provide { std.sys.MemFs } {
+        let OpenStore { store: a, writer: pa } = create_store("a.db", NewFile { page_size: 4096, database: 41 }, MIN_FRAMES, 1)?
+        defer a.close()
+        let OpenStore { store: b, writer: pb } = create_store("b.db", NewFile { page_size: 4096, database: 42 }, MIN_FRAMES, 1)?
+        defer b.close()
+        let (t, v) = history_snapshot(a, mut pa, 11, true)?
+        defer a.let_go(v.at)
+        let (other, now) = history_snapshot(b, mut pb, 22, false)?
+        defer b.let_go(now.at)
+        assert t == other && v.at == now.at && a.wal.log.epoch == b.wal.log.epoch
+        let (w, into) = (Worker.new(4096, 4), Vec.new<u8>())
+        let .Err(.Old { at }) = try a.read(mut w, v, t, story_key(1), mut into) else { assert false; return }
+        a.fetch_old(mut w, at)?
+        let saved = w.set_aside()
+        w.go_on(saved)
+        assert b.read(mut w, now, other, story_key(1), mut into)? && number_in(into) == 22
+        assert a.read(mut w, v, t, story_key(1), mut into)? && number_in(into) == 11
+    }
+}
+
 /// A reader that shares its worker with others.
 priv struct Sharer { priv key: u64, priv kept: Option<(Progress, row.Past, Vec<u8>)>, priv got: Option<u64> }
 
@@ -642,7 +711,7 @@ priv fn Sharer.step(mut l: Sharer, s: Store, mut pw: PageWriter, mut w: Worker, 
     if std.mem.take(mut l.kept) is .Some(kept) {
         let (progress, at, bytes) = kept
         w.go_on(progress)
-        w.expect_old(at, bytes)
+        w.expect_old(s, at, bytes)
     }
     let into: Vec<u8> = []
     match try s.read(mut w, v, t, story_key(l.key), mut into) {

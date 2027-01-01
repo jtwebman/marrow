@@ -97,7 +97,7 @@ pub struct Draft {
     priv history: HistoryWriter
     /// The record made last, or the old version that `read_old` found at `old_at`.
     priv old: Vec<u8>
-    priv old_at: Option<row.Past>
+    priv old_at: Option<OldAt>
     near: Near
     priv chase: Option<Chase>
 }
@@ -505,8 +505,7 @@ fn Store.undo_one(s: Store, mut w: Worker, mut t: Txn, at: row.Past, mut rows: V
     let bytes = s.read_old(mut w, at)?
     let pages = match t.undoing { .Some((of, n)) if of == at => n, _ => 0 }
     let done = try s.undo_old(mut w, t.id, at, bytes, mut pages, mut rows)
-    w.draft.old = bytes
-    w.draft.old_at = .Some(at)
+    w.expect_old(s, at, bytes)
     t.undoing = if done.is_ok() { .None } else { .Some((at, pages)) }
     t.last = done?
     s.unkeep_after(mut t, at, mut rows)
@@ -751,9 +750,16 @@ pub fn Txn.take_freed(mut t: Txn) -> bool { std.mem.replace(mut t.freed, false) 
 
 // ---- old versions ----
 
+/// A history address can recur in another database or another opening of this one.
+@derive(Copy, Eq)
+priv struct OldAt { store_id: (u64, u64), at: row.Past }
+
 /// Hands over the old version at `at`. Put it back in the draft afterwards, or the next try must read it again.
 pub fn Store.read_old(s: Store, mut w: Worker, at: row.Past) -> Vec<u8> fails { Stop } {
-    if w.draft.old_at != .Some(at) && s.history.look(at, mut w.draft.old) is .OnDisk && !w.draft.near.take(at, mut w.draft.old) { fail .Old { at } }
+    let store_id = s.open_id()
+    if w.draft.old_at != .Some(OldAt { store_id, at }) && s.history.look(at, mut w.draft.old) is .OnDisk {
+        if w.draft.near.owner != .Some(store_id) || !w.draft.near.take(at, mut w.draft.old) { fail .Old { at } }
+    }
     w.draft.old_at = .None
     std.mem.take(mut w.draft.old)
 }
@@ -762,33 +768,36 @@ pub fn Store.read_old(s: Store, mut w: Worker, at: row.Past) -> Vec<u8> fails { 
 pub fn Store.fetch_old(s: Store, mut w: Worker, at: row.Past) needs { std.sys.Fs } fails { Error } {
     w.draft.old_at = .None
     s.history.fetch(at, mut w.draft.old)?
-    w.draft.old_at = .Some(at)
+    w.draft.old_at = .Some(OldAt { store_id: s.open_id(), at })
 }
 
 /// The same for a worker that goes back through whole transactions. If there's memory for it, it keeps what lies near, so
 /// it rarely has to ask. Call `forget_near` once it's done.
 pub fn Store.fetch_old_and_near(s: Store, mut w: Worker, at: row.Past) needs { std.sys.Fs } fails { Error } {
-    let cost = near_cost(s.page_size())
-    if w.draft.near.held == 0 && s.take(cost, .Elastic, 0) { w.draft.near.held = cost }
-    if w.draft.near.held == 0 {
+    let store_id = s.open_id()
+    if w.draft.near.owner.is_none() && s.take(near_cost(s.page_size()), .Elastic, 0) { w.draft.near.owner = .Some(store_id) }
+    // Another store may still own the buffer and its memory reservation.
+    if w.draft.near.owner != .Some(store_id) {
         s.fetch_old(mut w, at)?
         return
     }
     w.draft.old_at = .None
     w.draft.near.fetch(history_path(s.history.path, at.file), at, s.history.block, mut w.draft.old)?
-    w.draft.old_at = .Some(at)
+    w.draft.old_at = .Some(OldAt { store_id, at })
 }
 
 /// Gives that memory back. Also for when a step failed, so that the next try reads the file again.
 pub fn Store.forget_near(s: Store, mut w: Worker) {
+    if w.draft.near.owner != .Some(s.open_id()) { return }
     w.draft.near.forget()
-    s.give_shared(std.mem.take(mut w.draft.near.held))
+    w.draft.near.owner = .None
+    s.give_shared(near_cost(s.page_size()))
 }
 
 /// How far a step got through a row's old versions before it stopped. A worker keeps it for one step only, so whoever
 /// shares the worker must take it out before waiting and put it back before trying again. Otherwise two readers that
 /// both need old versions from disk could make each other start over for ever.
-pub struct Progress { priv old: Vec<u8>, priv old_at: Option<row.Past>, priv chase: Option<Chase> }
+pub struct Progress { priv old: Vec<u8>, priv old_at: Option<OldAt>, priv chase: Option<Chase> }
 
 pub fn Worker.set_aside(mut w: Worker) -> Progress {
     let at = std.mem.take(mut w.draft.old_at)
@@ -801,10 +810,10 @@ pub fn Worker.go_on(mut w: Worker, move p: Progress) {
     w.draft.chase = p.chase
 }
 
-/// Gives a worker an old version it will ask for, after `go_on`.
-pub fn Worker.expect_old(mut w: Worker, at: row.Past, move bytes: Vec<u8>) {
+/// Remember a version read from this store, including one returned by a helper after `go_on`.
+pub fn Worker.expect_old(mut w: Worker, s: Store, at: row.Past, move bytes: Vec<u8>) {
     w.draft.old = bytes
-    w.draft.old_at = .Some(at)
+    w.draft.old_at = .Some(OldAt { store_id: s.open_id(), at })
 }
 
 // ---- cleaning ----
@@ -899,8 +908,7 @@ priv fn Store.clean_all(s: Store, mut w: Worker, mut c: Cleaning) fails { Stop }
 fn Store.clean_one(s: Store, mut w: Worker, mut c: Cleaning, at: row.Past) fails { Stop } {
     let bytes = s.read_old(mut w, at)?
     let done = try s.clean_old(mut w, mut c, at, bytes)
-    w.draft.old = bytes
-    w.draft.old_at = .Some(at)
+    w.expect_old(s, at, bytes)
     c.done = Cleaned { at: done?, drops: 0, pages: 0 }
     c.freeing = .None
     s.txns.set(c.txn, .Some(TxnInfo { state: .Cleaning, done: c.done }))
