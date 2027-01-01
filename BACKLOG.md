@@ -11,7 +11,7 @@ Status is `todo`, `doing` (begun), `built` (on `main` and through `blood check`,
 - **In local integration** TLS 1.2 remains on `integrate/claude`. The original `with-composite` worktree retains its uncommitted work.
 
 ## What comes first
-**Development order (2026-12-30).** Finish one change at a time, including its focused tests. After the work already begun, prioritize repeatable reads (S2-8n), multiple databases (S6-14f), memory and disk limits (S4-1p, S2-8e, S4-4), then serializable transactions (S6-12). Continue with the remaining items below.
+**Development order (2026-12-30).** Finish one change at a time, including its focused tests. After the work already begun, prioritize multiple databases (S6-14f), memory and disk limits (S4-1p, S2-8e, S4-4), then serializable transactions (S6-12). Continue with the remaining items below.
 1. **What's begun** Finish validating S6-13e and S6-10h. Use fresh test databases for incompatible development builds. Keep Blood upgrades on a separate branch.
 2. **Types** Verify the four S6-10h driver steps during release testing.
 3. **Functions and tools:** S6-14k, S6-14g, S6-14h, S6-14i.
@@ -220,13 +220,6 @@ Along with the full checks in `docs/building.md`, run the following once a relea
 - to know: Blood opens files on Windows so that they can still be deleted, and on NTFS the name is gone at once. Where a disk can't do that, such as exFAT, the name stays until the last handle is closed, so making a file of the same name again could fail. On every system a deleted file keeps its disk space until then, so close the handle before deleting, or space that was given back isn't there. `trim_temp` may cut through the same handle, but no helper may be writing past the end at that time (`TempList.cut` sees to that; history has `cut_history`). A handle that failed must be opened again.
 - done when: a sort of 18 MB with little memory takes about as long on Windows as on Linux, files are deleted and cut as before on Windows and Linux, also while a helper writes and when the database closes, and the tests with crashes and full disks pass.
 - note: measured 2026-12-29 on this PC. A `GROUP BY` on 864 rows with texts of 9,000 characters takes 4.2 s, of which the processor works 0.8 s; on Linux 0.17 s, stock Postgres there 0.08 s. Without Marrow, 18 MB in blocks of 64 KB: 1.2 to 1.5 s when the file is opened for each, 0.01 s with one handle.
-
-### S2-8n A repeatable read and tables that others change: what's left
-- status: doing
-- deps: S2-8j
-- done: creating or moving an object into another session's new schema now gives `40001` if the schema is newer than the transaction's snapshot. Two connections in `pkg/marrow/held_tests.blood` cover a table, a range, a move, a successful retry, read committed and the transaction's own schema.
-- done: `Change.work` requires checked definition locks. A lock from a separate statement, an entirely skipped `ALTER TABLE` and an index rolled back to a savepoint no longer cause unnecessary retries. A mixed alteration and an index created before a savepoint still invalidate older snapshots.
-- do: count the memory for `Changing` against the budget, including when a statement changes more than 4,096 objects. Keep the conservative answer for objects that no longer fit.
 
 ### S2-8m Open a database whose log lost a region's headers
 - status: todo
@@ -830,6 +823,7 @@ One line each. What was done, measured and decided stands in full in this file a
 - S2-8g Test-only page map and slot checks after writes, at checkpoints and on open. `scripts/slot_check.py` selects all 149 seeded cases across four packages. Focused runs passed with seeds 9, 37 and 101. Seed 101 caught all three map write guards removed together.
 - S2-8j `Store.trace` that knows the transaction's own changes
 - S2-8l An update sees that a unique key is held before it changes the row
+- S2-8n Repeatable read checks definition locks before writing. Unchanged tables and changes undone at savepoints no longer force retries. A new schema outside the snapshot gives `40001`. The 4,096-entry list reserves 256 KiB and retains the latest position on overflow even if commits report out of order.
 
 **First SQL**
 - S3-1a Values
