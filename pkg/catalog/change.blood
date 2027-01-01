@@ -10,8 +10,8 @@ pub struct Change {
     stmt: sql.Id<sql.Stmt>
     /// For the client, whether it works out or not.
     pub notices: Vec<Notice>
-    /// The transaction's last change before this.
-    before: Option<row.Past>
+    /// Where to return if someone else took a name before we wrote it.
+    before: store.Mark
     view: Option<store.View>
     /// A lock was taken after the snapshot.
     stale: bool
@@ -19,7 +19,7 @@ pub struct Change {
     /// How much memory the constants in new expressions may take, and how much of it was too little.
     most: u64
     too_little: u64 = 0
-    planned: bool
+    priv checked: Option<store.CheckedDefinitions>
     /// The next one is last.
     tasks: Vec<Task>
     reader: Reader
@@ -41,7 +41,7 @@ pub struct Change {
     /// The tables that LOCK TABLE holds now.
     priv locked: Vec<u32>
     /// What it holds. If it writes anything, all of it must be as the transaction's snapshot shows it.
-    priv holds: Vec<u32>
+    priv holds: store.DefinitionLocks
     /// Those that it took, and how they were held before.
     took: Vec<(u32, store.HeldAs)>
     /// What's left to do with the table's rows. Only then does the new definition hold.
@@ -168,16 +168,15 @@ pub fn Change.cost(stmt: sql.Stmt, page_size: u64) -> u64 {
 
 /// Starts CREATE, ALTER, DROP, TRUNCATE or COMMENT ON.
 pub fn Change.new(ast: sql.Ast, stmt: sql.Id<sql.Stmt>, t: store.Txn) -> Change {
-    let c = blank(stmt)
+    let c = blank(stmt, t.mark())
     for n in ast.notices { c.notices.push(Notice { code: n.sqlstate.clone(), message: n.message.clone() }) }
-    c.before = t.last
     c
 }
 
-priv fn blank(stmt: sql.Id<sql.Stmt>) -> Change {
+priv fn blank(stmt: sql.Id<sql.Stmt>, before: store.Mark) -> Change {
     Change {
-        stmt, notices: [], before: .None, view: .None, stale: false, look_again: false, most: 64 << 10, planned: false, tasks: [], reader: Reader.new()
-        facts: Facts.new(), ids: [], table: .None, outside: [], saving: .None, emptied: [], chores: [], parents: [], fills: [], retyped: [], children: [], answers: [], wants: .None, awaited: [], locked: [], holds: [], took: [], random: [0; 32], kin: Kin { id: 0, is_super: false, all: [] }, is_checked: false, habit: .None, made_role: 0
+        stmt, notices: [], before, view: .None, stale: false, look_again: false, most: 64 << 10, checked: .None, tasks: [], reader: Reader.new()
+        facts: Facts.new(), ids: [], table: .None, outside: [], saving: .None, emptied: [], chores: [], parents: [], fills: [], retyped: [], children: [], answers: [], wants: .None, awaited: [], locked: [], holds: store.DefinitionLocks.new(), took: [], random: [0; 32], kin: Kin { id: 0, is_super: false, all: [] }, is_checked: false, habit: .None, made_role: 0
     }
 }
 
@@ -227,11 +226,11 @@ priv fn Change.go(mut c: Change, s: store.Store, mut w: store.Worker, mut t: sto
     try {
         loop {
             if c.look_again {
-                s.undo_to(mut w, mut t, c.before)?
+                s.go_back(mut w, mut t, c.before)?
                 c.look_again = false
                 c.stale = true
                 c.tasks.clear()
-                c.planned = false
+                c.checked = .None
             }
             if c.stale {
                 c.forget(s)
@@ -239,18 +238,19 @@ priv fn Change.go(mut c: Change, s: store.Store, mut w: store.Worker, mut t: sto
             }
             let v = if c.view is .Some(v) { store.View { at: v.at, txn: t.id } } else { store.View { at: s.snapshot(until), txn: t.id } }
             c.view = .Some(v)
-            if !c.planned {
+            let checked = if c.checked is .Some(ready) { ready } else {
                 c.plan(s, mut w, mut t, v, ast, x, counters)?
                 if c.stale { continue }
                 if c.wants.is_some() { return .None }
                 c.refuse_awaited(s, mut w, v)?
-                // The transaction would see some of its rows in the catalog as they were, and the others as they are now.
-                if !c.tasks.is_empty() { for id in c.holds { if !s.is_as_shown(t, id) { fail store.Stop.Outdated } } }
+                if c.tasks.is_empty() { return .None }
+                let ready = c.holds.check(s, mut t)?
                 c.ids.clear()
-                c.planned = true
+                c.checked = .Some(ready)
                 c.tasks.reverse()
+                ready
             }
-            if c.work(s, mut w, mut t, v)? { return .None }
+            if c.work(s, mut w, mut t, v, checked)? { return .None }
         }
     } catch {
         e: expr.Error => .Some(e)
@@ -273,8 +273,7 @@ fn Change.awaiting(mut c: Change, s: store.Store, mut w: store.Worker, v: store.
 }
 
 fn Change.lock(mut c: Change, s: store.Store, mut t: store.Txn, id: u32, how: store.Hold) fails { store.Stop } {
-    if s.lock_as_it_is(mut t, id, how, .AsksLater)? { c.stale = true }
-    if !c.holds.contains(id) { c.holds.push(id) }
+    if c.holds.take(s, mut t, id, how)? { c.stale = true }
 }
 
 fn Change.id(mut c: Change, s: store.Store, i: u64) -> u32 fails { store.Stop, expr.Error } {
@@ -305,7 +304,7 @@ priv fn Change.plan_as(mut c: Change, s: store.Store, mut w: store.Worker, mut t
     c.ids.clear()
     c.emptied.clear()
     c.locked.clear()
-    c.holds.clear()
+    c.holds = store.DefinitionLocks.new()
     c.chores.clear()
     c.parents.clear()
     c.fills.clear()
@@ -1007,7 +1006,7 @@ priv fn Put.check_readable(p: Put) fails { expr.Error } {
 priv const TASKS_A_STEP: u64 = 256
 
 /// Does what's planned. False if it must look again, because a name was taken.
-priv fn Change.work(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View) -> bool fails { store.Stop, expr.Error } {
+priv fn Change.work(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, checked: store.CheckedDefinitions) -> bool fails { store.Stop, expr.Error } requires checked.covers(t) {
     let done: u64 = 0
     loop {
         if done == TASKS_A_STEP { fail .Again }
