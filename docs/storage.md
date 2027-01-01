@@ -24,7 +24,7 @@ Before accepting clients, `marrow serve --root DIR` walks the catalog one name a
 
 A drop first closes the idle store and locks the data file. It checks the header against the recorded name and ID and checks the WAL against the header. Only the pair and history, redo and temporary files named for that database ID may occupy the reserved names. Links, alternative spellings and files from another use of the name stop the drop.
 
-The directory helper keeps the lock while it commits dropping. Before removing anything it rechecks the pair and the names and file identities of all sidecars. It removes the sidecars first and flushes the directory, then removes the WAL and flushes again, then removes the data file and flushes again. It removes the catalog row last.
+The directory helper keeps the lock while it commits dropping. Before removing anything it rechecks the identities and exact lengths of the data file and WAL, along with the names and file identities of all sidecars. It removes the sidecars first, then the WAL, then the data file. After each step it flushes the directory and rechecks the identity and length of each remaining file in the pair. It removes the catalog row last.
 
 A retry of a durable drop may find the pair, just the matching data file, or neither file. It refuses a lone WAL or sidecars without the pair. Before removing a remaining WAL it repeats the directory flush even if no sidecars are visible, since a previous flush may have failed. The role remains an owner through cleanup. Each change checks the old ID, owner and state, so a stale request cannot remove a new database that reused the name. The network listener still serves a single file.
 

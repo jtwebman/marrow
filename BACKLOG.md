@@ -670,6 +670,7 @@ Before step 5, because everything should work before we test connections and spe
 - Fixed named restore publishing headers after the WAL was shortened in place. Tests truncate the backup, staged WAL and final WAL and check that the backup survives power loss after a rejected WAL.
 - Fixed named recovery deleting temporary files that appeared or changed after the root scan. A power-cut test checks committed rows, late arrivals, identical replacements, extra hard links, file growth and failed identity checks or removals.
 - Named recovery rechecks the exact data and WAL lengths before writing. A creation retry also checks the WAL length before publishing. Tests cover one-byte changes, a resized but valid empty WAL and committed rows after power loss.
+- Named drops stop if the data file or WAL changes length after inspection. Tests cover one-byte changes in either direction before sidecar cleanup and a retry after a power cut between WAL and data file removal.
 - For the Blood fork, `e217e7e607ae` rejects `Shared.new<House>` for handing an open child to the loops. Even `linear struct One { value: u64 }` fails the `Shareable` bound.
 - EF Core matches PostgreSQL on 44 of 45 steps. The remaining step calls `EnsureDeleted()` and stops at `DROP DATABASE` with `0A000`.
 - Next, route child logins through the directory helper off the event loops and authenticate against the selected store. Bound filesystem directory scans and account for the disk space retained by idle stores. SQL database commands and a root-wide `pg_database` are still pending.
