@@ -28,7 +28,7 @@ Opening `postgres` with `open_in` or `marrow --root` lets you [list registered d
 
 Use 1 to 63 lowercase ASCII letters, digits, underscores or hyphens. A leading hyphen and Windows device names are reserved. Use a directory under your control. Nobody else should be able to replace its files or links while Marrow is using it.
 
-After a normal close the directory contains `shop.db`, `shop.db-wal`, `shop_test.db` and `shop_test.db-wal`. Marrow can create history and temporary files while it runs. History files can remain after a crash, a failed close or when the disk is too full to move the reserve into the database. Leave these files in place for Marrow. Copying a live `.db` file alone can lose commits. See [storage and recovery](storage.md). The server still serves a single file per listener.
+After a normal close the directory contains `shop.db`, `shop.db-wal`, `shop_test.db` and `shop_test.db-wal`. Marrow can create history and temporary files while it runs. History files can remain after a crash, a failed close or when the disk is too full to move the reserve into the database. Leave these files in place for Marrow. Copying a live `.db` file alone can lose commits. See [storage and recovery](storage.md). Use `marrow serve --root` to accept connections to registered databases in one directory.
 
 Reserve every filename starting with `shop.db-` for Marrow. History and temporary files include a numeric database ID. An unexpected ID or a link in this set stops recovery before Marrow can reuse a file belonging to an earlier database.
 

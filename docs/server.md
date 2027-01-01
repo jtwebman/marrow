@@ -16,7 +16,9 @@ psql -h 127.0.0.1 -d postgres
 
 Use an existing private directory that only Marrow manages. The server opens or creates `postgres.db` and its WAL there. Before accepting clients it retries unfinished creates and drops recorded in the [maintenance catalog](storage.md#the-servers-maintenance-catalog). It leaves unregistered databases alone. Serving a file directly never runs this directory recovery, even for a file called `postgres.db`.
 
-For now **only `postgres` accepts connections**. Other names get `3D000`, including a client's default when it asks for a database named after the user. SQL `CREATE DATABASE` and `DROP DATABASE` remain unsupported. The same server options apply. Memory, temporary space and any explicit disk reserve are split evenly between `postgres` and one slot for recovery. To set a password before listening on other computers, use `marrow --root ./data postgres` in the shell.
+Connect to a ready database by name, for example with `psql -h 127.0.0.1 -d shop`. The server checks the login and `CONNECT` privilege in the selected database. A connection stays with that database until it closes. An unknown name gets `3D000`, even when a client defaults to the login name. Connecting never creates a database. SQL `CREATE DATABASE` and `DROP DATABASE` remain unsupported.
+
+The server splits memory, temporary space and any explicit disk reserve evenly between `postgres` and one other database. Multiple clients can use that database together. To switch to another one the server first closes the idle database. If it is still in use, the new connection gets `53300`. To set a password before listening on other computers, use `marrow --root ./data postgres` in the shell for `postgres` and substitute each database's name for its own logins.
 
 On `postgres` in root mode, this query lists the databases recorded as ready.
 
@@ -26,7 +28,7 @@ FROM pg_catalog.pg_database
 ORDER BY datname;
 ```
 
-A new root lists just `postgres`. Registered children show `datallowconn = false` until the listener can serve them. Each child's grants stay in its own file, so `has_database_privilege` on `postgres` returns `NULL` for a registered child's name or OID. The query skips unfinished changes and files created independently with `open_in`. In `psql`, `\l` lists the same names and `\l+` shows `No Access` for child sizes.
+A new root lists just `postgres`. Ready databases show `datallowconn = true`. The query skips unfinished changes and files created independently with `open_in`. Each child's grants stay in its own file, so `has_database_privilege` on `postgres` returns `NULL` for a registered child's name or OID. In `psql`, `\l` lists the same names and `\l+` shows `No Access` for child sizes. From a child connection, `pg_database` lists only the current database.
 
 ## What works
 
