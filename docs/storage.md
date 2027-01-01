@@ -80,6 +80,8 @@ One writer thread does every write to `app.db`: checkpoints, and pages that must
 7. Write header copy A and flush. Then write header copy B and flush. Each header write carries a number one higher than the last.
 8. **R7. Only now** may the slots that only checkpoint N used, and the log before `B`, be reused.
 
+For a named database, the writer checks the data file and WAL against their directory entries before starting a checkpoint, before cleanup at close and again before releasing the WAL in step 8. If either identity cannot be verified, writes stop. A checkpoint on the old handle could otherwise let Marrow trim the WAL while the visible data file still needs it.
+
 **Why both copies first:** if only A said N+1 and A were later damaged, we'd fall back to B and checkpoint N, whose slots had been reused. With both written before any reuse, whichever copy survives is safe to use. If neither is valid, we say so and stop.
 
 **R8. When a page is replaced, its old slot is freed at once only if no checkpoint can point to it:** it was written after the latest freeze, and no freeze is running. Otherwise it waits for the checkpoint that no longer has it (and any backup, R26) to finish.
