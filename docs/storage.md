@@ -360,7 +360,7 @@ The caller sets the query aside and tries the same step again when told to. Help
 
 ## The temporary file (`app.db-temp`)
 
-- **It's made when it's first needed,** and removed when the database closes. Whatever a crash left is removed when it opens. Nothing in it is needed after a crash, so it's never flushed and isn't part of a backup.
+- **It's made when it's first needed,** and removed when the database closes. On reopening, Marrow tries to remove what a crash left. For a named database, it only removes a temporary file seen in the locked root scan whose ID and length still match. If that check fails, recovery continues and the occupied name blocks new temporary writes. Nothing in the file is needed after a crash, so it's never flushed and isn't part of a backup.
 - **A named database creates its temporary file exclusively.** It keeps the original handle open and checks each helper's handle against that file ID before reading, writing or truncating. It also checks the name before removal. A replacement or an extra hard link stops the operation.
 - **Before the final checkpoint,** once the helpers have stopped and no blocks or calls remain, Marrow removes the file so the checkpoint and history reserve can use that space. If removal fails, Marrow tries again before releasing the database lock.
 - **Blocks** are 64 KB, or down to 8 KB where memory is short. The lowest free one is always taken, so the end of the file comes free and is cut off while the database runs.
