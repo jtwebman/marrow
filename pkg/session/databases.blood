@@ -183,6 +183,7 @@ priv fn Directory.try_select(mut r: Directory, h: House, mut w: store.Worker, na
     let expected = if name == "postgres" { r.maintenance.0 } else {
         let .Some(child) = h.child(mut w, name)? else { fail refused("3D000", "database \"$name\" does not exist") }
         if !(child.state is .Ready) { fail refused("3D000", "database \"$name\" is not available") }
+        if !r.names.contains(name) { r.check_maintenance(h)? }
         child.database
     }
     r.acquire(name, expected)?
@@ -207,7 +208,18 @@ priv fn Resident.child(mut d: Resident, name: str) -> Option<catalog.Child> need
     }
 }
 
-priv fn Root.flush_directory(mut r: Root) needs { std.sys.Fs } fails { expr.Error } {
+/// A replacement can have the same header and WAL epoch. A flush on the
+/// original handles would then leave the directory without its record.
+priv fn Directory.check_maintenance(r: Directory, h: House) needs { std.sys.Fs } fails { expr.Error } {
+    check_root(r.folder)?
+    h.store.check_pair(std.path.join(r.folder, "postgres.db")) catch {
+        store.Error.InUse => fail refused("55006", "the maintenance database or its WAL has been replaced")
+        e => fail error_of(e)
+    }
+}
+
+priv fn Root.before_change(mut r: Root) needs { std.sys.Fs } fails { expr.Error } {
+    r.directory.check_maintenance(r.maintenance.house)?
     if r.directory.pending is .Some((_, at)) {
         r.maintenance.house.store.wal.flush_past(at) catch { e => fail error_of(e) }
         r.directory.pending = .None
@@ -217,7 +229,7 @@ priv fn Root.flush_directory(mut r: Root) needs { std.sys.Fs } fails { expr.Erro
 /// Only the directory helper writes these records. A failed transaction
 /// goes to the same rollback queue as a disconnected session.
 fn Root.record_child(mut r: Root, name: str, id: u64, owner: u32, before: Option<catalog.ChildState>, after: Option<catalog.ChildState>) needs { std.sys.Fs } fails { expr.Error } {
-    r.flush_directory()?
+    r.before_change()?
     if after is .Some(.Dropping) { r.directory.retire_child(name, id)? }
     let h: view House = r.maintenance.house
     let w = store.Worker.new(h.store.page_size(), 4)
@@ -250,7 +262,7 @@ fn Root.record_child(mut r: Root, name: str, id: u64, owner: u32, before: Option
 /// made outside this catalog, even when it has the requested name.
 fn Root.create_database(mut r: Root, name: str, owner: u32) needs { std.sys.Fs, std.sys.Random } fails { expr.Error } {
     if !catalog.database_name_allowed(name) { fail refused("42602", "invalid or reserved database name") }
-    r.flush_directory()?
+    r.before_change()?
     if name == "postgres" || r.maintenance.child(name)?.is_some() { fail refused("42P04", "database \"$name\" already exists") }
     let (path, _) = r.directory.prepare_child(name, .Create)?
     let id = random_u64()?
@@ -286,7 +298,7 @@ priv fn Directory.prepare_child(mut r: Directory, name: str, how: ChildOpen) -> 
 
 priv fn Root.building_child(mut r: Root, name: str) -> catalog.Child needs { std.sys.Fs } fails { expr.Error } {
     if !catalog.database_name_allowed(name) { fail refused("42602", "invalid or reserved database name") }
-    r.flush_directory()?
+    r.before_change()?
     let .Some(child) = r.maintenance.child(name)? else { fail refused("3D000", "database \"$name\" does not exist") }
     if !(child.state is .Building) { fail refused("55000", "database \"$name\" is not being created") }
     child
@@ -345,7 +357,7 @@ struct RecoveryStep {
 /// continuing after each returned name. Login never starts a recovery pass.
 fn Root.recover_next(mut r: Root, after: str) -> Option<RecoveryStep> needs { std.sys.Fs, std.sys.Random } fails { expr.Error } {
     if !after.is_empty() && !catalog.database_name_allowed(after) { fail refused("42602", "invalid database directory cursor") }
-    r.flush_directory()?
+    if r.directory.pending.is_some() { r.before_change()? }
     let .Some((name, child)) = r.maintenance.next_child(after)? else { return .None }
     let result: Result<(), expr.Error> = try {
         match child.state {
@@ -378,7 +390,7 @@ priv fn Resident.next_child(mut d: Resident, after: str) -> Option<(str, catalog
 fn Root.drop_database(mut r: Root, name: str, id: u64, owner: u32, retry: bool = false) needs { std.sys.Fs } fails { expr.Error } {
     if !catalog.database_name_allowed(name) { fail refused("42602", "invalid or reserved database name") }
     if name == "postgres" { fail refused("55006", "cannot drop the maintenance database") }
-    r.flush_directory()?
+    r.before_change()?
     let state: catalog.ChildState = if retry { .Dropping } else { .Ready }
     let child = catalog.Child { database: id, owner, state }
     if r.maintenance.child(name)? != .Some(child) { fail refused("3D000", "database \"$name\" is missing or has changed") }
@@ -387,6 +399,7 @@ fn Root.drop_database(mut r: Root, name: str, id: u64, owner: u32, retry: bool =
     let pair = store.prepare_removal(path, id, retry) catch { e => fail error_of(e) }
     defer pair.close()
     if !retry { r.record_child(name, id, owner, .Some(.Ready), .Some(.Dropping))? }
+    r.directory.check_maintenance(r.maintenance.house)?
     pair.remove() catch { e => fail error_of(e) }
     r.record_child(name, id, owner, .Some(.Dropping), .None)?
 }
