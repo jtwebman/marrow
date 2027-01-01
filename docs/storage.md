@@ -354,6 +354,7 @@ The caller sets the query aside and tries the same step again when told to. Help
 ## The temporary file (`app.db-temp`)
 
 - **It's made when it's first needed,** and removed when the database closes. Whatever a crash left is removed when it opens. Nothing in it is needed after a crash, so it's never flushed and isn't part of a backup.
+- **Before the final checkpoint,** once the helpers have stopped and no blocks or calls remain, Marrow removes the file so the checkpoint and history reserve can use that space. If removal fails, Marrow tries again before releasing the database lock.
 - **Blocks** are 64 KB, or down to 8 KB where memory is short. The lowest free one is always taken, so the end of the file comes free and is cut off while the database runs.
 - **A step asks for a block and stops** with `Stop.Temp`. A helper thread does it with `do_temp`, and the step then takes the result. If the owner goes away meanwhile, the block and its buffer's memory stay taken until the helper is done. Otherwise its write could land in a block that's someone else's by then.
 - **A checksum in every block** also covers which opening of the database, which tape and which place it was written for. So a block from before a crash, a lost write or a write to the wrong place is found, not only damage.
