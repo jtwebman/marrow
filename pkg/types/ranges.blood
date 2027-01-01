@@ -1,0 +1,153 @@
+/// PostgreSQL ranges. A missing bound is different from a present value of infinity.
+namespace types
+
+@derive(Copy)
+struct RangeSpec {
+    id: u32
+    item: Type
+    /// Only built-in integer and date ranges advance open lower and closed upper bounds.
+    discrete: bool = false
+}
+
+struct RangeValue {
+    id: u32
+    flags: u8
+    lower: Value
+    upper: Value
+}
+
+/// The five flags sent on the wire.
+priv const EMPTY_RANGE: u8 = 1
+priv const LOWER_IN: u8 = 2
+priv const UPPER_IN: u8 = 4
+priv const NO_LOWER: u8 = 8
+priv const NO_UPPER: u8 = 16
+
+fn builtin_range(id: u32) -> Option<RangeSpec> {
+    match id {
+        3904 => .Some(RangeSpec { id, item: .Int4, discrete: true })
+        3906 => .Some(RangeSpec { id, item: .Numeric })
+        3908 => .Some(RangeSpec { id, item: .Timestamp })
+        3910 => .Some(RangeSpec { id, item: .Timestamptz })
+        3912 => .Some(RangeSpec { id, item: .Date, discrete: true })
+        3926 => .Some(RangeSpec { id, item: .Int8, discrete: true })
+        _ => .None
+    }
+}
+
+fn RangeSpec.empty(t: RangeSpec) -> RangeValue {
+    RangeValue { id: t.id, flags: EMPTY_RANGE, lower: .Null, upper: .Null }
+}
+
+priv fn RangeValue.check_order(x: RangeValue, by: TextOrder) -> bool fails { Error } {
+    match x.lower.compare(x.upper, by)? {
+        .Some(.Greater) => fail .Undefined { code: "22000", message: "range lower bound must be less than or equal to range upper bound" }
+        .Some(.Equal) => x.flags & (LOWER_IN | UPPER_IN) == (LOWER_IN | UPPER_IN)
+        _ => true
+    }
+}
+
+/// Returns false for a bound that is itself an infinite date.
+priv fn advance_bound(mut v: Value) -> bool fails { Error } {
+    v = match v {
+        .Int4(x) => if x == std.i32.MAX { fail .Range { of: .Int4 } } else { .Int4(x + 1) }
+        .Int8(x) => if x == std.i64.MAX { fail .Range { of: .Int8 } } else { .Int8(x + 1) }
+        .Date(d) => if is_infinite_date(d) { return false } else { .Date(check_date(d.to_i64() + 1)?) }
+        _ => return false
+    }
+    true
+}
+
+/// Check for an empty interval before advancing either end. Even (INT_MAX,INT_MAX] is empty.
+fn RangeSpec.make(t: RangeSpec, move lower: Value, move upper: Value, included: u8, by: TextOrder) -> RangeValue fails { Error } {
+    let lo = if lower.is_null() { NO_LOWER } else { included & LOWER_IN }
+    let hi = if upper.is_null() { NO_UPPER } else { included & UPPER_IN }
+    let x = RangeValue { id: t.id, flags: lo | hi, lower, upper }
+    if !x.check_order(by)? { return t.empty() }
+    if t.discrete {
+        if lo == 0 && advance_bound(mut x.lower)? { x.flags |= LOWER_IN }
+        if hi == UPPER_IN && advance_bound(mut x.upper)? { x.flags -= UPPER_IN }
+        if !x.check_order(by)? { return t.empty() }
+    }
+    x
+}
+
+/// Read both delimiters and both fields before calling either subtype input function.
+fn RangeSpec.parse(t: RangeSpec, text: str, env: Env, by: TextOrder) -> RangeValue fails { Error } {
+    let r = RowReader { text: text.clone(), at: 0, is_range: true }
+    r.skip_space()
+    if text.len() - r.at >= 5 && std.bytes.eq_ignore_ascii_case(text, r.at, r.at + 5, "empty") {
+        r.at += 5
+        r.skip_space()
+        if !r.at_end() { fail r.malformed("Junk after \"empty\" key word.") }
+        return t.empty()
+    }
+    if !(r.next() is '[' | '(') { fail r.malformed("Missing left parenthesis or bracket.") }
+    let included: u8 = if r.next() == '[' { LOWER_IN } else { 0 }
+    r.at += 1
+    let a = r.word()?
+    if r.next() != ',' { fail r.malformed("Missing comma after lower bound.") }
+    r.at += 1
+    let b = r.word()?
+    if r.next() == ',' { fail r.malformed("Too many commas.") }
+    if r.next() == ']' { included |= UPPER_IN }
+    r.at += 1
+    r.skip_space()
+    if !r.at_end() { fail r.malformed("Junk after right parenthesis or bracket.") }
+    let lower: Value = if a is .Some(s) { Value.parse(t.item, s, NO_TYPMOD, env)? } else { .Null }
+    let upper: Value = if b is .Some(s) { Value.parse(t.item, s, NO_TYPMOD, env)? } else { .Null }
+    t.make(move lower, move upper, included, by)?
+}
+
+priv fn push_bound(mut out: str, v: Value, env: Env) {
+    if v.is_null() { return }
+    let word = v.to_text(env)
+    if needs_row_quotes(word) || word.contains("[") || word.contains("]") { push_row_quoted(mut out, word) } else { out.push(word) }
+}
+
+fn RangeValue.push_text(x: RangeValue, mut out: str, env: Env) {
+    if x.flags == EMPTY_RANGE { out.push("empty"); return }
+    out.push(if x.flags & LOWER_IN != 0 { "[" } else { "(" })
+    push_bound(mut out, x.lower, env)
+    out.push(",")
+    push_bound(mut out, x.upper, env)
+    out.push(if x.flags & UPPER_IN != 0 { "]" } else { ")" })
+}
+
+/// A flags byte followed by the length and bytes of each finite bound.
+priv fn push_bound_binary(mut out: Vec<u8>, v: Value, env: Env) {
+    if v.is_null() { return }
+    let at = out.len()
+    out.push_u32_be(0)
+    v.push_binary(mut out, env)
+    let len = (out.len() - at - 4).to_u32()
+    for k in 0u64..4 { out[at + k] = (len >> (24 - 8 * k).to_u32()).to_u8() }
+}
+
+fn RangeValue.push_binary(x: RangeValue, mut out: Vec<u8>, env: Env) {
+    out.push_byte(x.flags)
+    push_bound_binary(mut out, x.lower, env)
+    push_bound_binary(mut out, x.upper, env)
+}
+
+priv fn binary_bound(of: Type, bytes: [u8], mut at: u64, env: Env) -> Value fails { Error } {
+    let len = read_be(bytes, at, 4)?
+    at += 4
+    if len > bytes.len() - at { fail .ShortBinary }
+    let from = at
+    at += len
+    // A fixed-width subtype reads its own width within the length-prefixed field.
+    let end = from + std.num.min(len, of.fixed_size() ?? len)
+    Value.from_binary(of, bytes[from..end], NO_TYPMOD, env)?
+}
+
+fn RangeSpec.from_binary(t: RangeSpec, bytes: [u8], env: Env, by: TextOrder) -> RangeValue fails { Error } {
+    if bytes.len() == 0 { fail .NoBinary }
+    let flags = bytes[0]
+    let at = 1u64
+    let lower: Value = if flags & (EMPTY_RANGE | NO_LOWER) == 0 { binary_bound(t.item, bytes, mut at, env)? } else { .Null }
+    let upper: Value = if flags & (EMPTY_RANGE | NO_UPPER) == 0 { binary_bound(t.item, bytes, mut at, env)? } else { .Null }
+    if at != bytes.len() { fail .LongBinary }
+    if flags & EMPTY_RANGE != 0 { return t.empty() }
+    t.make(move lower, move upper, flags, by)?
+}
