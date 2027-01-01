@@ -18,7 +18,7 @@ Use an existing private directory that only Marrow manages. The server opens or 
 
 Connect to a ready database by name, for example with `psql -h 127.0.0.1 -d shop`. The server checks the login and `CONNECT` privilege in the selected database. A connection stays with that database until it closes. An unknown name gets `3D000`, even when a client defaults to the login name. Connecting never creates a database.
 
-Run each database command on its own in `postgres`. With `psql` connected as above, try this in a fresh directory.
+Run each database command on its own. Connecting to `postgres` works for both development and servers with stored roles. With `psql` connected as above, try this in a fresh directory.
 
 ```sql
 CREATE DATABASE shop;
@@ -30,9 +30,11 @@ SELECT current_database(), n FROM items;
 DROP DATABASE shop;
 ```
 
-The effective role needs `CREATEDB` to create a database. The creator owns the directory entry and can drop it. Superusers can do both. The new database starts empty and has its own roles and grants. Use simple names such as `shop_test`. Marrow accepts lowercase ASCII letters, digits, underscores and hyphens, with restrictions for reserved filenames. Creation options such as `TEMPLATE` are unsupported. The `WITH (FORCE)` spelling used by EF Core works for idle databases. Marrow never terminates other connections for a drop.
+The effective role needs `CREATEDB` to create a database. The creator owns the directory entry and can drop it. Superusers can do both. The new database starts empty and has its own roles and grants. Use simple names such as `shop_test`. Marrow accepts lowercase ASCII letters, digits, underscores and hyphens, with restrictions for reserved filenames. New databases use UTF-8. The explicit `ENCODING = 'utf8'` used by Rails and the spelling `'UTF-8'` work too. Other encodings and options such as `TEMPLATE` are unsupported.
 
-A transaction block or a multi-statement batch gets `25001`. A duplicate name gets `42P04`. Use `DROP DATABASE IF EXISTS shop` if a missing name should succeed. Close connections to the database before dropping it. A busy database gets `55006`. You cannot drop `postgres`. Serving a single file, opening a file in the library and connecting to a child all leave database administration unavailable.
+On a fresh development server, the implicit owner can also create and drop databases from an app connection. This lets Prisma create its own shadow database for `migrate dev`. If either the app database or `postgres` has stored roles, use `postgres` for database commands. For Prisma, create a separate empty shadow database there and configure `shadowDatabaseUrl` to use it. Each database has its own roles, even if the names match.
+
+A transaction block or a multi-statement batch gets `25001`. A duplicate name gets `42P04`. Use `DROP DATABASE IF EXISTS shop` if a missing name should succeed. Close connections to the database before dropping it. With `DROP DATABASE shop WITH (FORCE)`, Marrow gives a closing connection until the next disconnect check or one-second tick to finish. A busy database still gets `55006`. Marrow never terminates another connection for a drop. You cannot drop `postgres`. Serving or opening a single file leaves database administration unavailable.
 
 With the default limits the server can keep `postgres` and two other databases open together, for example an app and its shadow database. It divides memory, temporary space and any explicit disk reserve evenly across those three slots. Below 96 MB of memory, or with a positive temporary budget or explicit reserve under 3 MB, the server uses two slots in total. Multiple clients can use the same database. To open another database when all slots are full, the server first closes an idle child. If it is still in use, the new connection gets `53300`. To set a password before listening on other computers, use `marrow --root ./data postgres` in the shell for `postgres` and substitute each database's name for its own logins.
 
@@ -44,7 +46,7 @@ FROM pg_catalog.pg_database
 ORDER BY datname;
 ```
 
-A new root lists just `postgres`. Ready databases show `datallowconn = true`. The query skips unfinished changes and files created independently with `open_in`. Each child's grants stay in its own file, so `has_database_privilege` on `postgres` returns `NULL` for a registered child's name or OID. In `psql`, `\l` lists the same names and `\l+` shows `No Access` for child sizes. From a child connection, `pg_database` lists only the current database.
+A new root lists just `postgres`. Ready databases show `datallowconn = true`. The query skips unfinished changes and files created independently with `open_in`. Each child's grants stay in its own file, so `has_database_privilege` on `postgres` returns `NULL` for a registered child's name or OID. In `psql`, `\l` lists the same names and `\l+` shows `No Access` for child sizes. From a child connection, `pg_database` lists only the current database. Its OID matches the entry in `postgres` and the `datid` in `pg_stat_activity`. Dropping and recreating the same name gives it a new OID.
 
 ## What works
 

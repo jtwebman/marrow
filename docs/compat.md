@@ -4,7 +4,9 @@ Small apps made with the libraries people use, run against stock Postgres 19 and
 
 ## What works
 
-**Development build, January 1, 2027.** With [a root server](server.md#starting-with-a-database-directory), EF Core 11 deleted its idle database and recreated the blog schema. `EnsureDeletedAsync()` returned true, then two calls to `EnsureCreatedAsync()` returned true and false. Prisma applied three migrations with a separate shadow database on the same server. Configure `shadowDatabaseUrl` explicitly. Automatic creation still asks the app database to create a sibling.
+**Development build, January 1, 2027.** With [a root server](server.md#starting-with-a-database-directory), EF Core 11 deleted its idle database and recreated the blog schema. `EnsureDeletedAsync()` returned true, then two calls to `EnsureCreatedAsync()` returned true and false. Prisma applied three migrations in both configurations. It created and removed its own shadow database on a fresh server and also worked with a separate `shadowDatabaseUrl`. Use the latter if the app database or `postgres` has stored roles.
+
+Django 6.1.4 created a test database, applied migrations, wrote and read a row, then removed the test database. Rails Active Record 8.1.4.1 created a database with `ENCODING = 'utf8'`, wrote and read a record, and dropped the database. These are focused development checks. The comparison tables below are from the earlier run.
 
 **Development build, December 30, 2026.** The focused EF Core run matched PostgreSQL 19 on 44 of 45 steps. Both migration APIs worked, including rolling back a migration and running the same idempotent script twice. The remaining step uses `EnsureDeleted()`, which requires `DROP DATABASE`. The results below describe the earlier driver comparison.
 
