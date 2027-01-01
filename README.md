@@ -62,6 +62,8 @@ people: id bigint pk auto, email text unique
 
 `marrow schema app.db notes` tells all about a table, `--find mail` looks for names, `--json` is for programs, and `--port 5432` asks a server that has the file open. [More](docs/library.md#marrow-schema)
 
+[`marrow docs app.db`](docs/library.md#documenting-a-database) writes a Markdown reference from your schema and comments. Use `--json` for programs.
+
 [`marrow lint migration.sql`](docs/lint.md) checks a SQL file without running it. Use `--db app.db` to check names and types, `--json` for machine-readable results or `--strict` to fail on warnings in CI.
 
 Only programs on the same computer can connect until someone has a password. [How to let others in](docs/server.md#passwords). There's also a [library](docs/library.md) for programs written in Blood.

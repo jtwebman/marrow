@@ -48,6 +48,38 @@ What's in a database, for people and for an AI that has to learn it without aski
 
 Any driver can ask the same with `SELECT marrow_schema()`, `marrow_schema('notes', 'people')` and `marrow_find('mail')`, and `marrow_schema_json(..)` and `marrow_find_json(..)` for JSON. They're ordinary functions: a transaction sees its own changes in them.
 
+## Documenting a database
+
+`marrow docs` turns an existing database's schema into a Markdown document. It reads table and column descriptions from `COMMENT ON`. For example, run the following in `marrow shop.db` and close the shell.
+
+```sql
+CREATE TABLE teams (id integer PRIMARY KEY, name text NOT NULL);
+CREATE TABLE tasks (
+    id integer PRIMARY KEY,
+    team_id integer REFERENCES teams(id),
+    title text NOT NULL,
+    done boolean NOT NULL DEFAULT false
+);
+COMMENT ON TABLE tasks IS 'Work tracked by the team.';
+COMMENT ON COLUMN tasks.team_id IS 'Empty until a team claims the task.';
+```
+
+Write the result to standard output, redirect it to a file, or get the same schema as JSON.
+
+```sh
+marrow docs shop.db
+marrow docs shop.db > schema.md
+marrow docs --json shop.db > schema.json
+```
+
+Each table or view has its own heading and a list of columns with their types, nullability, defaults, generated expressions and comments. Keys, references, checks and indexes follow the columns. The document also lists domains, enums, composite types, ranges and standalone sequences. Names include the schema so you can distinguish tables with the same name. Line breaks and formatting characters in comments display as text.
+
+The JSON output uses the same structure as `marrow schema FILE --json`. Neither format includes sample rows. Review comments and default expressions before sharing the output.
+
+The file must already exist and be closed by other programs. Exit status 0 means success, 1 means the schema query failed and 2 means the arguments or database couldn't be used. To inspect a database that a server has open, use [`marrow schema --port`](#marrow-schema).
+
+In Blood, use `c.docs(.Markdown)?` or `c.docs(.Json)?` on an open connection. The result is a string. Both calls read the schema visible in your current transaction, including changes you might later roll back.
+
 ## Moving a database to another version
 
 ```

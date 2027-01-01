@@ -775,9 +775,10 @@ Before step 5, because everything should work before we test connections and spe
 - done when: each rule has tests for what it finds and what it must leave alone, `--fix` never changes an answer in random tests, and it exits 1 only for what's surely wrong unless asked to be strict.
 
 ### S6-20 `marrow docs` and `marrow guide`
-- status: todo
+- status: doing
 - deps: S6-14
-- do: `COMMENT ON`, kept in the catalog and shown to `\d+`. `marrow docs FILE` writes tables, columns, types, keys, references and comments as Markdown or JSON. `marrow guide [TOPIC]` has the statements, types and functions we support, what's refused and what differs from Postgres, made from the same tables the binder uses so that it can't fall behind.
+- done: [`marrow docs FILE`](docs/library.md#documenting-a-database) and `Connection.docs` write tables, views, types, keys, references and comments as Markdown or JSON from one catalog query. No row samples are included.
+- left: verify the catalog comments in `\d+`. `marrow guide [TOPIC]` has the statements, types and functions we support, what's refused and what differs from Postgres, made from the same tables the binder uses so that it can't fall behind.
 - also: the first line of `marrow schema` names `marrow guide` once it's there.
 - done when: every example in the guide is run as a test, and every function and type the binder knows is in it.
 
