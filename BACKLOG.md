@@ -778,8 +778,8 @@ Before step 5, because everything should work before we test connections and spe
 - status: doing
 - deps: S6-14
 - done: [`marrow docs FILE`](docs/library.md#documenting-a-database) and `Connection.docs` write tables, views, types, keys, references and comments as Markdown or JSON from one catalog query. No row samples are included.
-- left: verify the catalog comments in `\d+`. `marrow guide [TOPIC]` has the statements, types and functions we support, what's refused and what differs from Postgres, made from the same tables the binder uses so that it can't fall behind.
-- also: the first line of `marrow schema` names `marrow guide` once it's there.
+- done: [`marrow guide`](docs/library.md#offline-sql-help) and `marrow.guide` give offline help in text or JSON. Type names, aliases, arrays and capabilities come from the binder and type table. Each of 16 statement topics has an example run as a test in an empty database. The first line of `marrow schema` points to the type guide.
+- left: verify the catalog comments in `\d+`. Add function lookup from the binder, further statements and notes on what Marrow refuses or does differently from PostgreSQL.
 - done when: every example in the guide is run as a test, and every function and type the binder knows is in it.
 
 ### S6-9d Check options of views whose condition has a query

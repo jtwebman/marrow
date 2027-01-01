@@ -48,6 +48,25 @@ What's in a database, for people and for an AI that has to learn it without aski
 
 Any driver can ask the same with `SELECT marrow_schema()`, `marrow_schema('notes', 'people')` and `marrow_find('mail')`, and `marrow_schema_json(..)` and `marrow_find_json(..)` for JSON. They're ordinary functions: a transaction sees its own changes in them.
 
+## Offline SQL help
+
+Run `marrow guide` to list topics. The guide works without a database or server.
+
+```sh
+marrow guide select
+marrow guide create table
+marrow guide statements
+marrow guide types
+marrow guide timestamp with time zone
+marrow guide --json int4
+```
+
+Statement topics include a runnable example and notes on supported syntax. Start with an empty database when trying an example. Some examples create tables or change rows. The guide only prints the SQL.
+
+Type lookup accepts the same names as queries do, including aliases and array names. A type entry shows its SQL and catalog names, the numeric identifier a driver sees, where you can use it, whether it supports equality and ordering, and its array type when available. The guide describes the underlying type for names with a length or precision such as `varchar(30)`. Use [`marrow docs`](#documenting-a-database) for types defined in a particular database.
+
+Use `--json` to get the `statements` and `types` lists. Without a topic, the JSON contains the full guide. Unknown topics give exit status 1 and invalid options give 2. From Blood, call `marrow.guide("create table", false)?` for text or `marrow.guide("types", true)?` for JSON.
+
 ## Documenting a database
 
 `marrow docs` turns an existing database's schema into a Markdown document. It reads table and column descriptions from `COMMENT ON`. For example, run the following in `marrow shop.db` and close the shell.
