@@ -766,10 +766,11 @@ Before step 5, because everything should work before we test connections and spe
 - done when: the same tests as the Blood library's pass from C, Node and Python on all three systems, memory is given back on close (address sanitizer), and wrong use (null, a closed handle, two threads) gets an error.
 
 ### S6-19 `marrow lint`
-- status: todo
+- status: doing
 - deps: S6-14, S6-18b
 - note: the user's wish (2026-12-27); what these tools are is in `plan.md`.
-- do: errors from the parser and, with `--db FILE` or migrations that are run on an empty database in memory, from the types. Then rules, each with a name, an example and a way to switch it off in a comment (the lexer skips comments today, so let it hand them over), such as `update` or `delete` without `where`, `= null`, `not in` with a query that can give nulls, `limit` without `order by`, joins without a condition, conditions that can't use an index because of a cast, foreign keys without an index, `timestamp` where `timestamptz` is meant, and changes to big tables that lock out others. `--fix` only where the meaning stays the same. `--json`.
+- done: [`marrow lint`](docs/lint.md) checks SQL files and standard input without executing anything. It reports syntax and unsupported statements, unfiltered updates and deletes, comparisons with NULL and row limits without ORDER BY. Leading line comments can silence one named warning for a statement. `--strict` and `--json` work together.
+- left: type checking against `--db FILE` or migrations on an empty in-memory database. Add rules for nullable `NOT IN` queries, joins without conditions, casts that prevent index use, unindexed foreign keys, timestamps that need time zones and changes that lock out others. Each rule needs a name, examples and a way to silence it. `--fix` only where the meaning stays the same.
 - done when: each rule has tests for what it finds and what it must leave alone, `--fix` never changes an answer in random tests, and it exits 1 only for what's surely wrong unless asked to be strict.
 
 ### S6-20 `marrow docs` and `marrow guide`
