@@ -1,0 +1,143 @@
+/// A root has one directory helper. Event loops submit names and borrow an
+/// open store for a turn. Only the helper opens files or runs child disk work.
+namespace front
+
+linear struct Routing {
+    states: std.sync.Mutex<Connections>
+    priv jobs: std.sync.Mutex<Map<desk.Who, Job>>
+    priv ready: std.sync.Semaphore
+    priv signalled: std.sync.Atomic<u64>
+}
+
+linear struct Connections {
+    directory: session.Directory
+    priv leases: std.SlotMap<session.Lease>
+    priv paths: Map<desk.Who, Path>
+}
+
+enum Job { Open { name: str }, Retry, Close }
+
+priv enum Path {
+    Looking { request: session.Selection, name: str }
+    In { lease: std.SlotMap.Key<session.Lease>, name: str }
+    Refused { error: expr.Error }
+}
+
+fn Routing.new(move d: session.Directory) -> Routing {
+    let states = Connections { directory: move d, leases: std.SlotMap.new<session.Lease>(), paths: Map.new<desk.Who, Path>() }
+    Routing {
+        states: std.sync.Mutex.new<Connections>(move states)
+        jobs: std.sync.Mutex.new<Map<desk.Who, Job>>(Map.new<desk.Who, Job>())
+        ready: std.sync.Semaphore.new(0), signalled: std.sync.Atomic.new<u64>(0)
+    }
+}
+
+/// A retry cannot displace an open or a close for the same incarnation of
+/// a socket. The queue lock is never held across catalog, disk or SQL work.
+fn Routing.post(r: Routing, who: desk.Who, move job: Job) {
+    r.jobs.with { mut jobs =>
+        if !(job is .Retry) || !jobs.contains(who) { let _ = jobs.insert(who, job) }
+    }
+    r.signal()
+}
+
+fn Routing.signal(r: Routing) {
+    if r.signalled.swap(1, .AcqRel) == 0 { r.ready.release(1) }
+}
+
+fn Connections.selected(c: Connections, f: Front, who: desk.Who) -> Option<Selected> from { c, f } fails { expr.Error } {
+    let .Some(path) = c.paths.get_view(who) else { return .None }
+    match path {
+        .Looking { .. } => .None
+        .Refused { error } => fail error.clone()
+        .In { lease, name } => {
+            let .Some(key) = c.leases.get_view(lease) else { fail session.refused("XX000", "a database lease is missing") }
+            let .Some(h) = c.directory.child_house(key) else { fail session.refused("XX000", "a selected database is missing") }
+            .Some(Selected { listener: f, house: h, name })
+        }
+    }
+}
+
+priv fn Connections.release(mut c: Connections, h: session.House, who: desk.Who) {
+    let .Some(path) = c.paths.remove(who) else { return }
+    match move path {
+        .Looking { request, .. } => {
+            let ended = try request.cancel(h)
+            assert ended.is_ok()
+        }
+        .In { lease, .. } => {
+            let .Some(key) = c.leases.remove(lease) else { assert false; return }
+            c.directory.release(move key)
+        }
+        .Refused { .. } => ()
+    }
+}
+
+/// A queued catalog read rings the original connection through the
+/// maintenance desk. Its next turn submits Retry with the same generation.
+priv fn Connections.open(mut c: Connections, f: Front, who: desk.Who, job: Job, mut worker: store.Worker) -> bool needs { std.sys.Fs, std.sys.Random } fails { expr.Error } {
+    let (request, name) = if job is .Open { name } {
+        (f.house.selection(who, name)?, name.clone())
+    } else {
+        if !(c.paths.get_view(who) is .Some(.Looking { .. })) { return c.paths.contains(who) }
+        let .Some(.Looking { request, name }) = c.paths.remove(who) else { assert false; return false }
+        (request, name)
+    }
+    let .Some(lease) = c.directory.select_database(f.house, f, mut worker, mut request)? else {
+        let _ = c.paths.insert(who, .Looking { request, name })
+        return false
+    }
+    let key = c.leases.insert(move lease)
+    let _ = c.paths.insert(who, .In { lease: key, name })
+    true
+}
+
+priv fn Connections.handle(mut c: Connections, f: Front, who: desk.Who, job: Job, mut worker: store.Worker) -> bool needs { std.sys.Fs, std.sys.Random } {
+    if job is .Close {
+        c.release(f.house, who)
+        return false
+    }
+    match try c.open(f, who, job, mut worker) {
+        .Ok(ready) => ready
+        .Err(error) => {
+            let _ = c.paths.insert(who, .Refused { error })
+            true
+        }
+    }
+}
+
+fn Routing.turn(r: Routing, f: Front, mut worker: store.Worker, mut reader: desk.Reader, mut flusher: desk.Flusher, tick: Option<u64>) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let _ = r.signalled.swap(0, .AcqRel)
+    let jobs = r.jobs.with { mut all => std.mem.replace(mut all, Map.new<desk.Who, Job>()) }
+    for who in jobs.keys_view() {
+        let .Some(job) = jobs.get_view(who) else { continue }
+        if r.states.with({ mut c => c.handle(f, who, job, mut worker) }) { f.posts.wake(who.at, server.ConnId.of(who.id)) }
+    }
+    r.states.with { mut c => c.directory.help_children(f, mut reader, mut flusher, tick) }
+}
+
+fn Front.serve_children(f: Front) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(r) = f.directory else { return }
+    let w = store.Worker.new(f.house.store.page_size(), 4)
+    defer f.house.store.retire(mut w)
+    let reader = desk.Reader.new()
+    let flusher = desk.Flusher.new()
+    let next = std.sys.Clock.now()
+    while f.loops.load(.Acquire) > 0 {
+        let now = std.sys.Clock.now()
+        let tick: Option<u64> = if now >= next { next = now + 1_000_000_000; .Some(now) } else { .None }
+        if !r.turn(f, mut w, mut reader, mut flusher, tick) {
+            let _ = r.ready.acquire_timeout(1, std.time.Duration { ns: next.saturating_sub(std.sys.Clock.now()).to_i64() })
+        }
+    }
+}
+
+fn Routing.close(move r: Routing, h: session.House) needs { std.sys.Fs } {
+    let Routing { states, jobs, .. } = move r
+    let _ = std.sync.Mutex.into_inner(move jobs)
+    let c = std.sync.Mutex.into_inner(move states)
+    for who in c.paths.keys() { c.release(h, who) }
+    let Connections { directory, leases, .. } = move c
+    std.Vec.drain_with(leases.into_values()) { move key => directory.release(move key) }
+    directory.close(h)
+}
