@@ -12,6 +12,32 @@ Finding one field must not need the rest of the document: a long value is spread
 
 To collect rows, use `json_agg`, `jsonb_agg`, `json_object_agg` or `jsonb_object_agg`. For a stable array order, put `ORDER BY` inside the aggregate.
 
+### Validating an import
+
+Use `IS JSON` to check text before casting it. Add `OBJECT`, `ARRAY` or `SCALAR` to require a specific shape. `IS JSON VALUE` accepts any JSON value. Malformed text returns false. SQL `NULL` gives SQL `NULL` for both `IS JSON` and `IS NOT JSON`. The text `'null'` is a valid JSON scalar.
+
+```sql
+CREATE TABLE inbox (id int PRIMARY KEY, raw text);
+INSERT INTO inbox VALUES
+    (1, '{"qty":1}'),
+    (2, '{"qty":1,"qty":2}'),
+    (3, 'unfinished'),
+    (4, NULL);
+
+SELECT id FROM inbox
+WHERE raw IS JSON OBJECT WITH UNIQUE KEYS;
+-- 1
+
+SELECT id FROM inbox
+WHERE raw IS NULL OR raw IS NOT JSON OBJECT WITH UNIQUE KEYS
+ORDER BY id;
+-- 2, 3, 4
+```
+
+By default, duplicate keys are allowed. `WITH UNIQUE KEYS` compares decoded names inside each object, including objects nested in arrays. Two different objects can each contain `"qty"`. To catch duplicate names, check the text or `json` value before converting to `jsonb`, which has already kept the last value for each name. For `bytea`, invalid UTF-8 or a zero byte raises 22021.
+
+To enforce both presence and shape, declare `raw text NOT NULL CHECK (raw IS JSON OBJECT WITH UNIQUE KEYS)`. A syntax check alone cannot guarantee that a number fits in `jsonb`.
+
 ### Changing one part of a document
 
 Use brackets on a `jsonb` column in `INSERT` or `UPDATE`. The new value must be valid JSON. Use `to_jsonb` for a SQL value like a string or a number.
@@ -34,7 +60,7 @@ Assigning SQL `NULL` stores a JSON null. A null subscript is an error (22004). T
 
 A key for sorting holds the whole document in the order of Postgres: an empty array first, then `null`, text, numbers, `false`, `true`, arrays and objects by their size, then what's in them. Numbers that are equal but look different, such as 1 and 1.0, have the same key, and how they look is kept behind it.
 
-Marrow still lacks `jsonpath`, SQL standard syntax such as `JSON_VALUE`, `IS JSON` and `JSON_OBJECT('a': 1)`, an index for `@>`, and partial reads of long documents.
+Marrow still lacks `jsonpath`, SQL standard syntax such as `JSON_VALUE` and `JSON_OBJECT('a': 1)`, an index for `@>`, and partial reads of long documents.
 
 ## The layout
 

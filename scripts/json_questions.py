@@ -92,13 +92,22 @@ class Json:
             lambda: "jsonb_strip_nulls(%s%s)" % (a, flag()), lambda: "jsonb_delete(%s, 'a'::text, %s)" % (a, r.choice(["'b'", "null", "txt"])), lambda: "jsonb_delete_path(%s, %s)" % (a, self.path()),
         ])()
 
+    def validation(self):
+        """IS JSON on raw input, or after the database has read a document."""
+        r = self.r
+        raw = r.choice([self.document(), r.choice(BROKEN), r'{"a":1,"\u0061":2}', '[{"a":1},{"a":2}]'])
+        expression = r.choice([quoted(raw), quoted(raw) + "::text", "null", quoted(self.document()) + r.choice(["::json", "::jsonb"])])
+        return "(%s) is %sjson%s%s" % (expression, r.choice(["", "not "]),
+                                      r.choice(["", " value", " scalar", " object", " array"]),
+                                      r.choice(["", " with unique", " with unique keys", " without unique keys"]))
+
     def other(self):
         """An expression that isn't json."""
         r = self.r
         t = r.choice(["json", "jsonb", "jsonb"])
         one = lambda: self.of("jsonb")
         return r.choice([
-            lambda: self.get(t, 2, True), lambda: self.get(t, 2, True), lambda: "%s @> %s" % (one(), one()), lambda: "%s <@ %s" % (one(), one()), lambda: "%s ? %s" % (one(), r.choice(["'a'", "'b'", "'1'", "txt", "null"])),
+            self.validation, lambda: self.get(t, 2, True), lambda: self.get(t, 2, True), lambda: "%s @> %s" % (one(), one()), lambda: "%s <@ %s" % (one(), one()), lambda: "%s ? %s" % (one(), r.choice(["'a'", "'b'", "'1'", "txt", "null"])),
             lambda: "%s ?| %s" % (one(), self.path()), lambda: "%s ?& %s" % (one(), self.path()), lambda: "%s %s %s" % (one(), r.choice(["=", "<>", "<", "<=", ">", ">="]), one()), lambda: "%s_typeof(%s)" % (t, self.of(t)),
             lambda: "%s_array_length(%s)" % (t, self.of(t)), lambda: "jsonb_pretty(%s)" % one(), lambda: "(%s)::%s" % (self.of(t), r.choice(["text", "varchar", "varchar(5)", "bpchar", "name", "int", "int2", "int8", "numeric", "numeric(4,1)", "float8", "float4", "bool", "bytea", "date", '"char"', "json[]"])),
             lambda: "%s in (%s, %s, null)" % (one(), one(), one()), lambda: "%s is distinct from %s" % (one(), one()), lambda: "(%s)::text = (%s)::text" % (self.of(t), self.of(t)), lambda: "%s = any (array[%s, %s])" % (one(), one(), one()),

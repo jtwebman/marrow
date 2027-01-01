@@ -560,7 +560,9 @@ Before step 5, because everything should work before we test connections and spe
 - done: `json_agg`, `jsonb_agg`, `json_object_agg` and `jsonb_object_agg` collect rows. [JSON functions that give rows](docs/queries.md#functions-that-give-rows) work in `FROM` and the select list.
 - done: [Write through `jsonb` subscripts](docs/json.md#changing-one-part-of-a-document) in `INSERT` and `UPDATE`. A missing path can create objects and arrays. Gaps in arrays count against the memory budget. The stored layout is unchanged.
 - checked: 628 writes matched PostgreSQL 19 on values, errors and stored rows, also after restart. Four psycopg clients made 48 prepared changes to different keys of one document. A 2,000-row update followed by ordered `jsonb_agg` gave 200 groups, and rollback to a savepoint restored the original counts.
-- left: reading one field of a long value without reading the rest (`Finder` in `pkg/types/jsonb`); an index for `@>` and `?`; `jsonpath` with its functions and operators; the SQL standard's functions, `IS JSON` and `JSON_TABLE`. Use `Containment.step` where a query must be cancellable.
+- done: [`IS [NOT] JSON`](docs/json.md#validating-an-import) for text, UTF-8 bytea, json and jsonb, with `VALUE`, `OBJECT`, `ARRAY`, `SCALAR` and `WITH` or `WITHOUT UNIQUE KEYS`. The unique check compares decoded names within each object.
+- checked: 4,800 predicate results on 400 inputs, 300 generated expressions and 21 input-type cases matched PostgreSQL 19. From 10,000 mixed input rows, a filtered table, a view and a constrained import each kept 2,000 matching objects after restart. The partial index and its predicate reopened too.
+- left: reading one field of a long value without reading the rest (`Finder` in `pkg/types/jsonb`); an index for `@>` and `?`; `jsonpath` with its functions and operators; the SQL standard's functions and `JSON_TABLE`. Use `Containment.step` where a query must be cancellable.
 - done when: each gives the same as stock for random documents, and reading one field of a 10 MB document reads only the pages it needs.
 
 ### S6-13f The rest about roles

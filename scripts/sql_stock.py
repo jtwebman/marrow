@@ -300,6 +300,9 @@ def expr(n):
         out = group(n["boolop"], *exprs(n["args"]))
     elif kind == "NULLTEST":
         out = group(["null", "not-null"][int(n["nulltesttype"])], expr(n["arg"]))
+    elif kind == "JSONISPREDICATE":
+        shape = ["value", "object", "array", "scalar"][int(n["item_type"])]
+        out = group("is-json", shape, "unique" if n["unique_keys"] == "true" else "", expr(n["expr"]))
     elif kind == "BOOLEANTEST":
         test = ["is-true", "is-not-true", "is-false", "is-not-false", "is-unknown", "is-not-unknown"]
         out = group(test[int(n["booltesttype"])], expr(n["arg"]))
