@@ -77,11 +77,7 @@ test "a root keeps CONNECT, rows and the current database separate through evict
         {
             let r = Root.start("data", options, 2, 2)?
             defer r.close()
-            for (name, id) in [("shop", 41u64), ("archive", 42u64)] {
-                r.record_child(name, id, catalog.OWNER, .None, .Some(.Building))?
-                make_child(r, "data", name, id)?
-                r.record_child(name, id, catalog.OWNER, .Some(.Building), .Some(.Ready))?
-            }
+            for name in ["shop", "archive"] { r.create_database(name, catalog.OWNER)? }
             for (name, id) in [("shop", "7"), ("archive", "8")] {
                 let sql: Vec<str> = ["create role clerk login", "create table t (id int)", "insert into t values ($id)", "grant select on t to clerk"]
                 if name == "shop" { sql.push("revoke connect on database shop from public") }
@@ -105,6 +101,73 @@ priv fn unavailable(mut r: Root, name: str) needs { std.sys.Fs, std.sys.Random, 
     match move (try r.select_database(name)) {
         .Ok(lease) => { r.release(move lease); assert false }
         .Err(e) => std.test.assert_eq(name, e.code, "3D000")
+    }
+}
+
+test "a root finishes only recorded creations before, during and after publication" {
+    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("data")?
+        store.sync_folder_of("data")?
+        let path = std.path.join("data", "staged.db")
+        {
+            let r = Root.start("data", root_options(), 2, 2)?
+            defer r.close()
+            for (name, id) in [("empty", 41u64), ("staged", 42u64), ("published", 43u64)] {
+                r.record_child(name, id, catalog.OWNER, .None, .Some(.Building))?
+                if name != "empty" { make_child(r, "data", name, id)? }
+            }
+            std.sys.Fs.rename(path, "$path-new")?
+            store.sync_folder_of(path)?
+        }
+        faultdisk.Control.power_off(4)
+        let options = OpenHow { create: false, ..root_options() }
+        {
+            let r = Root.start("data", options, 2, 2)?
+            defer r.close()
+            for name in ["empty", "staged", "published"] {
+                unavailable(mut r, name)
+                r.finish_creation(name)?
+                let lease = r.select_database(name)?
+                r.release(move lease)
+                assert (try r.create_database(name, catalog.OWNER)) is .Err(e) && e.code == "42P04"
+                assert (try r.finish_creation(name)) is .Err(e) && e.code == "55000"
+            }
+        }
+        faultdisk.Control.power_off(9)
+        let r = Root.start("data", options, 2, 2)?
+        defer r.close()
+        assert std.sys.Fs.exists(path)? && !std.sys.Fs.exists("$path-new")?
+        for name in ["empty", "staged", "published"] {
+            let lease = r.select_database(name)?
+            r.release(move lease)
+        }
+    }
+}
+
+test "a root refuses to claim unrelated pairs or exceed its open store limit" {
+    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("data")?
+        let r = Root.start("data", root_options(), 2, 2)?
+        defer r.close()
+        r.create_database("shop", catalog.OWNER)?
+        let lease = r.select_database("shop")?
+        let busy = try r.create_database("new", catalog.OWNER)
+        r.release(move lease)
+        assert busy is .Err(e) && e.code == "53300"
+        r.create_database("new", catalog.OWNER)?
+        assert (try r.create_database("postgres", catalog.OWNER)) is .Err(e) && e.code == "42P04"
+        assert (try r.create_database("../x", catalog.OWNER)) is .Err(e) && e.code == "42602"
+        for name in ["other", "staged"] {
+            make_child(r, "data", name, 41)?
+            let path = std.path.join("data", "$name.db")
+            if name == "staged" { std.sys.Fs.rename(path, "$path-new")? }
+            assert (try r.create_database(name, catalog.OWNER)) is .Err(e) && e.code == "58P02"
+            r.record_child(name, 42, catalog.OWNER, .None, .Some(.Building))?
+            faultdisk.Control.trace(true)
+            assert (try r.finish_creation(name)) is .Err(e) && e.code == "XX001"
+            unavailable(mut r, name)
+            assert faultdisk.Control.ops().is_empty()
+        }
     }
 }
 
@@ -143,6 +206,36 @@ test "a root looks up the committed ID before admitting a connection or dropping
         unavailable(mut r, "shop")
         unavailable(mut r, "archive")
         assert r.names.is_empty() && r.taken == 0
+    }
+}
+
+test "a root keeps files behind the building commit and readiness behind the directory flush" {
+    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("data")?
+        store.sync_folder_of("data")?
+        {
+            let r = Root.start("data", root_options(), 2, 2)?
+            defer r.close()
+            r.record_child("shop", 41, catalog.OWNER, .None, .Some(.Building))?
+            make_child(r, "data", "shop", 41)?
+            faultdisk.Control.arm(.Error, 1, 1)
+            let failed = try r.finish_creation("shop")
+            faultdisk.Control.disarm()
+            assert failed is .Err(e) && e.code == "58030"
+            unavailable(mut r, "shop")
+            r.finish_creation("shop")?
+            faultdisk.Control.arm(.Error, 1, 1)
+            let aborted = try r.create_database("archive", catalog.OWNER)
+            faultdisk.Control.disarm()
+            assert aborted is .Err(e) && e.code == "58030"
+            for file in std.sys.Fs.list("data")? { assert !file.name.starts_with("archive.db") }
+        }
+        faultdisk.Control.power_off(3)
+        let r = Root.start("data", OpenHow { create: false, ..root_options() }, 2, 2)?
+        defer r.close()
+        let lease = r.select_database("shop")?
+        r.release(move lease)
+        unavailable(mut r, "archive")
     }
 }
 
@@ -282,13 +375,19 @@ test "a root splits automatic disk reserves across its places even after evictio
         let options = OpenHow { reserve_mb: .None, ..root_options() }
         let r = Root.start("data", options, 2, 3)?
         defer r.close()
-        make_child(r, "data", "shop", 41)?
-        make_child(r, "data", "archive", 42)?
+        for name in ["shop", "archive"] {
+            r.create_database(name, catalog.OWNER)?
+            let files: Vec<str> = []
+            for file in std.sys.Fs.list("data")? {
+                if file.name.starts_with("$name.db") { files.push(file.name.clone()) }
+            }
+            assert files.len() == 2 && files.contains("$name.db") && files.contains("$name.db-wal")
+        }
         let automatic = r.maintenance.house.store.reserve
         assert automatic is .Divided { stores } && stores == 2
         assert reserve_of(.None) == .Share && reserve_of(.Some(0), 2) == .Nothing
         for name in ["shop", "archive", "shop"] {
-            let lease = r.acquire(name, if name == "shop" { 41 } else { 42 })?
+            let lease = r.select_database(name)?
             defer r.release(move lease)
             let .Some(d) = r.database(lease) else { assert false; return }
             std.test.assert_eq("the reserve for $name", d.house.store.reserve, automatic)

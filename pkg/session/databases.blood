@@ -119,13 +119,17 @@ priv fn Resident.child(mut d: Resident, name: str) -> Option<catalog.Child> need
     }
 }
 
-/// Only the directory helper writes these records. A failed transaction
-/// goes to the same rollback queue as a disconnected session.
-fn Root.record_child(mut r: Root, name: str, id: u64, owner: u32, before: Option<catalog.ChildState>, after: Option<catalog.ChildState>) needs { std.sys.Fs } fails { expr.Error } {
+priv fn Root.flush_directory(mut r: Root) needs { std.sys.Fs } fails { expr.Error } {
     if r.pending is .Some((_, at)) {
         r.maintenance.house.store.wal.flush_past(at) catch { e => fail error_of(e) }
         r.pending = .None
     }
+}
+
+/// Only the directory helper writes these records. A failed transaction
+/// goes to the same rollback queue as a disconnected session.
+fn Root.record_child(mut r: Root, name: str, id: u64, owner: u32, before: Option<catalog.ChildState>, after: Option<catalog.ChildState>) needs { std.sys.Fs } fails { expr.Error } {
+    r.flush_directory()?
     if after is .Some(.Dropping) && r.names.lookup(name) is .Some(key) {
         if !(r.children.get_view(key) is .Some(d) && d.house.store.pager.file.database == id) {
             fail refused("3D000", "the selected database has changed")
@@ -159,6 +163,65 @@ fn Root.record_child(mut r: Root, name: str, id: u64, owner: u32, before: Option
     }
 }
 
+/// Called by the directory helper after authorization. Never adopt a file
+/// made outside this catalog, even when it has the requested name.
+fn Root.create_database(mut r: Root, name: str, owner: u32) needs { std.sys.Fs, std.sys.Random } fails { expr.Error } {
+    if !catalog.database_name_allowed(name) { fail refused("42602", "invalid or reserved database name") }
+    r.flush_directory()?
+    if name == "postgres" || r.maintenance.child(name)?.is_some() { fail refused("42P04", "database \"$name\" already exists") }
+    let (_, entry) = inspect_database(r.folder, name, true)?
+    if !(entry is .Absent) { fail refused("58P02", "files already exist for database \"$name\"") }
+    r.room_for_database()?
+    let id = random_u64()?
+    r.record_child(name, id, owner, .None, .Some(.Building))?
+    r.finish_creation(name)?
+}
+
+priv fn Root.room_for_database(mut r: Root) needs { std.sys.Fs } fails { expr.Error } {
+    if r.names.len() == r.limit && !r.make_space() { fail refused("53300", "all database places are busy") }
+}
+
+/// Recovery is explicit. The durable building row, never a login, supplies
+/// both the ID for a new pair and the expected ID for an interrupted one.
+fn Root.finish_creation(mut r: Root, name: str) needs { std.sys.Fs, std.sys.Random } fails { expr.Error } {
+    if !catalog.database_name_allowed(name) { fail refused("42602", "invalid or reserved database name") }
+    r.flush_directory()?
+    let .Some(child) = r.maintenance.child(name)? else { fail refused("3D000", "database \"$name\" does not exist") }
+    if !(child.state is .Building) { fail refused("55000", "database \"$name\" is not being created") }
+    r.room_for_database()?
+    let (path, entry) = inspect_database(r.folder, name, true)?
+    let means = store.Means { memory: .Bytes { bytes: r.how.memory_mb << 20 }, reserve: reserve_of(r.how.reserve_mb, r.limit + 1), named: true }
+    let options = store.NewFile { database: child.database, stamp: catalog.stamp_for(r.maintenance.house.collation) }
+    let writer: Option<store.PageWriter> = .None
+    let s = build_database(path, entry, means, options)?.take(mut writer)
+    defer s.close()
+    let .Some(pages) = writer else { fail refused("XX000", "the database has no writer") }
+    let _ = catalog.prepare(s, mut pages) catch { e => fail unready(e) }
+    s.last_checkpoint(mut pages) catch { e => fail error_of(e) }
+    r.record_child(name, child.database, child.owner, .Some(.Building), .Some(.Ready))?
+}
+
+priv fn build_database(path: str, entry: Entry, means: store.Means, options: store.NewFile) -> store.OpenStore needs { std.sys.Fs, std.sys.Random } fails { expr.Error } {
+    let random = (random_u64()? >> 32).to_u32()
+    if entry is .Absent {
+        return store.create_store_with(path, options, means, random) catch { e => fail error_of(e) }
+    }
+    let found = if entry is .Staged {
+        store.find_creation(path, means) catch { e => fail error_of(e) }
+    } else { store.find_store_with(path, means) catch { e => fail error_of(e) } }
+    let id = if entry is .Staged { found.staged_id() } else { found.existing_id() }
+    if id != .Some(options.database) || found.stamp() != options.stamp {
+        found.close()
+        fail refused("XX001", "the files do not match the unfinished database")
+    }
+    // A previous rename may be visible even if its directory flush failed.
+    if entry is .Present && (try store.sync_folder_of(path)) is .Err(e) {
+        found.close()
+        fail error_of(e)
+    }
+    found.begin(random) catch { e => fail error_of(e) }
+}
+
 /// Only select_database or a storage test supplies this ID. This reserves a place, without granting
 /// login or CONNECT. The caller must release the place on a failed login too.
 fn Root.acquire(mut r: Root, name: str, expected: u64) -> Lease needs { std.sys.Fs, std.sys.Random } fails { expr.Error } {
@@ -177,7 +240,7 @@ fn Root.acquire(mut r: Root, name: str, expected: u64) -> Lease needs { std.sys.
         child = .Some(key)
     } else {
         let path = database_path(r.folder, name, false)?
-        if r.names.len() == r.limit && !r.make_space() { fail refused("53300", "all database places are busy") }
+        r.room_for_database()?
         let d = resident(path, name, r.how, .Some(expected), r.limit + 1)?
         d.users = 1
         let key = r.children.insert(move d)
