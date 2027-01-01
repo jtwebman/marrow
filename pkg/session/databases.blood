@@ -17,6 +17,10 @@ pub linear struct Directory {
     priv taken: u64 = 0
     /// A commit can be visible to readers even after its flush failed.
     priv pending: Option<(str, u64)> = .None
+    priv listing: store.DatabaseList
+    priv publishing: Option<store.DatabaseName> = .None
+    priv hiding: bool = false
+    priv retired: u64 = 0
     priv names: Map<str, std.SlotMap.Key<Resident>>
     priv children: std.SlotMap<Resident>
 }
@@ -106,6 +110,10 @@ pub fn open_maintenance(folder: str, how: OpenHow, connections: u64, mut helpers
     let after = ""
     while r.recover_next(after)? is .Some(step) {
         if step.error is .Some(e) { report(step.name, e) }
+        if step.ready is .Some(c) {
+            if !r.maintenance.house.store.take_shared(store.DATABASE_ROW_ROOM) { fail expr.out_of_memory() }
+            r.directory.listing.add(store.DatabaseName { name: step.name.clone(), oid: c.oid, owner: c.owner })
+        }
         after = step.name.clone()
     }
     let Root { maintenance, directory } = move r
@@ -143,7 +151,7 @@ fn Root.start(folder: str, how: OpenHow, stores: u64, connections: u64) -> Root 
     let directory = Directory {
         folder: folder.clone(), maintenance: main.house.store.open_id(), limit: stores - 1, connections
         how: OpenHow { create: false, ..each }
-        names: Map.new<str, std.SlotMap.Key<Resident>>(), children: std.SlotMap.new<Resident>()
+        listing: store.DatabaseList.new(), names: Map.new<str, std.SlotMap.Key<Resident>>(), children: std.SlotMap.new<Resident>()
     }
     Root { maintenance: move main, directory: move directory }
 }
@@ -193,7 +201,8 @@ pub fn Directory.select_database<B: ?Discard + desk.Bell>(mut r: Directory, h: H
 priv fn Directory.try_select(mut r: Directory, h: House, mut w: store.Worker, name: str) -> Lease needs { std.sys.Fs, std.sys.Random } fails { store.Stop, expr.Error } {
     if r.taken == r.connections { fail refused("53300", "too many connections") }
     if !catalog.database_name_allowed(name) { fail refused("42602", "invalid or reserved database name") }
-    if r.pending is .Some((changed, at)) && changed == name && h.store.wal.log.flushed() <= at {
+    r.show_flushed(h)
+    if r.pending is .Some((changed, _)) && changed == name {
         fail refused("58030", "the database directory change has not been flushed")
     }
     let (expected, oid) = if name == "postgres" { (r.maintenance.0, catalog.DATABASE) } else {
@@ -242,8 +251,37 @@ priv fn Directory.before_change(mut r: Directory, h: House) needs { std.sys.Fs }
     r.check_maintenance(h)?
     if r.pending is .Some((_, at)) {
         h.store.wal.flush_past(at) catch { e => fail error_of(e) }
-        r.pending = .None
+        r.show_flushed(h)
     }
+}
+
+/// No child can see an unflushed directory change. The regular flusher
+/// may also have finished a commit after the original request failed.
+pub fn Directory.show_flushed(mut r: Directory, h: House) {
+    let .Some((name, at)) = r.pending else { return }
+    if h.store.wal.log.flushed() <= at { return }
+    if r.publishing is .Some(row) { r.listing.add(row) }
+    if r.hiding {
+        r.listing.remove(name)
+        r.retired += 1
+    }
+    r.publishing = .None
+    r.hiding = false
+    r.pending = .None
+    r.forget_old(h)
+}
+
+priv fn Directory.forget_old(mut r: Directory, h: House) {
+    if r.retired == 0 { return }
+    let oldest = std.u64.MAX
+    for key in r.names.values_view() {
+        if r.children.get_view(key) is .Some(child) {
+            oldest = std.num.min(oldest, child.house.store.snapshots.oldest_directory())
+        }
+    }
+    let freed = r.listing.forget(oldest)
+    r.retired -= freed
+    h.store.give_shared(freed * store.DATABASE_ROW_ROOM)
 }
 
 /// Only the directory helper writes these records. A failed transaction
@@ -252,9 +290,20 @@ fn Root.record_child(mut r: Root, name: str, id: u64, owner: u32, before: Option
     r.directory.record_child(r.maintenance.house, mut r.maintenance.helpers.writer.pages, name, id, owner, before, after)?
 }
 
-priv fn Directory.record_child(mut r: Directory, h: House, mut writer: store.PageWriter, name: str, id: u64, owner: u32, before: Option<catalog.ChildState>, after: Option<catalog.ChildState>) needs { std.sys.Fs } fails { expr.Error } {
+priv fn Directory.record_child(mut r: Directory, h: House, mut writer: store.PageWriter, name: str, id: u64, owner: u32, before: Option<catalog.ChildState>, after: Option<catalog.ChildState>, oid: u32 = 0) needs { std.sys.Fs } fails { expr.Error } {
     r.before_change(h)?
     if after is .Some(.Dropping) { r.retire_child(name, id)? }
+    let showing: Option<store.DatabaseName> = .None
+    if after is .Some(.Ready) {
+        r.forget_old(h)
+        let number = if oid != 0 { oid } else {
+            let .Some(child) = h.read_child(mut writer, name)? else { fail refused("3D000", "missing database") }
+            child.oid
+        }
+        if !h.store.take_shared(store.DATABASE_ROW_ROOM) { fail expr.out_of_memory() }
+        showing = .Some(store.DatabaseName { name: name.clone(), oid: number, owner })
+    }
+    defer if showing.is_some() { h.store.give_shared(store.DATABASE_ROW_ROOM) }
     let w = store.Worker.new(h.store.page_size(), 4)
     defer h.store.retire(mut w)
     let t = store.Txn.new()
@@ -272,12 +321,11 @@ priv fn Directory.record_child(mut r: Directory, h: House, mut writer: store.Pag
         }
     }
     if saved is .Some(at) {
-        h.store.wal.flush_past(at) catch {
-            e => {
-                r.pending = .Some((name.clone(), at))
-                fail error_of(e)
-            }
-        }
+        r.pending = .Some((name.clone(), at))
+        r.publishing = std.mem.take(mut showing)
+        r.hiding = after is .Some(.Dropping)
+        h.store.wal.flush_past(at) catch { e => fail error_of(e) }
+        r.show_flushed(h)
     }
 }
 
@@ -424,7 +472,7 @@ priv fn Directory.publish_child(mut r: Directory, h: House, mut writer: store.Pa
     let .Some(pages) = output else { fail refused("XX000", "the database has no writer") }
     let _ = catalog.prepare(s, mut pages) catch { e => fail unready(e) }
     s.last_checkpoint(mut pages) catch { e => fail error_of(e) }
-    r.record_child(h, mut writer, name, child.database, child.owner, .Some(.Building), .Some(.Ready))?
+    r.record_child(h, mut writer, name, child.database, child.owner, .Some(.Building), .Some(.Ready), child.oid)?
 }
 
 priv fn build_database(path: str, entry: Entry, means: store.Means, options: store.NewFile) -> store.OpenStore needs { std.sys.Fs, std.sys.Random } fails { expr.Error } {
@@ -451,6 +499,7 @@ priv fn build_database(path: str, entry: Entry, means: store.Means, options: sto
 /// Report the name even on failure so an operator can retry it later
 /// without keeping the next child from recovering.
 struct RecoveryStep {
+    ready: Option<catalog.Child>
     name: str
     state: catalog.ChildState
     error: Option<expr.Error>
@@ -470,7 +519,7 @@ fn Root.recover_next(mut r: Root, after: str) -> Option<RecoveryStep> needs { st
         }
     }
     let error: Option<expr.Error> = if result is .Err(e) { .Some(e.clone()) } else { .None }
-    .Some(RecoveryStep { name, state: child.state, error })
+    .Some(RecoveryStep { name, state: child.state, error, ready: if child.state is .Ready { .Some(child) } else { .None } })
 }
 
 priv fn Resident.next_child(mut d: Resident, after: str) -> Option<(str, catalog.Child)> needs { std.sys.Fs } fails { expr.Error } {
@@ -549,6 +598,7 @@ fn Directory.acquire(mut r: Directory, name: str, expected: u64, oid: u32 = cata
         let (path, _) = r.prepare_child(name, .Select)?
         let d = resident(path, name, r.how, .Some(expected), r.limit + 1)?
         d.house.root_oid = oid
+        d.house.store.snapshots.follow(r.listing)
         d.users = 1
         let key = r.children.insert(move d)
         let _ = r.names.insert(name.clone(), key)
@@ -636,10 +686,12 @@ fn Directory.close_idle(mut r: Directory, name: str) -> bool needs { std.sys.Fs 
 
 /// Close children and return their directory budget before unlocking postgres.
 pub fn Directory.close(move r: Directory, h: House) needs { std.sys.Fs } {
-    let Directory { maintenance, children, taken, limit, .. } = move r
+    let Directory { maintenance, children, taken, limit, listing, publishing, .. } = move r
     assert maintenance == h.store.open_id() && taken == 0
     std.Vec.drain_with(children.into_values()) { move d => d.close() }
-    h.store.give_shared(directory_room(limit))
+    let rows = listing.count() + if publishing.is_some() { 1 } else { 0 }
+    listing.release()
+    h.store.give_shared(directory_room(limit) + rows * store.DATABASE_ROW_ROOM)
 }
 
 /// As for the single-file server, stop the helpers and sessions first.
