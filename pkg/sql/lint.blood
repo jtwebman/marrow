@@ -1,0 +1,140 @@
+/// Diagnostics for SQL files. No database is opened and no statement is run.
+namespace sql
+
+/// Locations count lines and characters from one. Only errors have a SQLSTATE.
+pub struct Finding {
+    pub line: u64
+    pub column: u64
+    pub rule: str
+    pub code: str = ""
+    pub message: str
+    pub hint: str
+}
+
+priv struct Concern { at: u32, rule: str, message: str, hint: str, code: str = "" }
+
+/// The lexer knows where quotes, dollar strings and nested comments end.
+/// A syntax error in one statement leaves the following statements available.
+pub fn lint(source: str) -> Vec<Finding> {
+    let l = Lexer.new(source) catch { e => {
+        return [Finding { line: 1, column: 1, rule: "parse", code: e.code.sqlstate(), message: e.message.clone(), hint: e.hint.clone() }]
+    } }
+    let out: Vec<Finding> = []
+    let cursor = Location {}
+    let from: u32 = 0
+    let begun = false
+    loop {
+        let token = l.read()
+        let last = token.tok is .Eof | .Bad
+        if !last && !(token.tok is .Semicolon) {
+            begun = true
+            continue
+        }
+        let to = if last { source.len().to_u32() } else { token.to }
+        if begun || token.tok is .Bad {
+            let concerns = lint_statement(source[from.to_u64()..to.to_u64()])
+            for c in concerns {
+                cursor.advance(source, from + c.at)
+                out.push(Finding { line: cursor.line, column: cursor.column, rule: c.rule.clone(), code: c.code.clone(), message: c.message.clone(), hint: c.hint.clone() })
+            }
+        }
+        if last { return out }
+        from = to
+        begun = false
+    }
+}
+
+priv fn lint_statement(text: str) -> Vec<Concern> {
+    let a = parse(text) catch { e => {
+        return [Concern { at: error_byte(text, e.position), rule: "parse", code: e.code.sqlstate(), message: e.message.clone(), hint: e.hint.clone() }]
+    } }
+    let notes: Vec<Concern> = []
+    // The flat lists include subqueries, WITH clauses and prepared statements.
+    for stmt in a.stmts {
+        match stmt {
+            .Update(u) if u.filter.is_none() => notes.push(Concern {
+                at: a.from(u.table).at, rule: "update-without-where",
+                message: "UPDATE has no WHERE clause and can change every row.",
+                hint: "Add a WHERE clause or confirm that every row should be updated."
+            })
+            .Delete(d) if d.filter.is_none() => notes.push(Concern {
+                at: a.from(d.table).at, rule: "delete-without-where",
+                message: "DELETE has no WHERE clause and can remove every row.",
+                hint: "Add a WHERE clause or confirm that every row should be deleted."
+            })
+            _ => {}
+        }
+    }
+    for node in a.exprs {
+        if node.expr is .Binary { op, left, right } && op.len == 1 {
+            let name = a.name(op, 0)
+            if !(name is "=" | "<>" | "!=") { continue }
+            if !(a.expr(left) is .Const { value: .Null, .. } || a.expr(right) is .Const { value: .Null, .. }) { continue }
+            let predicate = if name == "=" { "IS NULL" } else { "IS NOT NULL" }
+            notes.push(Concern {
+                at: node.at, rule: "null-comparison",
+                message: "A comparison with NULL gives unknown.",
+                hint: "Use $predicate to check whether a value is missing."
+            })
+        }
+    }
+    for q in a.selects {
+        if q.limit is .Some(limit) && q.order_by.len == 0 {
+            if a.expr(limit) is .Const { value: .Null | .Int(0), .. } { continue }
+            let at = a.start(limit)
+            if at != NOWHERE {
+                notes.push(Concern {
+                    at, rule: "limit-without-order",
+                    message: "A row limit without ORDER BY can return different rows.",
+                    hint: "Add ORDER BY with a unique tie breaker when the choice of rows matters."
+                })
+            }
+        }
+    }
+    if notes.is_empty() { return notes }
+    let quiet = ignored_rules(text)
+    notes.sort_by { x, y => x.at.cmp(y.at) }
+    notes.filter { c => !quiet.contains(c.rule) }
+}
+
+/// Only leading line comments count. A directive never hides a parser error.
+priv fn ignored_rules(text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let prefix = "marrow-lint ignore "
+    for line in text.lines() {
+        let s = line.trim()
+        if s.is_empty() { continue }
+        if !s.starts_with("--") { break }
+        let comment = s[2..].trim_start()
+        if comment.starts_with(prefix) { names.push(comment[prefix.len()..].trim().clone()) }
+    }
+    names
+}
+
+/// Parser errors use one-based character positions. Syntax tree nodes use byte offsets.
+priv fn error_byte(text: str, position: u32) -> u32 {
+    if position < 2 { return 0 }
+    let current: u32 = 0
+    for i in 0..text.len() {
+        if text.byte(i) & 0xc0 != 0x80 {
+            current += 1
+            if current == position { return i.to_u32() }
+        }
+    }
+    text.len().to_u32()
+}
+
+@derive(Copy)
+priv struct Location { at: u64 = 0, line: u64 = 1, column: u64 = 1 }
+
+/// Findings arrive in source order, so even a large file needs one pass for coordinates.
+priv fn Location.advance(mut p: Location, source: str, to: u32) {
+    while p.at < to.to_u64() && p.at < source.len() {
+        let c = source.byte(p.at)
+        if c == '\n' || c == '\r' {
+            if c != '\n' || p.at == 0 || source.byte(p.at - 1) != '\r' { p.line += 1 }
+            p.column = 1
+        } else if c & 0xc0 != 0x80 { p.column += 1 }
+        p.at += 1
+    }
+}
