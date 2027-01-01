@@ -439,6 +439,83 @@ test "a named database keeps room for deletes whether the disk fills before or a
     }
 }
 
+priv fn replace_with_copy(path: str) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    std.sys.Fs.rename(path, "kept")?
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    defer std.sys.close_quiet(move fd)
+    let _ = std.sys.Fs.write_at(fd, 0, std.sys.Fs.read("kept")?)?
+    std.sys.Fs.sync(fd, .Stable)?
+    sync_folder_of(path)?
+}
+
+test "a named commit refuses a replaced WAL or data file before writing" {
+    for path in [log_path(TREE_PATH), TREE_PATH] {
+        provide { faultdisk.Disk, std.sys.SimFs } {
+            let means = Means { memory: .Frames { frames: 2 * MIN_FRAMES }, named: true, reserve: .Nothing }
+            {
+                let OpenStore { store: s, writer: pw } = create_store_with(TREE_PATH, NewFile { page_size: 4096, database: 99 }, means, 7)?
+                defer s.close()
+                let _ = s.create_tree(7)?
+                let h = Hands.new(move pw)
+                let x = Txn.new()
+                assert h.put(s, mut x, 0, .Insert { body: row_of(0, 500) })?
+                h.commit(s, mut x)?
+                let flushed = s.wal.log.flushed()
+                assert h.put(s, mut x, 1, .Insert { body: row_of(1, 500) })?
+                let _ = s.commit(mut h.w, mut x)?
+                replace_with_copy(path)?
+                faultdisk.Control.trace(true)
+                assert (try s.flush()) is .Err(.InUse) && s.wal.is_stopped()
+                assert (try s.flush()) is .Err(.WritesStopped)
+                assert s.wal.log.flushed() == flushed && faultdisk.Control.ops().is_empty()
+            }
+            faultdisk.Control.power_off(71)
+            let OpenStore { store: s, writer: pw } = open_store_with(TREE_PATH, means, 8)?
+            defer s.close()
+            std.test.assert_eq("confirmed rows after replacing $path", look_at_count(s, mut pw)?, 1)
+        }
+    }
+}
+
+test "a named commit stays hidden if the identity check after WAL sync fails" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let means = Means { memory: .Frames { frames: 2 * MIN_FRAMES }, named: true, reserve: .Nothing }
+        {
+            let OpenStore { store: s, writer: pw } = create_store_with(TREE_PATH, NewFile { page_size: 4096, database: 99 }, means, 7)?
+            defer s.close()
+            let _ = s.create_tree(7)?
+            save(s, mut pw)?
+        }
+        {
+            // Opening the full path must keep the binding in the header.
+            let OpenStore { store: s, writer: pw } = open_store_with(TREE_PATH, Means { named: false, ..means }, 8)?
+            defer s.close()
+            let h = Hands.new(move pw)
+            let x = Txn.new()
+            assert h.put(s, mut x, 0, .Insert { body: row_of(0, 500) })?
+            let _ = s.commit(mut h.w, mut x)?
+            faultdisk.Control.disarm()
+            s.flush()?
+            let last_read = faultdisk.Control.counts().reads
+            let flushed = s.wal.log.flushed()
+            assert h.put(s, mut x, 1, .Insert { body: row_of(1, 500) })?
+            let .Some(at) = s.commit(mut h.w, mut x)? else { assert false; return }
+            faultdisk.Control.trace(true)
+            faultdisk.Control.arm(.ReadError, last_read, 5)
+            let result = try s.wal.flush_past(at)
+            assert result is .Err(.Io { doing, .. }) && doing == "inspect the directory entry"
+            let ops = faultdisk.Control.ops()
+            assert ops.len() > 0 && ops[ops.len() - 1].what is .Flush
+            assert s.wal.is_stopped() && (try s.flush()) is .Err(.WritesStopped)
+            assert s.wal.log.flushed() == flushed && flushed <= at
+        }
+        faultdisk.Control.power_off(71)
+        let OpenStore { store: s, writer: pw } = open_store_with(TREE_PATH, means, 9)?
+        defer s.close()
+        assert look_at_count(s, mut pw)? == 2
+    }
+}
+
 test "a named checkpoint keeps the visible WAL after either file is replaced" {
     for path in [TREE_PATH, log_path(TREE_PATH)] {
         provide { faultdisk.Disk, std.sys.SimFs } {
@@ -456,14 +533,7 @@ test "a named checkpoint keeps the visible WAL after either file is replaced" {
                 h.clean(s)?
                 s.drop_all_history()?
                 assert s.log_end() - h.pw.header().replay_from > s.wal.log.grid.size
-                std.sys.Fs.rename(path, "kept")?
-                {
-                    let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
-                    defer std.sys.close_quiet(move fd)
-                    let _ = std.sys.Fs.write_at(fd, 0, std.sys.Fs.read("kept")?)?
-                    std.sys.Fs.sync(fd, .Stable)?
-                    sync_folder_of(path)?
-                }
+                replace_with_copy(path)?
                 faultdisk.Control.trace(true)
                 let result = if path == TREE_PATH { try s.last_checkpoint(mut h.pw) } else { try s.checkpoint(mut h.pw) }
                 assert result is .Err(.InUse) && s.wal.is_stopped()
@@ -484,6 +554,8 @@ test "a named checkpoint retains the WAL if the final identity check fails" {
             let OpenStore { store: s, writer: pw } = create_store_with(TREE_PATH, NewFile { page_size: 4096, database: 99 }, means, 7)?
             defer s.close()
             let _ = s.create_tree(7)?
+            // Measure just the checkpoint reads. Both checkpoints start with a flushed log.
+            s.flush()?
             faultdisk.Control.disarm()
             save(s, mut pw)?
             let last_read = faultdisk.Control.counts().reads

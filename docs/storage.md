@@ -57,6 +57,7 @@ A retry of a durable drop may find the pair, just the matching data file, or nei
 - **Batches:** records are written in batches. A batch has its length, start LSN, epoch, where the previous batch ended and its checksum, the LSN known to be flushed when it was written, and its own checksum.
 - **R1. Flushed sectors are never written again** until their region is reused. Batches start on a 4 KB boundary, so a torn write can only hurt data nobody was promised.
 - **R2. A commit is confirmed only after a flush that covers its commit record.** One flush covers every batch written before it started, so many commits share it.
+  For a named database, the log writer checks both directory entries against the file identities it recorded at open. It checks before writing the batches and again after flushing the WAL. If either check fails, writes stop and the commits stay unconfirmed. A failure after the flush can still leave the commits on disk for recovery.
 - **R3. A change shows to others only after its commit is flushed.** Otherwise someone could read, and pass on, data that a crash then takes away. Snapshots move forward once per flush, for all its commits at once, in log order.
 
 ### Records
