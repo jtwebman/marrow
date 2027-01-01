@@ -2,7 +2,7 @@
 
 `CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')` makes a type for a column that takes one of a few words. Most ORMs make them. This is how they work inside, and where they differ from Postgres.
 
-Marrow supports `CREATE TYPE .. AS ENUM`, `ALTER TYPE` (`ADD VALUE`, `RENAME VALUE`, `RENAME TO`, `SET SCHEMA` and `OWNER TO`) and `DROP TYPE`, enums and arrays of them in columns, defaults, checks, keys, indexes, parameters and `COPY`, comparing, sorting, `min` and `max`, casts, the `enum_` functions, `COMMENT ON TYPE`, `pg_type` and `pg_enum`, and dumps. See also [domains](#domains) and [composite types](#composite-types). Ranges remain unsupported.
+Marrow supports `CREATE TYPE .. AS ENUM`, `ALTER TYPE` (`ADD VALUE`, `RENAME VALUE`, `RENAME TO`, `SET SCHEMA` and `OWNER TO`) and `DROP TYPE`, enums and arrays of them in columns, defaults, checks, keys, indexes, parameters and `COPY`, comparing, sorting, `min` and `max`, casts, the `enum_` functions, `COMMENT ON TYPE`, `pg_type` and `pg_enum`, and dumps. See also [domains](#domains), [composite types](#composite-types) and [built-in ranges](#built-in-ranges).
 
 ## What a value is
 
@@ -73,6 +73,31 @@ SELECT (site).label, (site).pos.x, (site).pos.y FROM places;
 Use parentheses around the column when reading a field. Leave them off the assignment target. In this example the insert leaves `y` null. The update sets `y` and keeps `label` and `x`. A partial insert starts with null fields even when the column has a default. A full value can also be written as `ROW('home', ROW(3,4)::coordinates)::address`.
 
 When an attribute is dropped, its original position stays reserved. Reading a value written before an `ALTER TYPE` matches the surviving fields by position and supplies nulls for new attributes. A dump puts the nested types before the tables that use them. Both text and binary `COPY` support named composites.
+
+## Built-in ranges
+
+A range represents the values between two bounds. Marrow supports `int4range`, `int8range`, `numrange`, `daterange`, `tsrange` and `tstzrange`, including arrays of them. Use `tsrange` for local timestamps and `tstzrange` for instants.
+
+```sql
+CREATE TABLE stays (id integer PRIMARY KEY, nights daterange);
+INSERT INTO stays VALUES (1, daterange('2027-01-01', '2027-01-04'));
+
+-- The guest stays on January 3 and leaves on January 4.
+SELECT id FROM stays WHERE nights @> DATE '2027-01-03';
+
+-- Find stays that overlap a requested interval.
+SELECT id, lower(nights), upper(nights)
+FROM stays
+WHERE nights && daterange('2027-01-03', '2027-01-06');
+```
+
+The default bounds `[)` include the lower end and exclude the upper end. Pass `'[]'`, `'(]'` or `'()'` as the third argument to change that. Integer and date ranges advance open lower bounds and closed upper bounds where possible. For example, `'[1,3]'::int4range` reads back as `[1,4)`.
+
+A null endpoint leaves that side open. `int4range(NULL, NULL)` covers all integers. `'empty'::int4range` contains none. Test these cases with `lower_inf`, `upper_inf` and `isempty`. Use `lower_inc` and `upper_inc` for inclusion.
+
+`*` takes the intersection, `+` the union and `-` the difference. A union or difference that would need two pieces raises `22000`. `range_merge(a, b)` gives the smallest range covering both, including any gap.
+
+B-tree indexes support equality and ordering. Equal numeric bounds with different scales have the same index key, and each stored value keeps its own scale. User-defined ranges, multiranges and GiST indexes are still pending.
 
 ## What depends on a type
 
