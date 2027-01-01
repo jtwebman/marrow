@@ -770,7 +770,8 @@ Before step 5, because everything should work before we test connections and spe
 - deps: S6-14, S6-18b
 - note: the user's wish (2026-12-27); what these tools are is in `plan.md`.
 - done: [`marrow lint`](docs/lint.md) checks SQL files and standard input without executing anything. It reports syntax and unsupported statements, unfiltered updates and deletes, comparisons with NULL and row limits without ORDER BY. Leading line comments can silence one named warning for a statement. `--strict` and `--json` work together.
-- left: type checking against `--db FILE` or migrations on an empty in-memory database. Add rules for nullable `NOT IN` queries, joins without conditions, casts that prevent index use, unindexed foreign keys, timestamps that need time zones and changes that lock out others. Each rule needs a name, examples and a way to silence it. `--fix` only where the meaning stays the same.
+- done: `marrow lint --db FILE` and `Db.lint` check queries and row changes against the current schema using the same name and type checking as a prepared statement. The SQL is never executed. Schema changes in the input don't affect later statements. In 300 prepared statements, all SQLSTATEs and reported character positions matched PostgreSQL 19. A separate run recovered after all 500 errors in a 1,001-statement script.
+- left: check migrations on an empty in-memory database. Add rules for nullable `NOT IN` queries, joins without conditions, casts that prevent index use, unindexed foreign keys, timestamps that need time zones and changes that lock out others. Each rule needs a name, examples and a way to silence it. `--fix` only where the meaning stays the same.
 - done when: each rule has tests for what it finds and what it must leave alone, `--fix` never changes an answer in random tests, and it exits 1 only for what's surely wrong unless asked to be strict.
 
 ### S6-20 `marrow docs` and `marrow guide`
