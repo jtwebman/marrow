@@ -11,6 +11,9 @@ priv struct Seat {
     flow: wire.Flow
     habits: Option<run.Habits>
     chair: Option<u64>
+    /// Set before asking for a child. Never fall back to postgres on a miss.
+    child: bool = false
+    cancel_later: Option<Box<expr.Error>> = .None
     /// All that the client has of the budget, but for its seat and its chair.
     has: u64
     /// When its time is up, or 0.
@@ -121,6 +124,8 @@ pub struct Host {
     free: Vec<u64>
     /// Whose client left in the middle of something: the connection, and its chair.
     leaving: Map<u64, u64>
+    /// The socket slot can be reused while its old database is doing I/O.
+    detached: Map<u64, Seat> = Map.new<u64, Seat>()
     /// Whose time is up when, for those with a limit.
     dues: std.BTreeMap<(u64, u64), ()>
     most_memory: u64
@@ -175,6 +180,7 @@ impl server.Engine<Front> for Host {
     }
 
     fn take(mut e: Self, w: Front, id: server.ConnId, at: server.Moment, input: [u8], mut out: std.bytes.Bytes) -> server.Took {
+        if e.seats[id.at.to_u64()].child { return e.child_turn(w, id, at, input, mut out, false) }
         e.take_from(w.local(), id, at, input, mut out)
     }
 
@@ -218,10 +224,24 @@ impl server.Engine<Front> for Host {
     }
 
     fn closed(mut e: Self, w: Front, id: server.ConnId) {
-        e.close_in(w.local(), id)
+        let was = std.mem.replace(mut e.seats[id.at.to_u64()], Seat.empty())
+        if was.hidden is .Some(h) { w.unhide(h) }
+        if was.due > 0 { let _ = e.dues.remove((was.due, id.raw())) }
+        if was.child && w.directory is .Some(r) {
+            if was.habits.is_some() || was.chair.is_some() || was.newcomer.is_some() {
+                e.detached.insert(id.raw(), was)
+                return e.finish_child(w, r, id)
+            }
+            // Selection never reached login. There is no child state to unwind.
+            r.post(desk.Who { at: e.at, id: id.raw() }, .Close)
+        }
+        e.close_in(w.local(), id, move was)
     }
 
     fn woken_late(mut e: Self, w: Front, id: server.ConnId) {
+        if w.directory is .Some(r) && (e.detached.contains(id.raw()) || (e.leaving.get_view(id.raw()) is .Some(c) && e.chairs[c].talk.client.session.database != w.name)) {
+            return e.finish_child(w, r, id)
+        }
         e.resume_in(w.local(), id)
     }
 
@@ -249,7 +269,12 @@ impl server.Engine<Front> for Host {
     fn let_go(mut e: Self, w: Front, id: server.ConnId, bytes: u64) {
         let i = id.at.to_u64()
         // The message that it left with is still there when it's gone.
-        if e.seats[i].is_taken || e.seats[i].is_extra { e.seats[i].has -= bytes } else { e.owed -= bytes }
+        if e.seats[i].turn == id.turn && (e.seats[i].is_taken || e.seats[i].is_extra) { e.seats[i].has -= bytes }
+        else if e.detached.remove(id.raw()) is .Some(was) {
+            let old = was
+            old.has -= bytes
+            e.detached.insert(id.raw(), old)
+        } else { e.owed -= bytes }
         w.house.store.give_buffer(bytes)
     }
 
@@ -263,24 +288,68 @@ impl server.Engine<Front> for Host {
     }
 
     fn no_room(mut e: Self, w: Front, id: server.ConnId, at: server.Moment, input: [u8], mut out: std.bytes.Bytes) -> server.Took {
+        if e.seats[id.at.to_u64()].child { return e.child_turn(w, id, at, input, mut out, true) }
         e.short_in(w.local(), id, at, input, mut out)
+    }
+}
+
+/// Never wait in an event loop behind a file operation or another loop.
+/// If the store is busy, the helper wakes this connection for another turn.
+priv fn Host.child_turn(mut e: Host, f: Front, id: server.ConnId, at: server.Moment, input: [u8], mut out: std.bytes.Bytes, short: bool) -> server.Took {
+    let .Some(r) = f.directory else { return server.Took { used: 0, next: .Close } }
+    let who = desk.Who { at: e.at, id: id.raw() }
+    if e.must_end(id) is .Some(why) { return server.Took { used: 0, next: e.end_for(f, id, why, mut out) } }
+    let answer = r.states.try_with { mut state =>
+        match try state.selected(f, who) {
+            .Ok(.Some(w)) => {
+                let got = if short { e.short_in(w, id, at, input, mut out) } else { e.take_from(w, id, at, input, mut out) }
+                w.house.store.retire(mut e.w)
+                Option<server.Took>.Some(got)
+            }
+            .Err(x) => Option<server.Took>.Some(server.Took { used: 0, next: e.break_off(f, id, fatal(x.code, x.message), mut out) })
+            .Ok(.None) => Option<server.Took>.None
+        }
+    }
+    if answer is .Some(.Some(took)) {
+        if took.next is .Park { r.signal() }
+        return took
+    }
+    if short { return server.Took { used: 0, next: e.break_off(f, id, fatal("53200", "out of memory"), mut out) } }
+    r.post(who, .Retry)
+    server.Took { used: 0, next: .Park }
+}
+
+priv fn Host.finish_child(mut e: Host, f: Front, r: Routing, id: server.ConnId) {
+    let who = desk.Who { at: e.at, id: id.raw() }
+    let done = r.states.try_with { mut state =>
+        let .Ok(.Some(w)) = try state.selected(f, who) else { assert false; return false }
+        if e.detached.remove(id.raw()) is .Some(was) {
+            e.close_in(w, id, move was)
+        } else { e.resume_in(w, id) }
+        w.house.store.retire(mut e.w)
+        !e.leaving.contains(id.raw())
+    }
+    match done {
+        .None => r.post(who, .Retry)
+        .Some(true) => r.post(who, .Close)
+        .Some(false) => r.signal()
     }
 }
 
 fn Host.take_from(mut e: Host, w: Selected, id: server.ConnId, at: server.Moment, input: [u8], mut out: std.bytes.Bytes) -> server.Took {
     e.begin_turn(w, id)
     e.now = now_of(at)
+    if std.mem.take(mut e.seats[id.at.to_u64()].cancel_later) is .Some(why) && e.chair_of(id) is .Some(c) {
+        let _ = e.chairs[c].talk.cancel(w.house, why.take())
+    }
     let took = e.serve_in_time(w, id, at, input, mut out)
     e.end_turn(w, id)
     took
 }
 
-fn Host.close_in(mut e: Host, w: Selected, id: server.ConnId) {
-    e.begin_turn(w, id)
-    let was = std.mem.replace(mut e.seats[id.at.to_u64()], Seat.empty())
-    if was.hidden is .Some(h) { w.listener.unhide(h) }
+priv fn Host.close_in(mut e: Host, w: Selected, id: server.ConnId, move was: Seat) {
+    w.house.store.begin_turn(e.at, was.has)
     if was.newcomer is .Some(_) { w.house.store.give_shared(NEWCOMER_COST) }
-    if was.due > 0 { let _ = e.dues.remove((was.due, id.raw())) }
     if std.mem.take(mut was.habits) is .Some(h) {
         let mine = h
         let matched = w.house.part(w.listener, mut mine)
@@ -327,6 +396,12 @@ priv fn Host.say_goodbye(mut e: Host, w: Selected, id: server.ConnId) {
 }
 
 priv fn Host.cancel(mut e: Host, w: Selected, id: server.ConnId, c: u64, move why: expr.Error) -> bool {
+    let i = id.at.to_u64()
+    if e.seats[i].child {
+        if !e.chairs[c].talk.is_busy() || e.chairs[c].talk.is_ending() { return false }
+        e.seats[i].cancel_later = .Some(Box.new(why))
+        return true
+    }
     e.begin_turn(w, id)
     let did = e.chairs[c].talk.cancel(w.house, why)
     e.end_turn(w, id)
@@ -588,7 +663,7 @@ priv fn Host.leave(mut e: Host, w: Selected, id: server.ConnId, c: u64) {
 /// For how many time may run out.
 pub fn Host.timed(h: Host) -> u64 { h.dues.len() }
 
-pub fn Host.left_behind(e: Host) -> u64 { e.leaving.len() }
+pub fn Host.left_behind(e: Host) -> u64 { e.leaving.len() + e.detached.len() }
 
 /// How many connections hold a transaction.
 pub fn Host.seated(e: Host) -> u64 {
@@ -614,6 +689,18 @@ priv fn Host.listen(mut e: Host, w: Selected, id: server.ConnId, at: server.Mome
             let _ = flow.failed(mut out, x.report())
             e.seats[i].flow = flow
             return server.Took { used: input.len(), next: .Close }
+        }
+    }
+    // The startup message borrows the input. Leave it in the socket inbox
+    // until the helper can provide the store that will check this login.
+    if !e.seats[i].child && w.listener.directory is .Some(r) && step.message is .Some(.Startup(s)) && !e.seats[i].is_extra && (e.seats[i].hidden.is_some() || w.listener.may_be_plain(e.seats[i].ends)) {
+        if (try requested_database(s)) is .Ok(name) && name != w.name {
+            if !catalog.database_name_allowed(name) {
+                return server.Took { used: step.used, next: e.break_off(w.listener, id, fatal("3D000", "invalid database name"), mut out) }
+            }
+            e.seats[i].child = true
+            r.post(desk.Who { at: e.at, id: id.raw() }, .Open { name: name.clone() })
+            return server.Took { used: 0, next: .Park }
         }
     }
     e.seats[i].flow = flow
