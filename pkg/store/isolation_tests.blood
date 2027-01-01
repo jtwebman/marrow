@@ -7,7 +7,7 @@ priv const ACTORS: u64 = 4
 priv const SHARED_ROWS: u64 = 14
 
 /// What one actor did and saw.
-priv struct Account { priv diary: diary.Diary, priv waits: u64, priv deadlocks: u64, priv conflicts: u64, priv late: u64 }
+priv struct Account { priv diary: diary.Diary, priv intervals: Vec<(u64, u64)> = [], priv waits: u64, priv deadlocks: u64, priv conflicts: u64, priv late: u64 }
 
 priv fn Account.new() -> Account { Account { diary: diary.Diary.new(), waits: 0, deadlocks: 0, conflicts: 0, late: 0 } }
 
@@ -179,12 +179,13 @@ priv fn Actor.run(mut l: Actor, s: Store, me: u64, n: u64, repeatable: bool, sna
     }
 }
 
-priv fn Actor.act(mut l: Actor, s: Store, me: u64, clock: std.sync.Atomic<u64>, mut d: Account) needs { std.sys.Fs, std.tasks.Tasks } fails { Quit, Error } {
+priv fn Actor.act(mut l: Actor, s: Store, me: u64, clock: std.sync.Atomic<u64>, serial: bool, mut d: Account) needs { std.sys.Fs, std.tasks.Tasks } fails { Quit, Error } {
     for n in 0u64..120 {
         let now = clock.fetch_add(1, .AcqRel)
-        let repeatable = l.r.below(2) == 0
+        let repeatable = serial || l.r.below(2) == 0
         // Some are given so little time that they're cut off halfway.
         let snap = s.snapshot(if l.r.below(3) == 0 { now + 3 } else { std.u64.MAX })
+        if serial { l.x.keep_to(snap, true) }
         let got: Result<(), Quit> = try l.run(s, me, n, repeatable, snap, mut d)
         let commits = got.is_ok() && l.r.below(8) > 0
         match got {
@@ -195,8 +196,22 @@ priv fn Actor.act(mut l: Actor, s: Store, me: u64, clock: std.sync.Atomic<u64>, 
             .Err(other) => fail other
         }
         if commits {
-            let end = loop { match try s.commit(mut l.w, mut l.x) { .Ok(end) => break end, .Err(stop) => l.wait(s, stop, mut d)? } }
-            if end is .Some(at) { d.diary.commits.push(diary.Commit { end: at, changes: std.mem.take(mut l.changes) }) }
+            let end = loop {
+                match try s.commit(mut l.w, mut l.x) {
+                    .Ok(end) => break end
+                    .Err(.Outdated) => {
+                        assert serial
+                        d.conflicts += 1
+                        while (try s.roll_back(mut l.w, mut l.x)) is .Err(stop) { l.wait(s, stop, mut d)? }
+                        break Option<u64>.None
+                    }
+                    .Err(stop) => l.wait(s, stop, mut d)?
+                }
+            }
+            if end is .Some(at) {
+                if serial { d.intervals.push((snap.at, at)) }
+                d.diary.commits.push(diary.Commit { end: at, changes: std.mem.take(mut l.changes) })
+            }
         } else { while (try s.roll_back(mut l.w, mut l.x)) is .Err(stop) { l.wait(s, stop, mut d)? } }
         l.changes.clear()
         s.let_go(snap)
@@ -214,7 +229,7 @@ priv fn Actor.act(mut l: Actor, s: Store, me: u64, clock: std.sync.Atomic<u64>, 
     }
 }
 
-priv fn act_together(t: Tree, seed: u64) -> Vec<Account> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+priv fn act_together(t: Tree, seed: u64, serial: bool = false) -> Vec<Account> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let OpenStore { store: s, writer: pw } = open_store(TREE_PATH, 2 * MIN_FRAMES, 8)?
     defer s.close()
     let hand_over = std.sync.Mutex.new<Option<PageWriter>>(.Some(pw))
@@ -234,7 +249,7 @@ priv fn act_together(t: Tree, seed: u64) -> Vec<Account> needs { std.sys.Fs, std
             }
         } else {
             let l = Actor { t, w: Worker.new(4096, 6), x: Txn.new(), r: std.rand.seeded(std.hash.mix64(seed ^ (job << 40))), changes: [], cleaner: Cleaner.new(), waits: 0, slept: 0 }
-            let finished: Option<()> = try l.act(s, job, clock, mut d)
+            let finished: Option<()> = try l.act(s, job, clock, serial, mut d)
             assert finished.is_some()
             let _ = working.fetch_sub(1, .AcqRel)
         }
@@ -253,6 +268,25 @@ test "on several threads, every read finds exactly what was committed before its
         let diaries = act_together(t, seed)?
         let all: Vec<diary.Diary> = []
         for d in diaries { all.push(d.diary.clone()) }
+        assert diary.what_is_wrong(SHARED_ROWS, all) == .None
+    }
+}
+
+test "serializable histories on four threads admit commit order with readers at their snapshots" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let t = first_tree(4096)?
+        let diaries = act_together(t, seed, true)?
+        let all: Vec<diary.Diary> = []
+        let writers: Vec<(u64, u64)> = []
+        for d in diaries {
+            all.push(d.diary.clone())
+            for (start, end) in d.intervals {
+                assert start <= end
+                for (before, after) in writers { assert after < start || end < before }
+                writers.push((start, end))
+            }
+        }
+        assert writers.len() > 1
         assert diary.what_is_wrong(SHARED_ROWS, all) == .None
     }
 }
