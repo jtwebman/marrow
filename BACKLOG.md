@@ -781,6 +781,7 @@ Before step 5, because everything should work before we test connections and spe
 - done: [`marrow guide`](docs/library.md#offline-sql-help) and `marrow.guide` give offline help in text or JSON. Type names, aliases, arrays and capabilities come from the binder and type table. Each of 16 statement topics has an example run as a test in an empty database. The first line of `marrow schema` points to the type guide.
 - done: `marrow guide functions` and `marrow guide function NAME` check signatures from the binder's own function table using typed calls, including aggregates, windows and set returns.
 - done: `psql` shows column comments in `\d+` and table comments in `\dt+`, including after reopening a database. `pg_relation_is_publishable` reports which kinds of relations qualify. Marrow has no logical replication. `regclass` resolves named composite types in search path order.
+- checked: `psql` 17 displayed the primary key, referencing foreign key and comments. All 45 queries from `psql` 19 for two tables, a view, a composite type, an index and a sequence worked before and after reopening. With partitioned tables unsupported, `pg_partition_ancestors` has no rows and `pg_partition_root` returns NULL.
 - left: check coverage for functions that need a specific type or call context. Add further statements and notes on what Marrow refuses or does differently from PostgreSQL.
 - done when: every example in the guide is run as a test, and every function and type the binder knows is in it.
 
