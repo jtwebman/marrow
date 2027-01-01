@@ -142,7 +142,7 @@ pub fn without_element(value: [u8], i: i64) -> Vec<u8> fails { Error } {
 }
 
 @derive(Copy, Eq)
-priv enum Edit { Replace, Set, Before, After, Delete }
+priv enum Edit { Replace, Set, Before, After, Delete, Assign }
 
 /// `value #- path`.
 pub fn without_path(value: [u8], path: [Option<str>]) -> Vec<u8> fails { Error } {
@@ -165,6 +165,71 @@ pub fn insert(value: [u8], path: [Option<str>], new: [u8], after: bool) -> Vec<u
     edit(value, path, new, if after { .After } else { .Before })?
 }
 
+/// Assignment through brackets. An empty slice here stands for SQL NULL.
+/// Only the first subscript's SQL type decides how to start a null document.
+pub fn assign(value: [u8], numeric: bool, path: [Option<str>], new: [u8]) -> Vec<u8> fails { Error } {
+    if path.is_empty() { fail refused("cannot assign without a subscript") }
+    for step in path { if step.is_none() { fail .NullSubscript } }
+    let empty = [tag(if numeric { ARRAY } else { OBJECT }, 0)]
+    let nothing = [tag(NULL, 0)]
+    edit(if value.is_empty() { empty[..] } else { value }, path, if new.is_empty() { nothing[..] } else { new }, .Assign)?
+}
+
+/// A new array can have far more entries than the original document.
+/// Count the gaps before building it, without copying the keys or allocating a path.
+@derive(Copy)
+pub struct Gaps { priv at: Option<Span> }
+
+pub fn Gaps.new(value: [u8]) -> Gaps { Gaps { at: if value.is_empty() { .None } else { .Some(whole_span(value)) } } }
+
+pub fn Gaps.step(mut g: Gaps, value: [u8], step: str) -> u64 fails { Error } {
+    let .Some(at) = g.at else { return gap(step, 0) }
+    if !kind(value[at.from..at.to])?.is_container() { fail .ScalarPath }
+    let e = entries(value, at)?
+    let index: Option<u64> = if e.reading.object { .None } else {
+        let .Some(i) = path_number(step) else { return 0 }
+        element_at_number(i, e.reading.count)
+    }
+    g.at = .None
+    if !e.reading.object && index.is_none() { return gap(step, e.reading.count) }
+    while !at_end(e) {
+        let hit = if e.reading.object {
+            let key = entry_key(mut e)?
+            compare_keys(value[key.from..key.to], step) is .Equal
+        } else { index == .Some(e.reading.done) }
+        let inner = entry_value(mut e)?
+        if hit { g.at = .Some(inner); break }
+    }
+    0
+}
+
+priv fn gap(step: str, count: u64) -> u64 {
+    let i = path_number(step) ?? 0
+    if i > count.to_i64() { i.to_u64() - count } else { 0 }
+}
+
+priv fn pad(mut b: Builder, count: u64) fails { Error } {
+    if count > MAX_SIZE { fail .LargeArray }
+    for _ in 0..count { b.null() }
+}
+
+/// Once a key or element is missing, build the remainder of the path.
+/// Postgres treats a numeric string here as an array index too.
+priv fn fill_path(mut b: Builder, rest: [Option<str>], new: [u8]) fails { Error } {
+    for name in rest {
+        let .Some(step) = name else { fail .NullSubscript }
+        if path_number(step) is .Some(i) {
+            b.begin_array()
+            if i > 0 { pad(mut b, i.to_u64())? }
+        } else {
+            b.begin_object()
+            b.key(step)?
+        }
+    }
+    b.stored(new)?
+    for _ in 0..rest.len() { b.end()? }
+}
+
 /// Follows the path, copying what's beside it, and changes what it leads to.
 priv fn edit(value: [u8], path: [Option<str>], new: [u8], how: Edit) -> Vec<u8> fails { Error } {
     let b = Builder.new()
@@ -175,16 +240,31 @@ priv fn edit(value: [u8], path: [Option<str>], new: [u8], how: Edit) -> Vec<u8> 
         let level = open.len()
         let .Some(step) = path[level].clone() else { fail .PathNull { position: level + 1 } }
         if !kind(value[at.from..at.to])?.is_container() {
+            if how is .Assign { fail .ScalarPath }
             add_source(mut b, at)
             break
         }
         let e = entries(value, at)?
         begin(mut b, e.reading.object)
-        let last = level + 1 == path.len()
+        let last = level + 1 == path.len() && !(how is .Assign)
         let next = if e.reading.object {
             edit_object(mut b, value, mut e, step, if last { .Some(how) } else { .None }, new)?
         } else {
             edit_array(mut b, mut e, step, level, if last { .Some(how) } else { .None }, new)?
+        }
+        if how is .Assign && (next.is_none() || level + 1 == path.len()) {
+            if next.is_none() {
+                if e.reading.object {
+                    add_own_key(mut b, value, step)?
+                } else {
+                    let i = path_number(step) ?? 0
+                    if i < 0 { fail refused("path element at position ${level + 1} is out of range: $i") }
+                    pad(mut b, gap(step, e.reading.count))?
+                }
+            }
+            fill_path(mut b, path[level + 1..], new)?
+            open.push(move e)
+            break
         }
         open.push(move e)
         let .Some(inner) = next else { break }
