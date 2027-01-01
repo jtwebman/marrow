@@ -404,11 +404,14 @@ def alias(a):
     return ":as " + word(a["aliasname"]) + (" " + name_list(a["colnames"]) if a["colnames"] else "")
 
 
+def relation_name(r):
+    return names([p for p in (r["catalogname"], r["schemaname"], r["relname"]) if p is not None])
+
+
 def table(r):
     if r["relpersistence"] != "p":
         raise Unknown("persistence")
-    parts = [r["catalogname"], r["schemaname"], r["relname"]]
-    name = names([p for p in parts if p is not None])
+    name = relation_name(r)
     return group("table" if r["inh"] == "true" else "only", name, alias(r["alias"])) + at(r)
 
 
@@ -850,6 +853,10 @@ def statement(n):
         return group("drop-owned", *map(role, n["roles"]), ":cascade" if n["behavior"] == "1" else "")
     if kind == "DROPROLESTMT":
         return group("drop-role", *[role(r) for r in n["roles"]], flag(n["missing_ok"], "if-exists"))
+    if kind == "COMPOSITETYPESTMT":
+        return group("create-composite", relation_name(n["typevar"]), *map(column, n["coldeflist"] or []))
+    if kind == "RENAMESTMT" and n["renameType"] == "4" and n["relationType"] == "50":
+        return group("rename-column-of-type", relation_name(n["relation"]), word(n["subname"]), ":to " + word(n["newname"]))
     if kind == "RENAMESTMT" and n["renameType"] == "34":
         return group("rename-role", word(n["subname"]), word(n["newname"]))
     if kind == "CREATESEQSTMT":
@@ -937,7 +944,7 @@ def statement(n):
     if kind == "DISCARDSTMT":
         return group("discard", [":all", ":plans", ":sequences", ":temp"][int(n["target"])])
     if kind == "CONSTRAINTSSETSTMT":
-        parts = [names([x for x in (r["catalogname"], r["schemaname"], r["relname"]) if x is not None]) for r in n["constraints"] or []]
+        parts = [relation_name(r) for r in n["constraints"] or []]
         return group("set-constraints", *parts, ":deferred" if n["deferred"] == "true" else ":immediate")
     if kind == "VARIABLESETSTMT":
         return set_or_reset(n)
