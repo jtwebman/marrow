@@ -829,8 +829,10 @@ def statement(n):
     if kind == "CREATESCHEMASTMT" and not n["schemaElts"]:
         owner = ":owner " + role(n["authrole"]) if n["authrole"] else ""
         return group("create-schema", word(n["schemaname"]) if n["schemaname"] is not None else "", owner, flag(n["if_not_exists"], "if-not-exists"))
-    if kind == "CREATEDBSTMT" and not n["options"]:
-        return group("create-database", word(n["dbname"]))
+    if kind == "CREATEDBSTMT":
+        options = n["options"] or []
+        if not options or len(options) == 1 and options[0]["defname"] == "encoding" and str(options[0]["arg"]).lower() in ("utf8", "utf-8"):
+            return group("create-database", word(n["dbname"]))
     if kind == "DROPDBSTMT":
         options = n["options"] or []
         if not options or len(options) == 1 and options[0]["defname"] == "force" and not options[0]["arg"]:
