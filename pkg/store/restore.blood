@@ -38,12 +38,12 @@ pub fn BackupFile.give_up(move f: BackupFile) needs { std.sys.Fs } {
 }
 
 /// A whole backup, locked, that a database can be made of.
-pub linear struct FoundBackup { priv file: DbFile, priv end: BackupEnd, priv pieces: Vec<Piece> }
+pub linear struct FoundBackup { priv file: DbFile, priv end: BackupEnd, priv pieces: Vec<Piece>, priv log_len: u64 }
 
 pub fn FoundBackup.stamp(b: FoundBackup) -> Vec<u8> { b.file.stamp.clone() }
 
 pub fn FoundBackup.close(move b: FoundBackup) needs { std.sys.Fs } {
-    let FoundBackup { file, end: _, pieces: _ } = move b
+    let FoundBackup { file, end: _, pieces: _, log_len: _ } = move b
     file.close()
 }
 
@@ -68,7 +68,7 @@ pub fn find_backup(path: str, memory: Memory, named: bool = false) -> Option<Fou
     }
 }
 
-priv struct Checked { priv end: BackupEnd, priv pieces: Vec<Piece> }
+priv struct Checked { priv end: BackupEnd, priv pieces: Vec<Piece>, priv log_len: u64 }
 
 priv fn check_backup(fd: std.os.Fd, memory: Memory) -> Option<Checked> needs { std.sys.Fs } fails { Error } {
     lock_file(fd)?
@@ -87,24 +87,26 @@ priv fn check_backup(fd: std.os.Fd, memory: Memory) -> Option<Checked> needs { s
     check_epoch_room(end.header.epoch)?
     let pieces = read_pieces(fd, end, size)?
     let at = end.pieces_at()
+    let log_len: u64 = 0
     for p in pieces {
         let bytes = read_piece(fd, at, p)?
         // The WAL can be newer than the checkpoint. Check before unpacking.
         if p.block.is_none() {
+            log_len += p.len
             for offset in [0u64, p.len - SECTOR] {
                 if RegionHead.decode(bytes.view_of()[offset..], note.database) is .Some(h) { check_epoch_room(h.epoch)? }
             }
         }
         at += p.len
     }
-    .Some(Checked { end, pieces })
+    .Some(Checked { end, pieces, log_len })
 }
 
 priv fn check_lists(move o: Opened, k: Checked) -> FoundBackup needs { std.sys.Fs } fails { Error } {
     let Opened { file, writer: _ } = move o
     errdefer file.close()
     if !is_txn_list(read_lists(file, k.end.header)?.txns, k.end.header.next_txn) { fail .HeaderDamaged }
-    FoundBackup { file: move file, end: k.end.clone(), pieces: k.pieces.clone() }
+    FoundBackup { file: move file, end: k.end.clone(), pieces: k.pieces.clone(), log_len: k.log_len }
 }
 
 /// Turns the backup at `path` into an ordinary database: takes its log and history out, and only then puts the header
@@ -125,8 +127,8 @@ pub fn FoundBackup.unpack(move b: FoundBackup, path: str, named: bool = false) n
             let found = history.lookup(file) ?? fail .InUse
             check_identity(.Some(found.id), history_path(base, file), true, .Some(found.len))?
         }
-        check_entry(b.file.fd, path, true)?
-        check_identity(id, log_path(path), true)?
+        check_entry(b.file.fd, path, true, .Some(b.end.total))?
+        check_identity(id, log_path(path), true, .Some(b.log_len))?
     }
     let header = b.end.header.clone()
     header.root_name = name
@@ -162,10 +164,10 @@ priv fn read_piece(fd: std.os.Fd, at: u64, p: Piece) -> std.bytes.Bytes needs { 
 @derive(Copy)
 priv struct RestoreLog { priv ready: bool, priv id: Option<std.sys.FileId> = .None }
 
-priv fn restore_log_id(fd: std.os.Fd, path: str, named: bool) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { Error } {
+priv fn restore_log_id(fd: std.os.Fd, path: str, named: bool, length: Option<u64> = .None) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { Error } {
     if !named { check_entry(fd, path)?; return .None }
     let id = held_id(fd, path)?
-    check_identity(.Some(id), path, true)?
+    check_identity(.Some(id), path, true, length)?
     .Some(id)
 }
 
@@ -175,7 +177,7 @@ priv fn FoundBackup.unpack_log(b: FoundBackup, path: str, base: str, named: bool
     let building = new_path(log_path(base))
     let id = b.write_log(building, named, staged)?
     if named {
-        check_identity(id, building, true)?
+        check_identity(id, building, true, .Some(b.log_len))?
         if io("look for the log", try std.sys.Fs.exists(log_at))? { fail .UnverifiedFile { path: log_at } }
     }
     io("name the log", try std.sys.Fs.rename(building, log_at))?
@@ -186,7 +188,7 @@ priv fn FoundBackup.write_log(b: FoundBackup, building: str, named: bool, staged
     let exists = if named { staged.is_some() } else { io("look for the temporary log", try std.sys.Fs.exists(building))? }
     let out = io("create the log", try std.sys.Fs.open(building, if exists { .ReadWriteNoFollow } else { .ReadWriteCreateNew }))?
     defer std.sys.close_quiet(move out)
-    let held = restore_log_id(out, building, named)?
+    let held = restore_log_id(out, building, named, .Some(if exists { b.log_len } else { 0 }))?
     if staged.is_some() && staged != held { fail .InUse }
     // A verified staging file already has the exact length. Rewrite every
     // byte in case its last flush failed, without first destroying the copy.
@@ -251,7 +253,7 @@ priv fn FoundBackup.check_history_links(b: FoundBackup, path: str) needs { std.s
 /// Check both at inspection and immediately before the first write. The
 /// database lock protects Marrow writers, including delayed restore attempts.
 priv fn FoundBackup.check_destination(b: FoundBackup, path: str, named: bool) -> (RestoreLog, Map<u64, ReplayFile>) needs { std.sys.Fs } fails { Error } {
-    check_entry(b.file.fd, path, named)?
+    check_entry(b.file.fd, path, named, if named { .Some(b.end.total) } else { .None })?
     let wal = log_path(path)
     if !named {
         b.check_history_links(path)?

@@ -459,36 +459,49 @@ priv layer ChangeRestoreFile(when: str, watched: str, target: str): std.sim.Disk
                ((when == "reopen" && how is .ReadWriteNoFollow) || (when == "inspect" && how is .ReadNonBlockNoFollow)) {
                 let _ = std.sim.sim_fs_run(mut fs, .Rename { from: "other", to: target.clone() })?
             }
+            // The writer has measured the flushed WAL, but hasn't renamed it yet.
+            if when == "shorten on close" && op is .Close { fd } && fd >= 3 && fs.fds[(fd - 3).to_u64()] is .Some(d) && d.path == watched {
+                let _ = std.sim.sim_fs_run(mut fs, .Truncate { fd, len: 2 })?
+            }
             let reply = std.sim.sim_fs_run(mut fs, op)?
             let change = match op {
+                .Open { path, how: .ReadWriteNoFollow } => when == "shorten on reopen" && path == watched
                 .Exists { path } => when == "absent" && path == watched && reply is .Flag { yes: false }
                 .Sync { fd } | .SyncAs { fd, .. } => (when == "flush" || when == "shorten") && fd >= 3 && fs.fds[(fd - 3).to_u64()] is .Some(d) && d.path == watched
                 _ => false
             }
             if change {
-                if when == "shorten" { let _ = std.sim.sim_fs_run(mut fs, .Write { path: target.clone(), bytes: [7, 8] })? }
-                else { let _ = std.sim.sim_fs_run(mut fs, .Rename { from: "other", to: target.clone() })? }
+                if when == "shorten" || when == "shorten on reopen" {
+                    // Truncate the same file, so an identity check alone cannot spot the change.
+                    let .Fd { raw } = std.sim.sim_fs_run(mut fs, .Open { path: target.clone(), how: .ReadWrite })? else { assert false; return reply }
+                    let _ = std.sim.sim_fs_run(mut fs, .Truncate { fd: raw, len: 2 })?
+                    let _ = std.sim.sim_fs_run(mut fs, .Close { fd: raw })?
+                } else { let _ = std.sim.sim_fs_run(mut fs, .Rename { from: "other", to: target.clone() })? }
             }
             reply
         }
     }
-    fn crash(seed: u64) { assert false }
+    fn crash(seed: u64) { state.with_mutex<std.sim.SimFs, ()> { mut fs => std.sim.sim_fs_crash(mut fs, seed) } }
     fn crash_from(mut t: std.Tape) { assert false }
     fn faults(f: std.sim.SimFsFaults) { assert false }
     fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) { assert false }
 }
 
-test "named restore keeps a WAL replacement intact through header publication" {
-    let (bytes, log): (Vec<u8>, Vec<u8>) = ([], [])
-    let wal = log_path(COPY_PATH)
+priv fn sample_restore_log() -> (Vec<u8>, Vec<u8>, str) fails { Error, Stop, std.sys.IoError } {
     provide { std.sys.MemFs } {
-        bytes = sample_backup()?.bytes
+        let bytes = sample_backup()?.bytes
+        let .Some(note) = Note.either(bytes, []) else { fail Error.NotMarrow }
+        let staged = new_path(log_path(sidecar_base(COPY_PATH, note.database, true)))
         write_backup(COPY_PATH, bytes)?
         restore_directly(COPY_PATH, COPY_PATH)?
-        log = std.sys.Fs.read(wal)?
+        (bytes, std.sys.Fs.read(log_path(COPY_PATH))?, staged)
     }
-    let .Some(note) = Note.either(bytes, []) else { assert false; return }
-    let staged = new_path(log_path(sidecar_base(COPY_PATH, note.database, true)))
+}
+
+test "named restore keeps a WAL replacement intact through header publication" {
+    let (bytes, log, staged) = sample_restore_log()?
+    let wal = log_path(COPY_PATH)
+    let unrelated: Vec<u8> = [7, 8]
     for (when, watched, target, existing) in [
         ("absent", staged.clone(), staged.clone(), ""), ("reopen", staged.clone(), staged.clone(), staged.clone()),
         ("flush", staged.clone(), staged.clone(), ""), ("flush", staged.clone(), wal.clone(), ""),
@@ -498,7 +511,7 @@ test "named restore keeps a WAL replacement intact through header publication" {
         provide { ChangeRestoreFile(when, watched, target), std.sys.SimFs } {
             std.sys.Fs.write(COPY_PATH, bytes)?
             if !existing.is_empty() { std.sys.Fs.write(existing, log)? }
-            let other: Vec<u8> = if target == COPY_PATH { bytes.clone() } else if watched == COPY_PATH { log.clone() } else { [7, 8] }
+            let other: view Vec<u8> = if target == COPY_PATH { bytes } else if watched == COPY_PATH { log } else { unrelated }
             std.sys.Fs.write("other", other)?
             // Inspect the portable backup first. Only unpack checks the named destination.
             let .Some(b) = find_backup(COPY_PATH, .Frames { frames: MIN_FRAMES })? else { fail Error.NotMarrow }
@@ -508,6 +521,45 @@ test "named restore keeps a WAL replacement intact through header publication" {
             assert !std.sys.Fs.exists("other")? && std.sys.Fs.read(target)? == other
             assert std.sys.Fs.read(COPY_PATH)? == bytes
             if target == staged { assert !std.sys.Fs.exists(wal)? }
+        }
+    }
+}
+
+test "named restore refuses length changes to the backup and WAL before publication" {
+    let (bytes, log, staged) = sample_restore_log()?
+    let wal = log_path(COPY_PATH)
+    provide { std.sys.MemFs } {
+        write_backup(COPY_PATH, bytes)?
+        // Losing just the last byte leaves all the WAL and history pieces readable.
+        {
+            let .Some(b) = find_backup(COPY_PATH, .Frames { frames: MIN_FRAMES }, true)? else { fail Error.NotMarrow }
+            errdefer b.close()
+            let fd = std.sys.Fs.open(COPY_PATH, .ReadWrite)?
+            defer std.sys.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, bytes.len() - 1)?
+            assert (try b.unpack(COPY_PATH, true)) is .Err(.InUse)
+        }
+        assert !std.sys.Fs.exists(wal)? && !std.sys.Fs.exists(staged)?
+    }
+    for (when, watched, target, existing) in [
+        ("shorten", COPY_PATH, wal.clone(), false), ("shorten", COPY_PATH, wal.clone(), true),
+        ("shorten on reopen", staged.clone(), staged.clone(), true), ("shorten on close", staged.clone(), staged.clone(), false),
+        ("shorten", COPY_PATH, COPY_PATH, false)
+    ] {
+        provide { ChangeRestoreFile(when, watched, target), std.sys.SimFs } {
+            std.sys.Fs.write(COPY_PATH, bytes)?
+            if existing { std.sys.Fs.write(target, log)? }
+            let .Some(b) = find_backup(COPY_PATH, .Frames { frames: MIN_FRAMES }, true)? else { fail Error.NotMarrow }
+            let got = try b.unpack(COPY_PATH, true)
+            std.test.assert_eq("$when $target existing=$existing", got is .Err(.InUse), true)
+            let prefix = if target == COPY_PATH { bytes.slice(0, 2) } else { log.slice(0, 2) }
+            assert std.sys.Fs.read(target)? == prefix
+            if target != COPY_PATH { assert std.sys.Fs.read(COPY_PATH)? == bytes }
+            if target == staged { assert !std.sys.Fs.exists(wal)? }
+            if target == wal {
+                std.sim.Disk.crash(7)
+                assert std.sys.Fs.read(COPY_PATH)? == bytes
+            }
         }
     }
 }
@@ -536,7 +588,7 @@ test "named restore protects history from the root scan through header publicati
             if existing { std.sys.Fs.write(old, history)? }
             // A file arriving after the scan has unrelated bytes. Even a byte-for-byte
             // replacement of a verified file must stop restore before the headers change.
-            let other: Vec<u8> = if watched == staged || when == "shorten" { [7, 8] } else { history.clone() }
+            let other: Vec<u8> = if when == "shorten" { history.slice(0, 2) } else if watched == staged { [7, 8] } else { history.clone() }
             if when != "shorten" { std.sys.Fs.write("other", other)? }
             let .Some(b) = find_backup(COPY_PATH, .Frames { frames: MIN_FRAMES })? else { fail Error.NotMarrow }
             let got = try b.unpack(COPY_PATH, true)
