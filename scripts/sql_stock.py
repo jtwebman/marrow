@@ -889,6 +889,11 @@ def statement(n):
     if kind == "ALTERENUMSTMT":
         where = "" if n["newValNeighbor"] is None else (":after " if n["newValIsAfter"] == "true" else ":before ") + quote(n["newValNeighbor"])
         return group("add-label", names(n["typeName"]), flag(n["skipIfNewValExists"], "if-not-exists"), quote(n["newVal"]), where)
+    if kind == "CREATERANGESTMT":
+        options = n["params"] or []
+        if len(options) != 1 or options[0]["defname"] != "subtype":
+            raise Unknown("range options")
+        return group("create-range", names(n["typeName"]), type_name(options[0]["arg"]))
     if kind == "CREATEENUMSTMT":
         return group("create-enum", names(n["typeName"]), *[quote(v) for v in n["vals"] or []])
     if kind == "CREATEDOMAINSTMT":
