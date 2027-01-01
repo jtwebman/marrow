@@ -1,7 +1,7 @@
 #!/bin/bash
 # Prints the folder of the Blood that Marrow is built with, after building it there the first time (a few minutes).
-# It's Blood's `dev` plus our fixes that it doesn't have yet, `blood.pin` says which, and goes beside the last release,
-# which builds it. To use it: export PATH="$(scripts/blood.sh):$PATH". MARROW_BLOOD names another place for it.
+# The release builds our patched compiler beside it. See blood.pin for the exact revision.
+# To use it: export PATH="$(scripts/blood.sh):$PATH". MARROW_BLOOD names another place for it.
 set -euo pipefail
 pin=$(dirname "$0")/blood.pin
 from=$(sed -n 's/^from //p' "$pin"); commit=$(sed -n 's/^commit //p' "$pin")
