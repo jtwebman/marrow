@@ -501,7 +501,8 @@ Before step 5, because everything should work before we test connections and spe
 - deps: S6-3
 - done: [`CREATE TABLE [IF NOT EXISTS] t [(names)] AS query [WITH [NO] DATA]`](docs/table-as.md) for permanent tables, including `VALUES`, `WITH` and parameters. The definition and rows share a transaction. The existing table and row formats are unchanged.
 - checked: PostgreSQL 19 and Marrow agreed on the tags, column names, types, type modifiers, collations and results of 72 generated queries. The tests cover rollback after a partial write, failed and skipped queries, permissions and crash recovery. The saved two-step `MERGE` script now uses its real source table.
-- left: `SELECT .. INTO t`, temporary tables, `AS EXECUTE` and explaining the statement.
+- done: `SELECT .. INTO [TABLE] t` also creates a permanent table, including a query with `WITH` or a set operation. The same 72 generated queries matched PostgreSQL 19 here too. A nested destination fails before it can create a table.
+- left: temporary tables, `AS EXECUTE` and explaining the statement.
 - done when: random queries made into tables give the same columns, types, collations and rows as stock, also with a crash in the middle.
 
 ### S6-4c An index for text that begins with something

@@ -800,6 +800,15 @@ def merge_when(w):
 def statement(n):
     kind = n["node"]
     if kind == "SELECTSTMT":
+        first = n
+        while int(first["op"]):
+            first = first["larg"]
+        into = first["intoClause"]
+        if into:
+            if into["rel"]["relpersistence"] != "p":
+                raise Unknown("SELECT INTO options")
+            first["intoClause"] = None
+            return group("create-table", table(into["rel"]), ":as", select(n))
         return select(n)
     if kind == "INSERTSTMT":
         return group("insert", withs(n), table(n["relation"]), column_places(n["cols"]) if n["cols"] else "",

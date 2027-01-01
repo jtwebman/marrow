@@ -24,6 +24,15 @@ CREATE TABLE IF NOT EXISTS next_sales AS SELECT * FROM sales WITH NO DATA;
 
 `WITH NO DATA` creates an empty table. `IF NOT EXISTS` leaves an existing table alone. In both cases the query still needs to make sense, but it doesn't run. A populated table reports `SELECT` and the row count. An empty definition or a skipped creation reports `CREATE TABLE AS`.
 
+For a new permanent table you can also put `INTO` after the select list. This form needs a new name and always runs the query.
+
+```sql
+SELECT region, amount INTO TABLE large_sales
+FROM sales WHERE amount >= 40;
+```
+
+Put `INTO` on the first `SELECT` of a `UNION`, `INTERSECT` or `EXCEPT`. The table receives the result of the entire query. A nested `SELECT` can't create a table.
+
 Creation and insertion form one statement. If the query fails, the new table disappears with its rows. You can roll back a successful statement too.
 
-Temporary destinations, `AS EXECUTE`, `SELECT INTO` and `EXPLAIN CREATE TABLE AS` aren't supported yet.
+Temporary destinations, `AS EXECUTE` and `EXPLAIN CREATE TABLE AS` aren't supported yet.
