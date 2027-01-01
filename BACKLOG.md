@@ -767,14 +767,6 @@ Before step 5, because everything should work before we test connections and spe
 - do: `WITH CHECK OPTION`, and `ON CONFLICT DO UPDATE`, on a view whose `WHERE` has a query. They're `0A000`.
 - done when: `KIND=through scripts/sql-diff.sh` has them and agrees with stock.
 
-### S6-11b `IGNORE NULLS`, and `max` of a moving frame
-- status: doing
-- deps: S6-11
-- Added `IGNORE NULLS` to `lag`, `lead`, `first_value`, `last_value` and `nth_value`. `RESPECT NULLS` remains the default. Plain columns keep non-null values in a list that can spill to disk. Expressions search only the rows needed for the answer. These searches can take quadratic time over long runs of nulls.
-- PostgreSQL 19 checks (2027-01-01) matched on 914 focused statements, including 9,000 rows of text, offsets that change direction, frame exclusions and skipped expressions. The window comparison (`windows`, seed 3030, 100 random scripts) matched on 1,515 of 1,517 statements. The remaining two use the unsupported aggregate `rank`. Checked the shell, `EXPLAIN VERBOSE` and dumping and reloading a view.
-- left: `max` of a moving frame is slow if its rows come in falling order. Check `min` for rising order too.
-- done when: random windows with them give the same as stock, and the time for a moving `max` doesn't depend on the order.
-
 ## Step 5: connections, speed and go/no-go
 
 ### S5-1 Race stock Postgres **DECISION**
@@ -913,6 +905,7 @@ One line each. What was done, measured and decided stands in full in this file a
 - S6-10c Enums and domains
 - S6-10b `json` and `jsonb`
 - S6-11 Window functions
+- S6-11b `IGNORE NULLS` for the five offset and value functions, and queues for moving `min` and `max`. A missing candidate still requires a scan when the queue fills or a value weighs more than 512 bytes. See [window functions](docs/queries.md#window-functions). PostgreSQL 19 matched 914 null-handling statements, 922 moving aggregate statements including Swedish ordering, and 1,515 of 1,517 general window statements. Both differences use the unsupported aggregate `rank`.
 - S6-13 Users and passwords
 - S6-13d Owners, `GRANT` and `REVOKE`
 - S6-14 System tables for ORMs and `\d`, `EXPLAIN`
