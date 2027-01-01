@@ -18,7 +18,9 @@ Creation reserves an open-store slot and flushes the building row before creatin
 
 Only a ready row allows selection. The directory helper checks it for each connection, including when the file is already open. The file ID must agree before recovery writes. If a commit is visible in memory but its log flush failed, the helper remembers the name and log position. It refuses that name until the log is durable or the maintenance store reopens and recovers. A failed flush for one name leaves other databases available.
 
-Dropping requires the store to be idle. The role remains an owner through cleanup. Each state change checks the old ID, owner and state, including the final removal of the row. A retry from an earlier use of a name cannot remove the current record. The network listener still serves a single file.
+A drop first closes the idle store and locks the data file. It checks the header against the recorded name and ID and checks the WAL against the header. Only a pair of regular files with no links or extra files under that name is eligible. A store with history or temporary files needs separate recovery first.
+
+The directory helper keeps the lock while it commits dropping, removes the WAL, flushes the directory, removes the data file and flushes the directory again. It removes the catalog row last. A retry of a durable drop may find the pair, just the matching data file, or neither file. It refuses a lone WAL. The role remains an owner through cleanup. Each change checks the old ID, owner and state, so a stale request cannot remove a new database that reused the name. The network listener still serves a single file.
 
 ## Pages
 

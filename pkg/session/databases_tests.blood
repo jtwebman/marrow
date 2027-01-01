@@ -239,6 +239,137 @@ test "a root keeps files behind the building commit and readiness behind the dir
     }
 }
 
+test "a root holds an idle pair through drop and rejects a stale drop after name reuse" {
+    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("data")?
+        store.sync_folder_of("data")?
+        let options = root_options()
+        let path = std.path.join("data", "shop.db")
+        {
+            let r = Root.start("data", options, 2, 3)?
+            defer r.close()
+            r.record_child("shop", 41, catalog.OWNER, .None, .Some(.Building))?
+            r.finish_creation("shop")?
+            let lease = r.select_database("shop")?
+            let busy = try r.drop_database("shop", 41, catalog.OWNER)
+            r.release(move lease)
+            assert busy is .Err(e) && e.code == "55006"
+            assert (try r.drop_database("shop", 41, 99)) is .Err(e) && e.code == "3D000"
+            assert (try r.drop_database("postgres", 41, catalog.OWNER)) is .Err(e) && e.code == "55006"
+            r.drop_database("shop", 41, catalog.OWNER)?
+            assert !std.sys.Fs.exists(path)? && !std.sys.Fs.exists(store.log_path(path))?
+            unavailable(mut r, "shop")
+            r.create_database("shop", catalog.OWNER)?
+            faultdisk.Control.trace(true)
+            for retry in [false, true] {
+                assert (try r.drop_database("shop", 41, catalog.OWNER, retry)) is .Err(e) && e.code == "3D000"
+            }
+            assert faultdisk.Control.ops().is_empty()
+        }
+        faultdisk.Control.power_off(19)
+        let r = Root.start("data", OpenHow { create: false, ..options }, 2, 3)?
+        defer r.close()
+        let lease = r.select_database("shop")?
+        r.release(move lease)
+    }
+}
+
+test "a root leaves both files intact when the dropping record cannot be flushed" {
+    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("data")?
+        let r = Root.start("data", root_options(), 2, 2)?
+        defer r.close()
+        r.record_child("shop", 41, catalog.OWNER, .None, .Some(.Building))?
+        r.finish_creation("shop")?
+        let path = std.path.join("data", "shop.db")
+        let before = std.sys.Fs.read(path)?
+        let log = std.sys.Fs.read(store.log_path(path))?
+        faultdisk.Control.arm(.Error, 1, 1)
+        let failed = try r.drop_database("shop", 41, catalog.OWNER)
+        faultdisk.Control.disarm()
+        assert failed is .Err(e) && e.code == "58030"
+        assert std.sys.Fs.read(path)? == before && std.sys.Fs.read(store.log_path(path))? == log
+        match move (try r.select_database("shop")) {
+            .Ok(lease) => { r.release(move lease); assert false }
+            .Err(e) => assert e.code == "58030"
+        }
+    }
+}
+
+test "a root resumes a drop after either unlink or directory flush fails" {
+    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("data")?
+        store.sync_folder_of("data")?
+        {
+            let r = Root.start("data", root_options(), 2, 2)?
+            defer r.close()
+            r.record_child("shop", 41, catalog.OWNER, .None, .Some(.Building))?
+            r.finish_creation("shop")?
+            r.record_child("shop", 41, catalog.OWNER, .Some(.Ready), .Some(.Dropping))?
+        }
+        faultdisk.Control.save(1)
+        let options = OpenHow { create: false, ..root_options() }
+        let path = std.path.join("data", "shop.db")
+        for at in 1u64..=4 {
+            assert faultdisk.Control.restore(1)
+            {
+                let r = Root.start("data", options, 2, 2)?
+                defer r.close()
+                faultdisk.Control.arm(.Error, at, 1)
+                let failed = try r.drop_database("shop", 41, catalog.OWNER, true)
+                faultdisk.Control.disarm()
+                assert failed is .Err(e) && e.code == "58030"
+                unavailable(mut r, "shop")
+            }
+            faultdisk.Control.power_off(at)
+            {
+                let r = Root.start("data", options, 2, 2)?
+                defer r.close()
+                r.drop_database("shop", 41, catalog.OWNER, true)?
+                assert !std.sys.Fs.exists(path)? && !std.sys.Fs.exists(store.log_path(path))?
+            }
+            faultdisk.Control.power_off(at + 4)
+            let r = Root.start("data", options, 2, 2)?
+            defer r.close()
+            unavailable(mut r, "shop")
+            r.create_database("shop", catalog.OWNER)?
+        }
+    }
+}
+
+test "a root refuses to remove a foreign log, unexpected neighbour or replaced database" {
+    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("data")?
+        let r = Root.start("data", root_options(), 2, 2)?
+        defer r.close()
+        let path = std.path.join("data", "shop.db")
+        let wal = store.log_path(path)
+        let archive = std.path.join("data", "archive.db")
+        r.record_child("shop", 41, catalog.OWNER, .None, .Some(.Building))?
+        r.finish_creation("shop")?
+        make_child(r, "data", "archive", 42)?
+        std.sys.Fs.rename(wal, "kept")?
+        std.sys.Fs.rename(store.log_path(archive), wal)?
+        faultdisk.Control.trace(true)
+        assert (try r.drop_database("shop", 41, catalog.OWNER)) is .Err(e) && e.code == "XX001"
+        assert faultdisk.Control.ops().is_empty()
+        std.sys.Fs.rename(wal, store.log_path(archive))?
+        std.sys.Fs.rename("kept", wal)?
+        std.sys.Fs.write("$path-note", [1, 2, 3])?
+        faultdisk.Control.trace(true)
+        assert (try r.drop_database("shop", 41, catalog.OWNER)) is .Err(e) && e.code == "XX001"
+        assert faultdisk.Control.ops().is_empty()
+        std.sys.Fs.remove("$path-note")?
+        r.record_child("shop", 41, catalog.OWNER, .Some(.Ready), .Some(.Dropping))?
+        std.sys.Fs.remove(wal)?
+        std.sys.Fs.rename(path, "original")?
+        make_child(r, "data", "shop", 43)?
+        faultdisk.Control.trace(true)
+        assert (try r.drop_database("shop", 41, catalog.OWNER, true)) is .Err(e) && e.code == "XX001"
+        assert faultdisk.Control.ops().is_empty()
+    }
+}
+
 test "a root never admits a newly ready database after a failed catalog flush" {
     provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live } {
         std.sys.Fs.make_dir_all("data")?
