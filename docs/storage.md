@@ -10,6 +10,22 @@ How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this s
 - A commit is safe once its log records are flushed. After a crash we load the last checkpoint, replay the log, then undo whatever didn't commit.
 - Rows change in place. The old version goes to **history**, append-only files, so it can be bigger than memory and survives a crash without ever growing `app.db`.
 
+### The server's maintenance catalog
+
+The internal multi-database session code stores the directory in the catalog tree of `postgres.db`, under key byte 18 followed by the database name. The row contains the high and low halves of the file ID, the owner's role number and the state. Building, ready and dropping have codes 1, 2 and 3. The store commits that row through `postgres.db-wal`. A standalone file and a database opened with the library's `open_in` do not need this catalog.
+
+Creation reserves an open-store slot and flushes the building row before creating files. An explicit retry reads the durable ID and can start an absent pair, publish a complete staged pair or open an already published pair. It verifies the ID and catalog stamp before writing to existing files. For a published pair it flushes the directory again in case the rename was visible after a failed flush. It prepares the catalog and runs the normal final checkpoint before committing ready. An incomplete pair, backup or different database stays untouched. Login never runs this recovery.
+
+Only a ready row allows selection. The directory helper checks it for each connection, including when the file is already open. The file ID must agree before recovery writes. If a commit is visible in memory but its log flush failed, the helper remembers the name and log position. It refuses that name until the log is durable or the maintenance store reopens and recovers. A failed flush for one name leaves other databases available.
+
+A recovery pass can walk the catalog one name at a time. Each step resumes strictly after the previous key, releases its snapshot, then handles a building or dropping row. It returns the name with any error from that child so the next call can move past it. The helper leaves ready stores closed. A failure reading the maintenance catalog itself stops the pass.
+
+A drop first closes the idle store and locks the data file. It checks the header against the recorded name and ID and checks the WAL against the header. Only the pair and history, redo and temporary files named for that database ID may occupy the reserved names. Links, alternative spellings and files from another use of the name stop the drop.
+
+The directory helper keeps the lock while it commits dropping. Before removing anything it rechecks the pair and the names and file identities of all sidecars. It removes the sidecars first and flushes the directory, then removes the WAL and flushes again, then removes the data file and flushes again. It removes the catalog row last.
+
+A retry of a durable drop may find the pair, just the matching data file, or neither file. It refuses a lone WAL or sidecars without the pair. Before removing a remaining WAL it repeats the directory flush even if no sidecars are visible, since a previous flush may have failed. The role remains an owner through cleanup. Each change checks the old ID, owner and state, so a stale request cannot remove a new database that reused the name. The network listener still serves a single file.
+
 ## Pages
 
 - **Size:** a power of two from 4 to 64 KB, fixed when the file is made and stored in its header. The default is 8 KB: as fast as 16 KB in memory, and half the bytes to read and write past it (`docs/speed.md`). Keys can be up to an eighth of a page, 1,014 bytes at 8 KB; Postgres allows about 2,700.
