@@ -18,7 +18,7 @@ Creation reserves an open-store slot and flushes the building row before creatin
 
 Only a ready row allows selection. The directory helper checks it for each connection, including when the file is already open. The file ID must agree before recovery writes. If a commit is visible in memory but its log flush failed, the helper remembers the name and log position. It refuses that name until the log is durable or the maintenance store reopens and recovers. A failed flush for one name leaves other databases available.
 
-A recovery pass can walk the catalog one name at a time. Each step resumes strictly after the previous key, releases its snapshot, then handles a building or dropping row. It returns the name with any error from that child so the next call can move past it. The helper leaves ready stores closed. A failure reading the maintenance catalog itself stops the pass.
+Before accepting clients, `marrow serve --root DIR` walks the catalog one name at a time. Each step resumes strictly after the previous key, releases its snapshot, then handles a building or dropping row. The server logs each child failure with the name and SQLSTATE and continues to the next entry. Ready stores stay closed. A failure reading the maintenance catalog or an outstanding commit that still cannot be flushed stops startup. The server keeps the maintenance database locked throughout recovery and serving.
 
 A drop first closes the idle store and locks the data file. It checks the header against the recorded name and ID and checks the WAL against the header. Only the pair and history, redo and temporary files named for that database ID may occupy the reserved names. Links, alternative spellings and files from another use of the name stop the drop.
 
