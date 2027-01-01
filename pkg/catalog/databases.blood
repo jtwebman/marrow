@@ -1,0 +1,86 @@
+/// The maintenance store's record of each name. Only Ready may accept logins.
+namespace catalog
+
+/// One spelling on every supported filesystem. Reserve the entire NAME.db- prefix for the store.
+pub fn database_name_allowed(name: str) -> bool {
+    if name.is_empty() || name.len() > 63 || name.starts_with("-") { return false }
+    for b in std.bytes.of_str(name) {
+        if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_' || b == '-') { return false }
+    }
+    if name == "con" || name == "prn" || name == "aux" || name == "nul" { return false }
+    if name.len() == 4 && (name.starts_with("com") || name.starts_with("lpt")) {
+        let last = std.bytes.of_str(name)[3]
+        if last >= '0' && last <= '9' { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChildState { Building, Ready, Dropping }
+
+@derive(Copy, Eq, Show)
+pub struct Child { pub database: u64, pub owner: u32, pub state: ChildState }
+
+priv fn child_key(name: str) -> Vec<u8> {
+    let key: Vec<u8> = [18]
+    key.push_bytes(std.bytes.of_str(name))
+    key
+}
+
+priv fn child_from(item: Item) -> Child fails { expr.Error } {
+    let database = (item.number(0)?.to_u64() << 32) | item.number(1)?.to_u64()
+    let owner = item.number(2)?
+    if database == 0 || owner == 0 { fail damaged("missing database identity or owner") }
+    let state: ChildState = match item.values[3] {
+        .Int2(1) => .Building
+        .Int2(2) => .Ready
+        .Int2(3) => .Dropping
+        _ => fail damaged("invalid database state")
+    }
+    Child { database, owner, state }
+}
+
+pub fn Reader.child(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, name: str) -> Option<Child> fails { store.Stop, expr.Error } {
+    let .Some(item) = r.item(s, mut w, v, child_key(name))? else { return .None }
+    .Some(child_from(item)?)
+}
+
+/// One directory operation per transaction. The directory helper validates
+/// the file name and commits and flushes this transaction before touching
+/// files or acknowledging a change. An old operation cannot claim a new file.
+pub fn change_child(s: store.Store, mut w: store.Worker, mut t: store.Txn, name: str, database: u64, owner: u32, before: Option<ChildState>, after: Option<ChildState>) fails { store.Stop, expr.Error } {
+    if name == "postgres" || !database_name_allowed(name) || database == 0 || database == s.pager.file.database || owner == 0 {
+        fail refused("22023", "invalid child database identity")
+    }
+    let allowed = match (before, after) {
+        (.None, .Some(.Building)) | (.Some(.Building), .Some(.Ready)) | (.Some(.Ready), .Some(.Dropping)) => true
+        (.Some(.Building), .None) | (.Some(.Dropping), .None) => true
+        _ => false
+    }
+    if !allowed { fail refused("55000", "invalid database state change") }
+    if after.is_none() { s.begin(mut t, .Urgent)? }
+    // A concurrent DROP ROLE takes this lock exclusively before checking ownership.
+    let _ = s.lock(mut t, owner, .Together)?
+    let v = store.View { at: s.snapshot(std.u64.MAX), txn: t.id }
+    defer s.let_go(v.at)
+    let r = Reader.new()
+    if owner != OWNER && r.item(s, mut w, v, role_key(owner))?.is_none() { fail refused("42704", "database owner does not exist") }
+    let current = r.child(s, mut w, v, name)?
+    if before.is_none() && current.is_some() { fail refused("42P04", "database \"$name\" already exists") }
+    if before is .Some(state) && current != .Some(Child { database, owner, state }) { fail refused("3D000", "database \"$name\" has changed") }
+    let key = child_key(name)
+    let body: Vec<u8> = []
+    let what: store.Write = if after is .Some(state) {
+        let code: i16 = match state { .Building => 1, .Ready => 2, .Dropping => 3 }
+        let fields: Vec<row.Source> = [
+            .Set(number((database >> 32).to_u32())), .Set(number((database & 0xffff_ffff).to_u32())), .Set(number(owner)), .Set(.Int2(code))
+        ]
+        if (try row.write(layout_of(.Child), fields, .None, mut body)).is_err() { fail damaged("invalid database record") }
+        if before.is_none() { .Insert { body } } else { .Update { body } }
+    } else { .Delete }
+    match s.write(mut w, mut t, TREE, key, what, .Some(v.at))? {
+        .Done => ()
+        .Exists => fail refused("42P04", "database \"$name\" already exists")
+        .Changed | .Missing => fail refused("40001", "the database directory changed concurrently")
+    }
+}
