@@ -18,6 +18,9 @@ priv const LEAST_TEMP_BLOCK: u64 = 8 << 10
 /// Every thread shares it.
 pub linear struct Temp {
     priv path: str
+    /// A named store keeps the first handle open so its file ID cannot
+    /// be reused. Only helpers take this lock, never the event loops.
+    priv named: Option<std.sync.Mutex<TempFile>>
     /// Different each time the database opens, so nothing from before can pass for new.
     priv salt: u64
     priv block: std.sync.Atomic<u64>
@@ -29,6 +32,11 @@ pub linear struct Temp {
     priv list: std.sync.Mutex<TempList>
     /// Held while the file is made shorter.
     priv gate: std.sync.Semaphore
+}
+
+priv linear struct TempFile {
+    priv fd: Option<std.os.Fd> = .None
+    priv id: Option<std.sys.FileId> = .None
 }
 
 priv struct TempList {
@@ -77,8 +85,9 @@ priv fn temp_block_for(limit: u64) -> u64 {
     size
 }
 
-pub fn Temp.new(path: str, salt: u64, shares: Shares) -> Temp {
+pub fn Temp.new(path: str, salt: u64, shares: Shares, named: bool = false) -> Temp {
     Temp {
+        named: if named { .Some(std.sync.Mutex.new<TempFile>(TempFile {})) } else { .None }
         path: temp_path(path), salt, block: std.sync.Atomic.new<u64>(temp_block_for(shares.limit)), most: std.sync.Atomic.new<u64>(TEMP_BYTES), tapes: std.sync.Atomic.new<u64>(1), blocks: std.sync.Atomic.new<u64>(0)
         list: std.sync.Mutex.new<TempList>(TempList { used: Bits.new(0), calls: Map.new<u64, TempCall>(), next: 1, pending: Map.new<u64, u64>(), given_up: Set.new<u64>(), cut: .None, is_made: false }), gate: std.sync.Semaphore.new(1)
     }
@@ -87,19 +96,63 @@ pub fn Temp.new(path: str, salt: u64, shares: Shares) -> Temp {
 /// Removes what a crash left. It does no harm if that fails, because none of it would be believed.
 pub fn clear_temp(path: str) needs { std.sys.Fs } { if (try std.sys.Fs.exists(temp_path(path))).ok() ?? false { let _ = try std.sys.Fs.remove(temp_path(path)) } }
 
+/// Only the first write can claim the name. Keep the handle even if the
+/// first stat fails, so a retry can finish checking the same file.
+priv fn TempFile.identity(mut f: TempFile, path: str, create: bool) -> std.sys.FileId needs { std.sys.Fs } fails { Error } {
+    if f.id is .Some(id) { return id }
+    if f.fd.is_none() {
+        if !create { fail .UnverifiedFile { path: path.clone() } }
+        let fd = io("create the temporary file", try std.sys.Fs.open(path, .ReadWriteCreateNew))?
+        let old = std.mem.replace(mut f.fd, .Some(move fd))
+        if move old is .Some(other) { std.sys.close_quiet(move other) }
+    }
+    let .Some(fd) = f.fd else { fail .UnverifiedFile { path: path.clone() } }
+    let id = held_id(fd, path)?
+    f.id = .Some(id)
+    id
+}
+
+/// Helpers still read and write blocks in parallel on their own handles.
+priv fn Temp.open_file(t: Temp, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    let .Some(file) = t.named else { return io("open the temporary file", try std.sys.Fs.open(t.path, how))? }
+    let id = file.with({ mut f => try f.identity(t.path, how is .ReadWriteCreate) })?
+    let mode: std.sys.OpenHow = if how is .Read { .ReadNonBlockNoFollow } else { .ReadWriteNoFollow }
+    let fd = io("open the temporary file", try std.sys.Fs.open(t.path, mode))?
+    errdefer std.sys.close_quiet(move fd)
+    let info = io("inspect the temporary file", try std.sys.Fs.stat_fd(fd))?
+    if info.file_id() != .Some(id) { fail .InUse }
+    if !(info.kind is .File) || info.nlink != 1 { fail .UnverifiedFile { path: t.path.clone() } }
+    fd
+}
+
+priv fn Temp.remove_file(t: Temp) -> bool needs { std.sys.Fs } {
+    let .Some(file) = t.named else { return (try std.sys.Fs.remove(t.path)).is_ok() }
+    file.with { mut f =>
+        let .Some(fd) = f.fd else { return false }
+        if (try check_entry(fd, t.path, true)).is_err() || (try std.sys.Fs.remove(t.path)).is_err() { return false }
+        if move f.fd.take() is .Some(held) { std.sys.close_quiet(move held) }
+        f.id = .None
+        true
+    }
+}
+
 /// Only at shutdown, after the helpers stop. Leave a failed removal for
 /// Temp.close to retry while the database is still locked.
 fn Temp.remove_if_idle(t: Temp) needs { std.sys.Fs } {
     let idle = t.list.with { mut l => l.is_made && l.used.used() == 0 && l.calls.is_empty() }
-    if idle && (try std.sys.Fs.remove(t.path)).is_ok() {
+    if idle && t.remove_file() {
         t.list.with { mut l => l.is_made = false }
     }
 }
 
 pub fn Temp.close(move t: Temp) needs { std.sys.Fs } {
-    let Temp { path, salt: _, block: _, most: _, tapes: _, blocks: _, list, gate: _ } = move t
-    let l = std.sync.Mutex.into_inner(move list)
-    if l.is_made { let _ = try std.sys.Fs.remove(path) }
+    if t.list.with({ mut l => l.is_made }) { let _ = t.remove_file() }
+    let Temp { named, list, .. } = move t
+    let _ = std.sync.Mutex.into_inner(move list)
+    if move named is .Some(file) {
+        let TempFile { fd, .. } = std.sync.Mutex.into_inner(move file)
+        if move fd is .Some(held) { std.sys.close_quiet(move held) }
+    }
 }
 
 pub fn Store.temp_block(s: Store) -> u64 { s.temp.block.load(.Relaxed) }
@@ -260,13 +313,13 @@ fn Temp.carry_out(t: Temp, size: u64, what: TempWhat, mut bytes: std.bytes.Bytes
         bytes.put_u32_le(8, bytes.len().to_u32())
         bytes.put_u32_le(12, 0)
         bytes.put_u64_le(0, block_sum(bytes, what))
-        let fd = io("open the temporary file", try std.sys.Fs.open(t.path, .ReadWriteCreate))?
+        let fd = t.open_file(.ReadWriteCreate)?
         defer std.sys.close_quiet(move fd)
         let _ = io("write to the temporary file", try std.sys.Fs.write_at(fd, at, bytes))?
         return
     }
     bytes.clear()
-    let fd = io("open the temporary file", try std.sys.Fs.open(t.path, .Read))?
+    let fd = t.open_file(.Read)?
     defer std.sys.close_quiet(move fd)
     let _ = io("read the temporary file", try std.sys.Fs.read_at(fd, at, size, mut bytes))?
     let len = if bytes.len() < TEMP_HEAD { 0 } else { std.bytes.load_u32_le(bytes, 8).to_u64() }
@@ -304,7 +357,7 @@ pub fn Store.trim_temp(s: Store) needs { std.sys.Fs } {
 }
 
 priv fn Temp.cut_file(t: Temp, len: u64) needs { std.sys.Fs } fails { Error } {
-    let fd = io("open the temporary file", try std.sys.Fs.open(t.path, .ReadWrite))?
+    let fd = t.open_file(.ReadWrite)?
     defer std.sys.close_quiet(move fd)
     io("cut the temporary file", try std.sys.Fs.truncate(fd, len))?
 }
