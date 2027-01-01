@@ -38,7 +38,7 @@ A transaction block or a multi-statement batch gets `25001`. A duplicate name ge
 
 With the default limits the server can keep `postgres` and two other databases open together, for example an app and its shadow database. It divides memory, temporary space and any explicit disk reserve evenly across those three slots. Below 96 MB of memory, or with a positive temporary budget or explicit reserve under 3 MB, the server uses two slots in total. Multiple clients can use the same database. To open another database when all slots are full, the server first closes an idle child. If it is still in use, the new connection gets `53300`. To set a password before listening on other computers, use `marrow --root ./data postgres` in the shell for `postgres` and substitute each database's name for its own logins.
 
-On `postgres` in root mode, this query lists the databases recorded as ready.
+In root mode, run this query from any database to see the databases recorded as ready. Connect to `postgres` to look up the owners of directory entries.
 
 ```sql
 SELECT oid, datname, pg_get_userbyid(datdba) AS owner, datallowconn
@@ -46,7 +46,9 @@ FROM pg_catalog.pg_database
 ORDER BY datname;
 ```
 
-A new root lists just `postgres`. Ready databases show `datallowconn = true`. The query skips unfinished changes and files created independently with `open_in`. Each child's grants stay in its own file, so `has_database_privilege` on `postgres` returns `NULL` for a registered child's name or OID. In `psql`, `\l` lists the same names and `\l+` shows `No Access` for child sizes. From a child connection, `pg_database` lists only the current database. Its OID matches the entry in `postgres` and the `datid` in `pg_stat_activity`. Dropping and recreating the same name gives it a new OID.
+A new root lists just `postgres`. Ready databases show `datallowconn = true`. The query skips unfinished changes and files created independently with `open_in`. In `psql`, `\l` lists the same names from any database. A repeatable-read transaction keeps its original list. Dropping and recreating the same name gives it a new OID. The current database's OID matches its entry in `postgres` and its `datid` in `pg_stat_activity`.
+
+Grants and roles belong to individual databases. `has_database_privilege` returns `NULL` for another database's name or OID, and `\l+` shows `No Access` for its size. Looking up role names in an app database uses that app's roles. To check who can drop a database, query `postgres`.
 
 ## What works
 
