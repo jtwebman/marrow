@@ -11,6 +11,7 @@ const LEAST_FOR_DELETES: u64 = 2
 /// Lock order: the list of blocks, then one block. A leaf may be locked before either.
 pub linear struct History {
     priv path: str
+    priv named: bool
     priv database: u64
     priv epoch: u64
     /// How long a block is. Block `n` is in file `n / per`, where `per` of them fit in a file.
@@ -64,10 +65,13 @@ priv struct OnDisk {
     priv last: bool
     /// It's on disk, and so is its name.
     priv made: bool
+    /// With no reserve a named store claims the file on first write.
+    /// A failed write can leave it claimed before its name is durable.
+    priv id: Option<std.sys.FileId> = .None
 }
 
 @derive(Copy)
-priv struct Spare { priv file: u64, priv room: u64, priv made: bool }
+priv struct Spare { priv file: u64, priv room: u64, priv made: bool, priv id: Option<std.sys.FileId> = .None }
 
 /// Some workers, and the block they add to.
 @derive(Copy)
@@ -99,6 +103,7 @@ pub fn HistoryWriter.new() -> HistoryWriter { HistoryWriter { owner: (0, 0), lan
 @derive(Copy)
 pub struct HistoryHow {
     pub epoch: u64
+    pub named: bool = false
     pub page_size: u64
     /// How many blocks fit in memory.
     pub blocks: u64
@@ -123,7 +128,7 @@ pub fn History.new(path: str, database: u64, how: HistoryHow) -> History require
         per: HISTORY_FILE / block, there: Map.new<u64, BlockInfo>(), lanes, free, ready: [], last: [], next_file: how.first_file, files: Map.new<u64, OnDisk>(), leftover: [], spares: [], holds: []
     }
     History {
-        path: path.clone(), database, epoch: how.epoch, block, reserve: how.reserve
+        path: path.clone(), named: how.named, database, epoch: how.epoch, block, reserve: how.reserve
         for_deletes: std.sync.Atomic.new<u64>(how.reserve.for_deletes(0, block)), to_keep: std.sync.Atomic.new<u64>(how.reserve.to_keep(0, block)), slots: move all, list: std.sync.Mutex.new<BlockList>(move list), gate: std.sync.Semaphore.new(1)
         safe: std.sync.Atomic.new<u64>(0), stopped: std.sync.Atomic.new<u64>(0)
     }
@@ -439,9 +444,29 @@ priv fn take_tail(mut b: Block, block: u64, mut tail: Vec<u8>) -> u64 {
     b.written
 }
 
+/// The gate covers creation, retries and cleanup. Allocating a block in
+/// memory gives us no right to write a file already at its future path.
+priv fn History.open_tail(h: History, file: u64, write: bool) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    let path = history_path(h.path, file)
+    if !h.named || !(h.reserve is .Nothing) {
+        return io(OPENING, try std.sys.Fs.open(path, if write { .ReadWriteCreate } else { .ReadWrite }))?
+    }
+    let .Some(f) = h.list.with({ mut l => l.files.lookup(file) }) else { fail .UnverifiedFile { path } }
+    if f.id.is_none() && (!write || f.made) { fail .UnverifiedFile { path } }
+    let fd = io(OPENING, try std.sys.Fs.open(path, if f.id.is_none() { .ReadWriteCreateNew } else { .ReadWriteNoFollow }))?
+    errdefer std.sys.close_quiet(move fd)
+    let id = held_id(fd, path)?
+    if f.id is .Some(expected) && id != expected { fail .InUse }
+    if f.id.is_none() {
+        h.list.with { mut l => l.files.insert(file, OnDisk { id: .Some(id), ..f }) }
+    }
+    check_identity(.Some(id), path, true)?
+    fd
+}
+
 priv fn History.write_tail(h: History, block: u64, from: u64, tail: Vec<u8>) needs { std.sys.Fs } fails { Error } {
     let at = place_in(block, from, h.block)
-    let fd = io(OPENING, try std.sys.Fs.open(history_path(h.path, at.file), .ReadWriteCreate))?
+    let fd = h.open_tail(at.file, true)?
     defer std.sys.close_quiet(move fd)
     let _ = io("write old rows", try std.sys.Fs.write_at(fd, at.offset.to_u64(), tail))?
 }
@@ -449,23 +474,25 @@ priv fn History.write_tail(h: History, block: u64, from: u64, tail: Vec<u8>) nee
 priv fn History.sync_files(h: History, written: Vec<(Due, u64)>) needs { std.sys.Fs } fails { Error } {
     let files: Set<u64> = Set.new<u64>()
     for (d, _) in written { let _ = files.insert(d.block / (HISTORY_FILE / h.block)) }
-    for file in files.items_view() { sync_history(h.path, file)? }
+    for file in files.items_view() {
+        let fd = h.open_tail(file, false)?
+        defer std.sys.close_quiet(move fd)
+        io("flush old rows", try std.sys.Fs.sync(fd, .Stable))?
+    }
     let new: Vec<u64> = []
     h.list.with { mut l => for file in files.items_view() { if l.files.lookup(file) is .Some(f) && !f.made { new.push(file) } } }
     if new.is_empty() { return }
     // Without their names on disk, a crash would lose them.
     if (try h.flush_names()) is .Err(e) {
         // None of this counts as written, so it all goes into new files the next time.
-        for file in new { io("remove old rows", try std.sys.Fs.remove(history_path(h.path, file)))? }
+        for file in new {
+            let .Some(f) = h.list.with({ mut l => l.files.lookup(file) }) else { continue }
+            h.remove_file(file, f.id)?
+            h.list.with { mut l => l.files.insert(file, OnDisk { id: .None, ..f }) }
+        }
         fail e
     }
     h.list.with { mut l => for file in new { if l.files.lookup(file) is .Some(f) { l.files.insert(file, OnDisk { made: true, ..f }) } } }
-}
-
-priv fn sync_history(path: str, file: u64) needs { std.sys.Fs } fails { Error } {
-    let fd = io(OPENING, try std.sys.Fs.open(history_path(path, file), .ReadWrite))?
-    defer std.sys.close_quiet(move fd)
-    io("flush old rows", try std.sys.Fs.sync(fd, .Stable))?
 }
 
 // ---- room on disk ----
@@ -574,7 +601,7 @@ priv fn give_up(mut l: BlockList, file: u64, f: OnDisk) -> Spare {
     l.ready = l.ready.filter { b => b / per != file }
     l.last = l.last.filter { b => b / per != file }
     let _ = l.files.remove(file)
-    Spare { file, room: f.room, made: f.made }
+    Spare { file, room: f.room, made: f.made, id: f.id }
 }
 
 /// Nobody waits for more than this many bytes at once.
@@ -648,8 +675,15 @@ priv fn add_blocks(mut l: BlockList, new: OnDisk, file: u64, first: u64, count: 
     }
 }
 
+priv fn History.remove_file(h: History, file: u64, id: Option<std.sys.FileId>) needs { std.sys.Fs } fails { Error } {
+    let path = history_path(h.path, file)
+    if id.is_some() { check_identity(id, path, true)? }
+    io("remove old rows", try std.sys.Fs.remove(path))?
+}
+
 /// Keeps a file that nobody needs for its room, or deletes it. The caller has the gate, or is alone.
 priv fn History.recycle(h: History, s: Spare) needs { std.sys.Fs } {
+    if h.named && !s.made && s.id.is_none() { return }
     let most = h.reserve.spare_blocks(h.block)
     let keeps = s.room > 0 && h.list.with { mut l =>
         let all: u64 = s.room
@@ -657,8 +691,11 @@ priv fn History.recycle(h: History, s: Spare) needs { std.sys.Fs } {
         if all <= most { l.spares.push(s) }
         all <= most
     }
-    // It may never have been made. If it was, trying is no harm.
-    if !keeps && (try std.sys.Fs.remove(history_path(h.path, s.file))).is_err() && s.made { h.list.with { mut l => l.leftover.push(s) } }
+    if keeps { return }
+    // Retry an I/O failure with the same identity. Leave a replacement alone.
+    if (try h.remove_file(s.file, s.id)) is .Err(.Io { error, .. }) && !(error.kind is .NotFound) && (s.made || s.id.is_some()) {
+        h.list.with { mut l => l.leftover.push(s) }
+    }
 }
 
 /// Call when closing, once no more blocks are handed out. A root can have

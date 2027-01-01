@@ -192,6 +192,115 @@ test "a worker that leaves doesn't close the block that others still fill" {
     }
 }
 
+priv const BARE_NAMED: Means = Means { memory: .Frames { frames: MIN_FRAMES }, reserve: .Nothing, named: true }
+
+/// One closed block, still needed for rollback and ready to spill.
+priv fn pending_history(h: History) -> (row.Past, Vec<u64>, str) fails { Error } {
+    let (w, blocks) = (HistoryWriter.new(), Vec.new<u64>())
+    let at = h.add(mut w, mut old_record(1, 1, 100), mut blocks) ?? fail .HistoryLimit
+    h.retire(mut w)
+    (at, blocks, history_path(h.path, at.file))
+}
+
+test "named history kept in memory leaves an occupied path alone" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let OpenStore { store: s, writer: _ } = create_store_with(TREE_PATH, NEW_FILE, BARE_NAMED, 1)?
+        defer s.close()
+        let (_, blocks, path) = pending_history(s.history)?
+        let saved: Vec<u8> = [7, 8, 9]
+        std.sys.Fs.write(path, saved)?
+        s.history.leave(blocks, 10, true)
+        s.history.drop_unread(Unread { at: 11, taken: 11 })
+        assert s.history.list.with { mut l => l.files.is_empty() }
+        assert std.sys.Fs.exists(path)? && std.sys.Fs.read(path)? == saved
+    }
+}
+
+test "named history refuses an occupied path on first spill" {
+    for linked in [false, true] {
+        provide { faultdisk.Disk, std.sys.SimFs } {
+            let OpenStore { store: s, writer: _ } = create_store_with(TREE_PATH, NEW_FILE, BARE_NAMED, 1)?
+            defer s.close()
+            let (at, blocks, path) = pending_history(s.history)?
+            let other = if linked { "kept" } else { path.clone() }
+            let saved: Vec<u8> = [7, 8, 9]
+            std.sys.Fs.write(other, saved)?
+            if linked { let _ = std.sim.Disk.run(.Symlink { target: other.clone(), link: path.clone() })? }
+            let spilled = try s.history.spill()
+            assert std.sys.Fs.read(other)? == saved
+            assert spilled.is_err() && is_record(s.history, at, 1, 1, 100)?
+            s.history.leave(blocks, 10, false)
+            s.history.drop_unread(Unread { at: 11, taken: 11 })
+            assert std.sys.Fs.exists(path)? && std.sys.Fs.read(other)? == saved
+        }
+    }
+}
+
+test "named history retries a first spill only on its own file" {
+    for replace in [false, true] {
+        provide { faultdisk.Disk, std.sys.SimFs } {
+            let OpenStore { store: made, writer: _ } = create_store_with(TREE_PATH, NEW_FILE, BARE_NAMED, 1)?
+            made.close()
+            let OpenStore { store: s, writer: _ } = open_store_with(TREE_PATH, Means { named: false, ..BARE_NAMED }, 2)?
+            defer s.close()
+            let (at, blocks, path) = pending_history(s.history)?
+            // Create the file but run out of space before the first record.
+            faultdisk.Control.fill(2)
+            assert (try s.history.spill()) is .Err(e) && e.is_disk_full()
+            faultdisk.Control.make_space()
+            assert std.sys.Fs.stat(path)?.len == 0
+            if replace {
+                replace_with_copy(path)?
+                assert (try s.history.spill()) is .Err(.InUse)
+                assert std.sys.Fs.stat(path)?.len == 0
+            } else {
+                assert s.history.spill()? == 1
+                assert is_record(s.history, at, 1, 1, 100)?
+                faultdisk.Control.arm(.ReadError, 1, 5)
+            }
+            s.history.leave(blocks, 10, false)
+            s.history.drop_unread(Unread { at: 11, taken: 11 })
+            faultdisk.Control.disarm()
+            assert std.sys.Fs.exists(path)?
+            s.history.drop_unread(Unread { at: 11, taken: 11 })
+            assert std.sys.Fs.exists(path)? == replace
+        }
+    }
+}
+
+test "named history survives a failed directory flush and power loss after retry" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        let tree = {
+            let OpenStore { store: s, writer: pw } = create_store_with(TREE_PATH, NEW_FILE, BARE_NAMED, 1)?
+            defer s.close()
+            let t = s.create_tree(7)?
+            let (w, x) = (Worker.new(s.page_size(), 4), Txn.new())
+            assert do_write(s, mut pw, mut w, mut x, t, 1, .Insert { body: number_body(11) })? is .Done
+            let _ = s.commit(mut w, mut x)?
+            s.flush()?
+            assert do_write(s, mut pw, mut w, mut x, t, 1, .Update { body: number_body(99) })? is .Done
+            let .Some(at) = x.last else { assert false; return }
+            s.retire(mut w)
+            let path = history_path(s.history.path, at.file)
+            // Create, write, flush the file, then flush its directory.
+            faultdisk.Control.arm(.Error, 4, 5)
+            assert (try s.history.spill()) is .Err(.Io { doing, .. }) && doing == NAMING
+            faultdisk.Control.disarm()
+            assert !std.sys.Fs.exists(path)?
+            assert s.history.spill()? == 1
+            save(s, mut pw)?
+            t
+        }
+        faultdisk.Control.power_off(3)
+        let OpenStore { store: s, writer: pw } = open_store_with(TREE_PATH, BARE_NAMED, 2)?
+        defer s.close()
+        let v = View { at: s.snapshot(std.u64.MAX), txn: 0 }
+        defer s.let_go(v.at)
+        let w = Worker.new(s.page_size(), 4)
+        assert do_read_seen(s, mut pw, mut w, v, tree, 1)? == .Some(11)
+    }
+}
+
 test "a shared history writer cannot retire another database's lane" {
     provide { std.sys.MemFs } {
         let a = History.new("a.db", 41, history_of(4, .Nothing))
