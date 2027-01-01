@@ -41,6 +41,18 @@ python scripts/dev.py pkg/catalog/system_table_tests.blood -k "readable column t
 
 For storage work, include a small test that interrupts the operation at the point being changed. Keep the full crash sweeps, platform matrix and driver suite for release checks.
 
+### Checking the page map
+
+Run the seeded storage, catalog, database and session tests with extra consistency checks. Python copies the working sources, including local edits, to a temporary directory. Only that copy checks which page owns each slot when the database opens, after a batch of page writes and at each checkpoint. It compares clean map pages with the file and checks that the checkpoint left no changed map pages.
+
+```sh
+python scripts/slot_check.py --list
+python scripts/slot_check.py --seed 101 --package store -k "values come and go beside a tree"
+python scripts/slot_check.py --seed 101
+```
+
+Omit `--package` and `-k` to cover all four packages. Repeat either option to select more tests. Every filter must match. The default seed is 1. The extra reads can change which operation encounters an injected fault, so also run the ordinary test when reproducing a failure. The temporary build allows 400 seconds per test by default. Set `BLOOD_TEST_TIMEOUT_MS` to change that limit.
+
 ## Continuous testing
 
 The worker rotates through short batches. The Blood targets `value_forms` and `row_changes` check round trips through text, binary and stored values, and reading rows and arrays after attributes change. Each gets 15 seconds of fuzzing per rotation.

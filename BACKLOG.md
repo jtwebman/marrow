@@ -11,7 +11,7 @@ Status is `todo`, `doing` (begun), `built` (on `main` and through `blood check`,
 - **In local integration** TLS 1.2 remains on `integrate/claude`. The original `with-composite` worktree retains its uncommitted work.
 
 ## What comes first
-**Development order (2026-12-30).** Finish one change at a time, including its focused tests. After the work already begun, prioritize storage invariants (S2-8g, S2-8n), multiple databases (S6-14f), memory and disk limits (S4-1p, S2-8e, S4-4), then serializable transactions (S6-12). Continue with the remaining items below.
+**Development order (2026-12-30).** Finish one change at a time, including its focused tests. After the work already begun, prioritize repeatable reads (S2-8n), multiple databases (S6-14f), memory and disk limits (S4-1p, S2-8e, S4-4), then serializable transactions (S6-12). Continue with the remaining items below.
 1. **What's begun** Finish validating S6-13e and S6-10h. Use fresh test databases for incompatible development builds. Keep Blood upgrades on a separate branch.
 2. **Types** Verify the four S6-10h driver steps during release testing.
 3. **Functions and tools:** S6-14k, S6-14g, S6-14h, S6-14i.
@@ -212,13 +212,6 @@ Along with the full checks in `docs/building.md`, run the following once a relea
 - deps: S2-8f
 - do: once a transaction's old versions are only on disk, a session asks a reader for each one (`Desk.ask` with `.Old`), and that opens the file every time. Rolling back a delete of 80,000 rows with two indexes took 60 s with the default memory and 1.6 s with 1000 MB on Windows, 3 to 5 s and 0.2 to 2 s on Linux (2026-12-29). `Near` already does this for the sweeper. A reader could keep one too, but only read more than one row if whoever asks goes backwards through the file: readers of a snapshot need single rows from anywhere. Its memory is taken from the budget. S2-8i probably has the same cause: a file that's opened anew for each block or old version. Look at both together. S2-8k is the same for queries.
 - done when: that rollback takes at most twice as long as with enough memory, and single old rows are read as fast as before.
-
-### S2-8g A store that checks itself in tests
-- status: todo
-- deps: S2-8b
-- do: a build option or a test layer that has the store compare its slots with the page map after each write, checkpoint and opening: every used slot has exactly one page, list or map page in it, unchanged map pages in memory are what's on disk, and after a checkpoint none counts as changed. Branch `slot-check` has it built in for good, which is why it's not merged; `slots_wrong` and `notes_hold` in `slots_walk_tests.blood` are its core. Whatever changes storage next runs with it from the first day.
-- done when: it's off in every release build and costs nothing there, one command runs the seeded tests of `pkg/store`, `pkg/catalog`, `pkg/marrow` and `pkg/desk` with it, and it notices when `write_some` no longer passes over map pages and the guards in `write_out` and `write_map` are gone.
-- note: found in the first runs, so nobody has to find it again. A damaged map page is right after a fault that spoils the disk (`Damage`, `LostWrite`, `MisplacedWrite`). A frame's page number and its bytes must be read under one lock, or a client thread swaps the page in between. Only index 0 exists on the top level. It must not mark pages as used, or it changes what's pushed out of memory. The tests that try every crash in turn need more than 30 seconds with it.
 
 ### S2-8i Temporary and history files are slow on Windows
 - status: todo (the first speed task for Windows)
@@ -833,6 +826,7 @@ One line each. What was done, measured and decided stands in full in this file a
 - S2-10b Tables: lining up without a deadlock
 - S2-8c Small databases that start small, and a warning before the disk is full
 - S2-8f Pages that stay nearly empty
+- S2-8g Test-only page map and slot checks after writes, at checkpoints and on open. `scripts/slot_check.py` selects all 149 seeded cases across four packages. Focused runs passed with seeds 9, 37 and 101. Seed 101 caught all three map write guards removed together.
 - S2-8j `Store.trace` that knows the transaction's own changes
 - S2-8l An update sees that a unique key is held before it changes the row
 
