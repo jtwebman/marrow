@@ -86,11 +86,22 @@ priv fn Resident.close(move d: Resident) needs { std.sys.Fs } {
     house.close(.Some(helpers.writer))
 }
 
-/// Reserve one child slot for recovery and subsequent selection.
+/// Keep space for a migration tool's app and shadow database at once.
+/// Smaller budgets still support postgres plus one child. Keep a positive
+/// reserve or temporary budget from rounding down to zero per store.
+priv fn root_stores(how: OpenHow) -> u64 {
+    let each = std.num.max(32, store.least_memory(store.DEFAULT_PAGE_SIZE))
+    if how.memory_mb / 3 < each { return 2 }
+    if how.reserve_mb is .Some(mb) && mb > 0 && mb < 3 { return 2 }
+    if how.temp_mb > 0 && how.temp_mb < 3 { return 2 }
+    3
+}
+
+/// Reserve slots for recovery and subsequent selection.
 /// Report each child failure as it happens, but fail startup if we cannot
 /// read or flush the maintenance catalog itself.
 pub fn open_maintenance(folder: str, how: OpenHow, connections: u64, mut helpers: Option<Helpers>, report: (str, expr.Error) -> ()) -> (House, Directory) needs { std.sys.Fs, std.sys.Random } fails { expr.Error } {
-    let r = Root.start(folder, how, 2, connections)?
+    let r = Root.start(folder, how, root_stores(how), connections)?
     errdefer r.close()
     let after = ""
     while r.recover_next(after)? is .Some(step) {
@@ -99,6 +110,11 @@ pub fn open_maintenance(folder: str, how: OpenHow, connections: u64, mut helpers
     }
     let Root { maintenance, directory } = move r
     let Resident { house, helpers: hands, .. } = move maintenance
+    let old = std.mem.replace(mut house.changes, .Some(std.sync.Mutex.new<Requests>(Requests.new())))
+    if move old is .Some(previous) {
+        let _ = std.sync.Mutex.into_inner(move previous)
+        assert false
+    }
     helpers = .Some(hands)
     (move house, move directory)
 }
@@ -261,6 +277,50 @@ priv fn Directory.record_child(mut r: Directory, h: House, mut writer: store.Pag
                 r.pending = .Some((name.clone(), at))
                 fail error_of(e)
             }
+        }
+    }
+}
+
+/// Check the effective role in the maintenance catalog, including SET ROLE.
+/// The directory stays exclusively borrowed through the final flush.
+fn Directory.apply_order(mut d: Directory, h: House, mut pages: store.PageWriter, order: Order) needs { std.sys.Fs, std.sys.Random } fails { expr.Error } {
+    if h.store.open_id() != d.maintenance { fail refused("3D000", "the maintenance database has changed") }
+    let name: view str = order.name
+    if !catalog.database_name_allowed(name) { fail refused("42602", "invalid or reserved database name") }
+    d.before_change(h)?
+    let role = h.directory_role(mut pages, order.role)?
+    if order.create {
+        if !(role.is_super || role.makes_databases) { fail refused("42501", "permission denied to create database") }
+        return d.create_database(h, mut pages, name, role.id)?
+    }
+    if name == "postgres" { fail refused("55006", "cannot drop the currently open database") }
+    let .Some(child) = h.read_child(mut pages, name)? else {
+        if order.if_exists { return }
+        fail refused("3D000", "database \"$name\" does not exist")
+    }
+    if !role.is_super && role.id != child.owner { fail refused("42501", "must be owner of database $name") }
+    // FORCE needs no extra work on an idle database. Marrow never kills
+    // other users to satisfy a drop. Keep the normal file and idle checks.
+    if order.force && d.names.lookup(name) is .Some(key) && d.children.get_view(key) is .Some(open) && open.users > 0 {
+        fail refused("55006", "cannot force other users to disconnect from database $name")
+    }
+    d.drop_database(h, mut pages, name, child.database, child.owner)?
+}
+
+priv fn House.directory_role(h: House, mut pages: store.PageWriter, id: u32) -> catalog.Role needs { std.sys.Fs } fails { expr.Error } {
+    let s: view store.Store = h.store
+    let w = store.Worker.new(s.page_size(), 4)
+    defer s.retire(mut w)
+    let v = store.View { at: s.snapshot(std.u64.MAX), txn: store.Txn.new().id }
+    defer s.let_go(v.at)
+    let reader = catalog.Reader.new()
+    loop {
+        try {
+            let .Some(role) = reader.role_at(s, mut w, v, h.nobody(), id)? else { fail refused("42501", "current role no longer exists") }
+            return role
+        } catch {
+            stop: store.Stop => catalog.clear(s, mut w, mut pages, stop) catch { e => fail unready(e) }
+            e: expr.Error => fail e
         }
     }
 }
