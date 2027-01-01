@@ -25,6 +25,7 @@ import group_scripts
 import sub_scripts
 import with_scripts
 import join_scripts
+import range_scripts
 import rows_scripts
 import record_scripts
 import grant_scripts
@@ -656,6 +657,7 @@ KINDS = {
     "blocks": (block_scripts, 3),
     "composite": (composite_scripts, 2),
     "whole": (whole_scripts, 2),
+    "ranges": (range_scripts, 2),
     "views": (view_scripts, 3),
     "through": (through_scripts, 3),
     "windows": (window_scripts, 3),
