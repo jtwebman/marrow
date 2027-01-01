@@ -62,12 +62,13 @@ Along with the full checks in `docs/building.md`, run the following once a relea
 - done when: `psql`, psycopg, node-postgres and Npgsql connect with `sslmode=verify-full`, also with TLS 1.2, and a client that can't is told why. 1,000 logins at once with an RSA key don't hold up others.
 
 ### S6-10h Composite types and ranges
-- status: doing (composite types on local `main`, ranges not begun)
+- status: doing (named composites and built-in ranges, user-defined ranges still to do)
 - deps: S6-10
 - do: finish validating named composites with drivers and add ranges, including `CREATE TYPE .. AS RANGE`.
 - done when: the step "composite types and ranges" of `compat/pgx`, `npgsql`, `tokio-postgres` and `sqlx` gives the same as stock, and random values do too.
 - progress (2026-12-31) Integrated the named type and dump work separately from TLS. Added nested field targets in `INSERT`, `UPDATE` and `ON CONFLICT`, including array elements. Fixed missing row OIDs in library output and a planner crash building a row from constants. Checked catalog attributes, domain checks, same-build reopening, definitions and both `COPY` formats.
 - **Recovery** The focused test in `pkg/marrow/row_type_tests.blood` interrupts a sequence of create, add attribute with an update, and cascading drop. It compares the catalog, table and transaction marker after reopening. The object counter test in `pkg/store/trees_tests.blood` checks replay across the reserved block and exhaustion.
+- **Built-in ranges (2027-01-01)** Added int4range, int8range, numrange, daterange, tsrange and tstzrange, their arrays and pg_range entries. Stored ranges carry a flags byte, a little-endian 32-bit lower length when both bounds exist, and the present bounds in stored form. Sort keys retain inclusivity and use the row's extra bytes for numeric display scales. Temporary sort records use tag 37 and the range OID. Use fresh development files. Leave format 8 unchanged pending release review.
 - **Release review** The catalog adds attribute records, links from row types to tables and a row type number on each table. Named values retain attribute positions. Composite types reserve numbers from 2^30 to 2^31 − 1 formerly available to enums and domains. Review format numbers when preparing a requested release. During development use fresh files and leave format 8 unchanged.
 - Remaining checks on new databases
   - Fuzz the binary and the text form of rows for a long time, with rows in arrays in rows: nesting has an end, and memory is counted before it is taken.
