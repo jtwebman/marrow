@@ -1,6 +1,6 @@
 # Linux build and test box: stock Postgres 19 (psql, pgbench, reference server), Clang/lld and Blood.
 FROM postgres:19
-ARG BLOOD=0.0.29
+ARG BLOOD=0.0.30
 RUN apt-get update && apt-get install -y --no-install-recommends clang lld git curl ca-certificates python3 python3-psycopg procps strace \
  && rm -rf /var/lib/apt/lists/*
 RUN cd /tmp && base=https://github.com/anomalyco/blood/releases/download/v$BLOOD \

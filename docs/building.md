@@ -2,9 +2,9 @@
 
 You need:
 
-- **[Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29)**, exactly that version. Use it to build the compiler pinned in `scripts/blood.pin`. That compiler adds the fixes Marrow still needs on top of this release.
+- **[Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30)**, exactly that version. Use it to build the compiler pinned in `scripts/blood.pin`. That compiler adds the fixes Marrow still needs on top of this release.
 - **Git**, to fetch our fixes to it. When we find a bug in Blood we fix it and tell its makers, and build with the fix until the upstream fix passes our regression test. `scripts/blood.sh` builds that Blood beside the release, which takes 2 to 15 minutes the first time.
-- **Clang 16 or newer.** On Windows also the Visual Studio C++ build tools and the Windows SDK.
+- **Clang 16 or newer.** On Linux ARM64 use Clang 18 or newer. On macOS ARM64 use Apple Clang 17 or newer, or upstream Clang 18 or newer. Windows also needs the Visual Studio C++ build tools and the Windows SDK.
 
 ```sh
 git clone https://github.com/jtwebman/marrow
@@ -15,7 +15,7 @@ blood build marrow_app.main -o marrow      # marrow.exe on Windows
 ./marrow --version
 ```
 
-Blood 0.0.29 requires `std.os.Libc` to take ownership of a raw socket descriptor. The server and its callers declare that capability in their manifests. The command line provides it when starting the listener. The embedded database has no new capability requirement.
+Blood 0.0.30 requires `std.os.Libc` to take ownership of a raw socket descriptor. The server and its callers declare that capability in their manifests. The command line provides it when starting the listener. The embedded database has no new capability requirement.
 
 - **One Linux program that runs everywhere,** as in the releases: install `musl-dev`, then add `--target x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`. It needs no libraries, so it also runs in an empty container.
 - **An older processor** without AVX2: set `BLOOD_CPU=generic` before building. We don't test that.
