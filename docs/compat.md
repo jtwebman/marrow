@@ -4,6 +4,8 @@ Small apps made with the libraries people use, run against stock Postgres 19 and
 
 ## What works
 
+**Development build, January 1, 2027.** With [a root server](server.md#starting-with-a-database-directory), EF Core 11 deleted its idle database and recreated the blog schema. `EnsureDeletedAsync()` returned true, then two calls to `EnsureCreatedAsync()` returned true and false. Prisma applied three migrations with a separate shadow database on the same server. Configure `shadowDatabaseUrl` explicitly. Automatic creation still asks the app database to create a sibling.
+
 **Development build, December 30, 2026.** The focused EF Core run matched PostgreSQL 19 on 44 of 45 steps. Both migration APIs worked, including rolling back a migration and running the same idempotent script twice. The remaining step uses `EnsureDeleted()`, which requires `DROP DATABASE`. The results below describe the earlier driver comparison.
 
 Tested on 2026-12-30 with Marrow 0.2.0 (`a49a6122`). Diesel, Prisma and sqlx were tested again later that day on `main`. A step counts when the program printed the same with both servers. Steps that read the tables, such as `prisma db pull`, print all that they read.

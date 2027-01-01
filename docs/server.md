@@ -16,9 +16,25 @@ psql -h 127.0.0.1 -d postgres
 
 Use an existing private directory that only Marrow manages. The server opens or creates `postgres.db` and its WAL there. Before accepting clients it retries unfinished creates and drops recorded in the [maintenance catalog](storage.md#the-servers-maintenance-catalog). It leaves unregistered databases alone. Serving a file directly never runs this directory recovery, even for a file called `postgres.db`.
 
-Connect to a ready database by name, for example with `psql -h 127.0.0.1 -d shop`. The server checks the login and `CONNECT` privilege in the selected database. A connection stays with that database until it closes. An unknown name gets `3D000`, even when a client defaults to the login name. Connecting never creates a database. SQL `CREATE DATABASE` and `DROP DATABASE` remain unsupported.
+Connect to a ready database by name, for example with `psql -h 127.0.0.1 -d shop`. The server checks the login and `CONNECT` privilege in the selected database. A connection stays with that database until it closes. An unknown name gets `3D000`, even when a client defaults to the login name. Connecting never creates a database.
 
-The server splits memory, temporary space and any explicit disk reserve evenly between `postgres` and one other database. Multiple clients can use that database together. To switch to another one the server first closes the idle database. If it is still in use, the new connection gets `53300`. To set a password before listening on other computers, use `marrow --root ./data postgres` in the shell for `postgres` and substitute each database's name for its own logins.
+Run each database command on its own in `postgres`. With `psql` connected as above, try this in a fresh directory.
+
+```sql
+CREATE DATABASE shop;
+\connect shop
+CREATE TABLE items (n integer);
+INSERT INTO items VALUES (22);
+SELECT current_database(), n FROM items;
+\connect postgres
+DROP DATABASE shop;
+```
+
+The effective role needs `CREATEDB` to create a database. The creator owns the directory entry and can drop it. Superusers can do both. The new database starts empty and has its own roles and grants. Use simple names such as `shop_test`. Marrow accepts lowercase ASCII letters, digits, underscores and hyphens, with restrictions for reserved filenames. Creation options such as `TEMPLATE` are unsupported. The `WITH (FORCE)` spelling used by EF Core works for idle databases. Marrow never terminates other connections for a drop.
+
+A transaction block or a multi-statement batch gets `25001`. A duplicate name gets `42P04`. Use `DROP DATABASE IF EXISTS shop` if a missing name should succeed. Close connections to the database before dropping it. A busy database gets `55006`. You cannot drop `postgres`. Serving a single file, opening a file in the library and connecting to a child all leave database administration unavailable.
+
+With the default limits the server can keep `postgres` and two other databases open together, for example an app and its shadow database. It divides memory, temporary space and any explicit disk reserve evenly across those three slots. Below 96 MB of memory, or with a positive temporary budget or explicit reserve under 3 MB, the server uses two slots in total. Multiple clients can use the same database. To open another database when all slots are full, the server first closes an idle child. If it is still in use, the new connection gets `53300`. To set a password before listening on other computers, use `marrow --root ./data postgres` in the shell for `postgres` and substitute each database's name for its own logins.
 
 On `postgres` in root mode, this query lists the databases recorded as ready.
 
