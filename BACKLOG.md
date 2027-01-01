@@ -7,7 +7,7 @@ Status is `todo`, `doing` (begun), `built` (on `main` and through `blood check`,
 - **Blood 0.0.30** The compiler and fork packages use [marrow-v0.0.30](https://github.com/jtwebman/blood/commit/f2d0631461a821e8bb73b659f08dd12f1fbb3d89). All 16 open reports still reproduce on the official release. The 12 standalone compiler examples failed as reported. The other four failed their regression tests for native array reads (#9609), recursive views (#10653), certificate loading (#13084) and server alerts (#13240). The same reports reproduce on upstream `dev` at `bc566140f` and pass with the fork. No patch removed. Direct lint on the carried Blood changes still reports 24 existing warnings. The fork's comparison with the previous pin found no new diagnostics.
 - **Development resumed.** Focused checks during development and a separate continuous tester. Data loss, corruption or wrong answers take priority. No release requested.
 - **Released** 0.0.1 and 0.2.0. The fix for 0.2.0 losing rows during certain concurrent schema changes and repeatable reads is on `main`. No further release has been requested.
-- **On local `main` since 0.2.0** Named composite types, anonymous PL/pgSQL blocks, named databases in the shell and library, TLS 1.3, `EXPLAIN`, activity views, keepalive, memory reserved before a statement starts, and unique keys held at the row.
+- **On local `main` since 0.2.0** Named composite types, anonymous PL/pgSQL blocks, named databases in the shell and library, TLS 1.3, `EXPLAIN`, activity views, keepalive, memory reserved before a statement starts, unique keys held at the row, and `IGNORE NULLS` for window functions.
 - **In local integration** TLS 1.2 remains on `integrate/claude`. The original `with-composite` worktree retains its uncommitted work.
 
 ## What comes first
@@ -767,9 +767,11 @@ Before step 5, because everything should work before we test connections and spe
 - done when: `KIND=through scripts/sql-diff.sh` has them and agrees with stock.
 
 ### S6-11b `IGNORE NULLS`, and `max` of a moving frame
-- status: todo
+- status: doing
 - deps: S6-11
-- do: 1. `IGNORE NULLS` and `RESPECT NULLS`, `0A000` until then. It's written on the local branch `changes-nulls` (2026-12-28), which waited for Blood issue 2264 (types nested more than 64 deep). `MERGE` waited for the same and is in, so look first whether it builds now. 2. `max` of a moving frame is slow if its rows come in falling order (and `min` in rising order, probably).
+- Added `IGNORE NULLS` to `lag`, `lead`, `first_value`, `last_value` and `nth_value`. `RESPECT NULLS` remains the default. Plain columns keep non-null values in a list that can spill to disk. Expressions search only the rows needed for the answer. These searches can take quadratic time over long runs of nulls.
+- PostgreSQL 19 checks (2027-01-01) matched on 914 focused statements, including 9,000 rows of text, offsets that change direction, frame exclusions and skipped expressions. The window comparison (`windows`, seed 3030, 100 random scripts) matched on 1,515 of 1,517 statements. The remaining two use the unsupported aggregate `rank`. Checked the shell, `EXPLAIN VERBOSE` and dumping and reloading a view.
+- left: `max` of a moving frame is slow if its rows come in falling order. Check `min` for rising order too.
 - done when: random windows with them give the same as stock, and the time for a moving `max` doesn't depend on the order.
 
 ## Step 5: connections, speed and go/no-go

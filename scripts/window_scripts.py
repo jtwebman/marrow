@@ -183,11 +183,14 @@ def call(r, columns, is_total):
     if not is_total or r.random() < 0.35:
         return r.choice(loose)
     far = r.choice(["", ", 1", ", 2", ", 0", ", -1", ", 7", ", id %% 3", ", null"])
-    return r.choice([
+    chosen = r.choice([
         "row_number()", "ntile(%d)" % r.choice([1, 2, 3, 5, 50]), "lag(%s%s)" % (x, far), "lead(%s%s)" % (x, far), "lag(id, %d, -id)" % r.choice([1, 2, 4]), "lead(id, id % 4, id * 100)",
         "first_value(%s)" % x, "last_value(%s)" % x, "nth_value(%s, %s)" % (x, r.choice(["1", "2", "3", "id % 3 + 1"])), "array_agg(id)", "string_agg(id::text, '-')", "sum(id::float8 / 3)", "min(%s)" % x if t not in ("xid", "bool", "uuid", "json") else "count(%s)" % x,
         "jsonb_agg(id)", "any_value(id)", "sum(%s)" % n,
     ]).replace("%%", "%")
+    if chosen.startswith(("lag(", "lead(", "first_value(", "last_value(", "nth_value(")):
+        chosen += r.choice(["", " respect nulls", " ignore nulls", " ignore nulls"])
+    return chosen
 
 
 def statement(r, columns):

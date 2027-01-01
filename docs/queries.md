@@ -239,6 +239,19 @@ That's enough for more than 100 of any one thing in each other, except queries t
 
 `OVER`, `WINDOW` and every frame there is (`ROWS`, `RANGE`, `GROUPS`, `EXCLUDE`), with `row_number`, `rank`, `dense_rank`, `percent_rank`, `cume_dist`, `ntile`, `lag`, `lead`, `first_value`, `last_value`, `nth_value` and every aggregate that takes no order of its own.
 
+Use `IGNORE NULLS` with `lag`, `lead`, `first_value`, `last_value` and `nth_value` to skip missing values. The default is `RESPECT NULLS`. For example, to carry the latest reading forward for each sensor, including when the current reading is null, use
+
+```sql
+select sensor, recorded_at,
+       last_value(reading) ignore nulls over (
+           partition by sensor order by recorded_at, id
+           rows between unbounded preceding and current row
+       ) as latest_reading
+from readings;
+```
+
+`lag` and `lead` count non-null values in the partition. An offset of zero returns the current value even if it is null. The other three functions count only values in the frame after exclusions. A plain column uses a separate list of non-null values that can spill to disk. For expressions, Marrow visits candidate rows in order and stops once it finds the answer. Repeated searches through long runs of nulls in an expression can be slow.
+
 - **A window is a step** (`pkg/run/windowing.blood` plans it, `windower.blood` runs it) over a query that sorts its rows. Windows with the same `PARTITION BY` share a step and a sort if the order of one begins with that of the other. Any other gets a step of its own, on top. If the last one leaves the rows as `ORDER BY` wants them, they aren't sorted again.
 - **Rows are read only as far as the current one needs,** and forgotten once no later one can want them (`partition.blood`, `reel.blood`). So numbering rows, running totals, `lag` and frames that move along take little memory, however long the partition is.
 - **What needs all of the partition** (`ntile`, `percent_rank`, `cume_dist`, a frame up to `UNBOUNDED FOLLOWING`) keeps it, in the temporary file if it doesn't fit.
@@ -453,7 +466,7 @@ These get `0A000`:
 - `CREATE INDEX CONCURRENTLY`, and kinds of index other than `btree`.
 - `VIRTUAL` generated columns. **Write `STORED`:** Postgres 18 and later take a column without either word as virtual, so that's refused too.
 - Random numbers, UUIDs, the clock, sequences and `current_user` in `CHECK` (all work in `DEFAULT`), reading a sequence like a table (`SELECT last_value FROM s`), and temporary and unlogged ones.
-- `IGNORE NULLS` in window functions, and `OVER` with aggregates that have an order of their own (`percentile_cont`), which Postgres refuses too.
+- `OVER` with aggregates that have an order of their own (`percentile_cont`), which Postgres refuses too.
 - `EXPLAIN` with `ANALYZE` and some other options (`docs/explain.md`). What `SET` can change is in `docs/server.md`.
 
 ## How it's tested
