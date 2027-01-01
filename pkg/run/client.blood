@@ -131,6 +131,7 @@ pub struct Client {
     naming: Option<Naming>
     prepares: Option<Kind>
     calling: Option<Calling>
+    destination: Option<Box<Destination>> = .None
     /// Names of types that a view of the session shows.
     naming_types: Vec<(u32, str)>
     /// Who's connected, for a view that shows it.
@@ -568,6 +569,7 @@ fn Client.close_work(mut c: Client, s: store.Store) {
     c.sources = catalog.Sources.new()
     c.must_check = false
     if c.paid_tables > 0 { let _ = c.pay_for_tables(s, 0) }
+    c.destination = .None
     if c.paid_args > 0 { let _ = pay(s, mut c.paid_args, 0) }
     if c.paid == 0 { return }
     // The plan stays for when the same statement comes again, but not a big one: the client may do nothing for hours.
@@ -794,7 +796,7 @@ fn Client.advance(mut c: Client, s: store.Store, mut w: store.Worker, ast: sql.A
             }
             went
         }
-        .Call => if c.calling is .Some(x) { .Some(.Executes { of: x.of.clone() }) } else { .None }
+        .Call => c.next_call(s, ast)
         .Tidy => {
             let failed = c.attempt_tidy(s, mut w, ast)?
             if failed is .Some(error) { c.refuse(error.clone()) }
@@ -919,6 +921,16 @@ priv fn Client.begin_statement(mut c: Client, s: store.Store, numbers: RowNumber
     if !c.session.is_super && guard_of(stmt) is .Shut { return c.fail_with("0A000", "not supported yet: this statement for users that aren't superusers") }
     if stmt is .CreateTable(t) && t.source.is_some() {
         if c.modes.read_only && !c.describes { return c.fail_with("25006", "cannot execute CREATE TABLE AS in a read-only transaction") }
+        if t.source is .Some(source) && ast.stmt(source.query) is .Execute { name, args } {
+            if c.describes { return c.say("") }
+            // An existing destination skips even evaluating EXECUTE's arguments.
+            if t.if_not_exists {
+                c.keep_snapshot(s)
+                return c.begin_change(s, numbers, ast)
+            }
+            c.begin_calling(ast, name, args)
+            return .None
+        }
         c.doing = .Look
         return .None
     }
@@ -1777,17 +1789,18 @@ priv fn Client.plan_within(c: Client, ast: sql.Ast, stmt: sql.Id<sql.Stmt>, usua
     let given = if c.known is .Some(known) { expr.Params.of(known).named(c.names.clone(), c.clash) } else { expr.Params.none() }
     let env = types.Env { most, ..usual.clone() }
     let tells = c.explains.is_some()
+    let how: Planning = if tells { .Explain } else if c.destination.is_some() { .Into } else { .Run }
     let .Some(said) = c.promise else {
-        let (p, needs, names) = planned_as(ast, stmt, c.target, c.sources, given, env, c.built, tells)?
+        let (p, needs, names) = planned_as(ast, stmt, c.target, c.sources, given, env, c.built, how)?
         return (p, needs, !tells, names)
     }
     env.now = said.now
-    match try planned_as(ast, stmt, c.target, c.sources, given, env, c.built, tells) {
+    match try planned_as(ast, stmt, c.target, c.sources, given, env, c.built, how) {
         .Ok((p, needs, names)) => if c.suits(p, env) { return (move p, move needs, !tells, move names) }
         .Err(e) => if e.code == "53200" { fail e }
     }
     // The tables changed so much that its parameters would have other types now.
-    let (p, needs, names) = planned_as(ast, stmt, c.target, c.sources, expr.Params.promised(c.known.clone() ?? [], said.params, said.declared, env), env, c.built, tells)?
+    let (p, needs, names) = planned_as(ast, stmt, c.target, c.sources, expr.Params.promised(c.known.clone() ?? [], said.params, said.declared, env), env, c.built, how)?
     (p, needs, false, names)
 }
 
@@ -1800,7 +1813,10 @@ priv fn Client.run_plan(mut c: Client, s: store.Store, ast: sql.Ast) fails { exp
         c.session.env.ranges = p.ranges.clone()
         c.session.env.rows = p.row_types.clone()
     }
-    if c.explains.is_none() && c.copying is .None && !(c.opens is .Some(.Declare { .. })) && c.promise is .Some(said) && c.planned is .Some(p) && !is_alike(said.outputs, p.plan.view().outputs()) { fail refused("0A000", "cached plan must not change result type") }
+    if c.explains.is_none() && c.copying is .None && !(c.opens is .Some(.Declare { .. })) && c.promise is .Some(said) && c.planned is .Some(p) {
+        let same = if c.destination.is_some() && p.plan.view() is .Query(q) { is_alike(said.outputs, q.outputs) } else { is_alike(said.outputs, p.plan.view().outputs()) }
+        if !same { fail refused("0A000", "cached plan must not change result type") }
+    }
     if c.naming is .Some(_) {
         c.doing = .Keep
         return
@@ -1849,9 +1865,10 @@ priv fn Client.attempt_paying(mut c: Client, s: store.Store, ast: sql.Ast) -> Op
     // The SELECT was bound and checked with its own snapshot. Keep it
     // until the catalog either supplies a fresh tree or skips creation.
     if p.plan.view() is .Query(q) && q.into_table is .Some(columns) {
-        let more = catalog.Change.cost(ast.stmt(c.stmt), s.page_size()) + column_room(columns)
+        let stmt = if c.destination is .Some(d) { d.view().ast.stmt(d.view().stmt) } else { ast.stmt(c.stmt) }
+        let more = catalog.Change.cost(stmt, s.page_size()) + column_room(columns)
         if !c.pay_for_tables(s, more) { return .Some(expr.out_of_memory()) }
-        let change = catalog.Change.new(ast, c.stmt, c.txn)
+        let change = if c.destination is .Some(d) { catalog.Change.new(d.view().ast, d.view().stmt, c.txn) } else { catalog.Change.new(ast, c.stmt, c.txn) }
         let .Some(own) = c.planned else { return .Some(damaged_file()) }
         let .Query(source) = own.plan.view() else { return .Some(damaged_file()) }
         change.source_columns = source.into_table.clone()
@@ -1994,7 +2011,7 @@ priv fn Client.go_on(mut c: Client, s: store.Store, mut w: store.Worker, numbers
                 c.take_args(s, mut out)
                 return .None
             }
-            c.answer = .Some(.Tag { tag: if c.copying is .Some(_) { "COPY $count" } else { match p { .Query(_) => "SELECT $count", .Insert(i) => if i.makes_table { "SELECT $count" } else { "INSERT 0 $count" }, .Edit(e) => "${if e.deletes { "DELETE" } else { "UPDATE" }} $count", .Combine(_) => "MERGE $count" } } })
+            c.answer = .Some(.Tag { tag: if c.copying is .Some(_) { "COPY $count" } else { match p { .Query(_) => "SELECT $count", .Insert(i) => if i.kind is .Insert { "INSERT 0 $count" } else { "SELECT $count" }, .Edit(e) => "${if e.deletes { "DELETE" } else { "UPDATE" }} $count", .Combine(_) => "MERGE $count" } } })
             c.doing = if c.bonds.has_work() { .Bond } else { .Finish }
         }
     }
@@ -2030,6 +2047,16 @@ priv fn Client.go_on_bonding(mut c: Client, s: store.Store, mut w: store.Worker,
 }
 
 priv fn Client.go_on_changing(mut c: Client, s: store.Store, mut w: store.Worker, numbers: RowNumbers, ast: sql.Ast) -> Option<Reply> {
+    let .Some(d) = std.mem.take(mut c.destination) else { return c.advance_change(s, mut w, numbers, ast) }
+    let inner = c.stmt
+    c.stmt = d.view().stmt
+    let reply = c.advance_change(s, mut w, numbers, d.view().ast)
+    c.stmt = inner
+    c.destination = .Some(d)
+    reply
+}
+
+priv fn Client.advance_change(mut c: Client, s: store.Store, mut w: store.Worker, numbers: RowNumbers, ast: sql.Ast) -> Option<Reply> {
     let .Ok(change) = try c.change.pop() else { return .None }
     // Building an index takes as long as it takes.
     match change.step(s, mut w, mut c.txn, ast, c.session, numbers.counters, std.u64.MAX) {
@@ -2059,7 +2086,13 @@ priv fn Client.go_on_changing(mut c: Client, s: store.Store, mut w: store.Worker
             }
             for id in change.emptied { c.fresh.push((id, c.savepoints.len())) }
             if ast.stmt(c.stmt) is .CreateTable(t) && t.source is .Some(source) {
-                if (try c.fill_created(s, ast, source, t.if_not_exists, change.take_created())) is .Err(e) { c.refuse(e) }
+                if change.needs_query && ast.stmt(source.query) is .Execute { name, args } {
+                    c.answer = .None
+                    c.begin_calling(ast, name, args)
+                } else {
+                    let deferred = t.if_not_exists && !(ast.stmt(source.query) is .Execute { .. })
+                    if (try c.fill_created(s, ast, source, deferred, change.take_created())) is .Err(e) { c.refuse(e) }
+                }
             }
         }
         .Refused { error } => c.refuse(error.clone())
@@ -2072,7 +2105,7 @@ priv fn Client.go_on_changing(mut c: Client, s: store.Store, mut w: store.Worker
 /// as the catalog change. A new table has no defaults, indexes or checks.
 priv fn Client.fill_created(mut c: Client, s: store.Store, ast: sql.Ast, source: sql.TableQuery, deferred: bool, move made: Option<catalog.Table>) fails { expr.Error } {
     let .Some(table) = move made else { return c.finish_with("CREATE TABLE AS") }
-    if !source.data { return c.finish_with("CREATE TABLE AS") }
+    if !source.data && !(ast.stmt(source.query) is .Execute { .. }) { return c.finish_with("CREATE TABLE AS") }
     let .Some(planned) = std.mem.take(mut c.planned) else { fail damaged_file() }
     let old = std.mem.replace(mut planned.plan, Box.new(Plan.Query(Query.empty())))
     let previous = old.view().weight()
@@ -2094,7 +2127,7 @@ priv fn Client.fill_created(mut c: Client, s: store.Store, ast: sql.Ast, source:
     let params = std.mem.take(mut q.params)
     let warnings = std.mem.take(mut q.warnings)
     let rows = std.mem.replace(mut q.rows, types.RowKinds {})
-    let p = Plan.Insert(Insert { makes_table: true, params, warnings, rows, target, source: q, columns, defaults: [], on_demand: [], filter: .None, reads_itself: false, conflict: .None, returned: .None })
+    let p = Plan.Insert(Insert { kind: if source.data { .Create } else { .Definition }, params, warnings, rows, target, source: q, columns, defaults: [], on_demand: [], filter: .None, reads_itself: false, conflict: .None, returned: .None })
     planned.weight = planned.weight - previous + p.weight()
     planned.room = p.room(s.page_size())
     planned.plan = Box.new(p)

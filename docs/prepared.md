@@ -8,6 +8,8 @@ EXECUTE by_id(7);
 DEALLOCATE by_id;
 ```
 
+Use [`CREATE TABLE ... AS EXECUTE`](table-as.md) to save the result of a prepared query as a new table.
+
 - **What can be prepared:** `SELECT`, `INSERT`, `UPDATE`, `DELETE` and `VALUES`, with or without a `WITH`.
 - **Types** that aren't given are worked out from how a parameter is used. If that can't be told, it's `42P18`.
 - **Composite parameters sent by a driver** stay in text or binary form until execution. Marrow uses the field definitions visible to the statement to reserve memory for decoding them. If it can't reserve enough, Execute returns `53200` before changing rows.
@@ -27,7 +29,7 @@ DEALLOCATE by_id;
 - After `VACUUM` its portal is gone, also within the pipeline. In Postgres it's still there, but can't be run again.
 - `FETCH` or `MOVE` in a portal of the protocol whose statement changes rows is `55000` until the protocol's own `Execute` has run it.
 - A parameter type that doesn't exist is told when the statement is prepared (`42704`), even if nothing uses that parameter.
-- `EXPLAIN EXECUTE` always shows `$1`, never the values (`docs/explain.md`). `CREATE TABLE .. AS EXECUTE` doesn't work yet.
+- `EXPLAIN EXECUTE` always shows `$1`, never the values (`docs/explain.md`).
 
 ## How it works
 

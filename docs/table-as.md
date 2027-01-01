@@ -22,7 +22,18 @@ CREATE TABLE stages (step, title) AS VALUES (1, 'open'), (2, 'done');
 CREATE TABLE IF NOT EXISTS next_sales AS SELECT * FROM sales WITH NO DATA;
 ```
 
-`WITH NO DATA` creates an empty table. `IF NOT EXISTS` leaves an existing table alone. In both cases the query still needs to make sense, but it doesn't run. A populated table reports `SELECT` and the row count. An empty definition or a skipped creation reports `CREATE TABLE AS`.
+`WITH NO DATA` creates an empty table. `IF NOT EXISTS` leaves an existing table alone. For a direct query the database checks the column definitions and skips evaluating the rows. A populated table reports `SELECT` and the row count. An empty definition or a skipped creation reports `CREATE TABLE AS`.
+
+A prepared `SELECT` or `VALUES` can supply the rows. Its arguments are typed just as they are for a standalone [`EXECUTE`](prepared.md). You can run the prepared statement again after the table is made.
+
+```sql
+PREPARE above(numeric) AS
+    SELECT region, amount FROM sales WHERE amount >= $1;
+CREATE TABLE large_orders AS EXECUTE above(40);
+EXECUTE above(10);
+```
+
+If the destination already exists, `IF NOT EXISTS` skips the call and its arguments. With `AS EXECUTE ... WITH NO DATA`, the command reports `SELECT 0`. The table stays empty, but a data-changing statement in the prepared query's `WITH` clause still runs. A prepared `INSERT`, `UPDATE`, `DELETE` or `MERGE` can't be the source, even with `RETURNING`.
 
 For a new permanent table you can also put `INTO` after the select list. This form needs a new name and always runs the query.
 
@@ -35,4 +46,4 @@ Put `INTO` on the first `SELECT` of a `UNION`, `INTERSECT` or `EXCEPT`. The tabl
 
 Creation and insertion form one statement. If the query fails, the new table disappears with its rows. You can roll back a successful statement too.
 
-Temporary destinations, `AS EXECUTE` and `EXPLAIN CREATE TABLE AS` aren't supported yet.
+Temporary destinations and `EXPLAIN CREATE TABLE AS` aren't supported yet.

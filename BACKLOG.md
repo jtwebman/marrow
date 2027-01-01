@@ -502,7 +502,10 @@ Before step 5, because everything should work before we test connections and spe
 - done: [`CREATE TABLE [IF NOT EXISTS] t [(names)] AS query [WITH [NO] DATA]`](docs/table-as.md) for permanent tables, including `VALUES`, `WITH` and parameters. The definition and rows share a transaction. The existing table and row formats are unchanged.
 - checked: PostgreSQL 19 and Marrow agreed on the tags, column names, types, type modifiers, collations and results of 72 generated queries. The tests cover rollback after a partial write, failed and skipped queries, permissions and crash recovery. The saved two-step `MERGE` script now uses its real source table.
 - done: `SELECT .. INTO [TABLE] t` also creates a permanent table, including a query with `WITH` or a set operation. The same 72 generated queries matched PostgreSQL 19 here too. A nested destination fails before it can create a table.
-- left: temporary tables, `AS EXECUTE` and explaining the statement.
+- done: `CREATE TABLE .. AS EXECUTE` uses a prepared `SELECT` or `VALUES`. A prepared write isn't a valid source. As in PostgreSQL 19, an existing destination with `IF NOT EXISTS` skips the arguments. A prepared statement with `WITH NO DATA` still runs any data-changing `WITH` clauses.
+- checked: 72 prepared queries matched PostgreSQL 19 on the command tags, column metadata and result rows. psycopg 3 also prepared a statement through the wire protocol that SQL `CREATE TABLE AS EXECUTE` used.
+- difference: plans are generic. For `PREPARE q(int) AS SELECT 1/$1 AS n`, `CREATE TABLE t AS EXECUTE q(0) WITH NO DATA` gives an empty table, as with PostgreSQL's `force_generic_plan`. A custom plan can fail while computing the constant (22012).
+- left: temporary tables and explaining the statement.
 - done when: random queries made into tables give the same columns, types, collations and rows as stock, also with a crash in the middle.
 
 ### S6-4c An index for text that begins with something
