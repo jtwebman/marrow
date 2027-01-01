@@ -85,7 +85,7 @@ fn SystemFacts.of(table: str) -> SystemFacts {
             f.looks.insert(number_of(v[0]), Look { len: (std.num.parse_i64(v[4]) ?? 0).to_i16(), by_value: v[5] == "true", align: first_byte(v[22]), storage: first_byte(v[23]), collation: number_of(v[28]), category: first_byte(v[7]), out: v[16].clone(), send: v[18].clone() })
         }
     }
-    if table == "pg_index" {
+    if table is "pg_index" | "pg_range" {
         for line in "${STOCK_OPCLASS}".lines() {
             let v = line.trim().split("|")
             if v.len() > 7 { f.classes.push(Class { id: number_of(v[0]), name: v[2].clone(), of: number_of(v[6]), is_default: v[7] == "true" }) }
@@ -140,6 +140,7 @@ fn SystemFacts.count(f: SystemFacts, place: u64, x: Thing) -> u64 {
         }
         .Type { of } => match table {
             "pg_type" => 2
+            "pg_range" => if of.of is .Range(_) { 1 } else { 0 }
             "pg_enum" => if of.of is .Enum(e) { e.labels.len() } else { 0 }
             "pg_class" => if of.of is .Row(_) { 1 } else { 0 }
             "pg_attribute" => if of.of is .Row(r) { r.places.to_u64() } else { 0 }
@@ -211,10 +212,11 @@ fn SystemFacts.row(f: SystemFacts, place: u64, x: Thing, i: u64, who: Session) -
         .Table { table: t, how, array } => if table == "pg_type" && i == 1 { f.type_row(t.row_number, array, t.schema_id, .Rows, true) } else { f.table_row(table, t, i, how)? }
         .Sequence { sequence } => f.sequence_row(table, sequence, i)
         .Type { of } => {
-            let what: MadeAs = if of.of is .Row(_) { .Rows } else { .Labels }
+            let what: MadeAs = if of.of is .Row(_) { .Rows } else if of.of is .Range(_) { .Range } else { .Labels }
             if table == "pg_type" { return f.type_row(of.id(), if i == 0 { of.name() } else { of.array() }, of.schema_id, what, i == 1) }
             if table == "pg_depend" { return of.dependences()[i].row() }
             match of.of {
+                .Range(r) => f.range_row(r)?
                 .Enum(e) => label_values(e, i)
                 .Row(r) => if table == "pg_class" {
                     Relation { id: r.id, name: r.name.clone(), schema: of.schema_id, kind: ROW_KIND, row_type: r.id, owner: f.owner(), columns: r.places.to_u64(), identity: 'n' }.row()
@@ -348,7 +350,10 @@ priv struct Attribute {
 priv fn SystemFacts.look_of(f: SystemFacts, of: types.Type) -> Look {
     if of is .Enum(_) { return Look { len: 4, by_value: true, align: 'i', storage: 'p', collation: 0, category: 'E', out: "enum_out", send: "enum_send" } }
     if of is .Composite(_) { return Look { len: -1, by_value: false, align: 'd', storage: 'x', collation: 0, category: 'C', out: "record_out", send: "record_send" } }
-    let align: u8 = if of.element() is .Some(.Composite(_)) { 'd' } else { 'i' }
+    let base = of.element() ?? of
+    let wide = base.range_item() is .Some(item) && f.looks.get_cloned(item.oid()) is .Some(look) && look.align == 'd'
+    let align: u8 = if wide || base is .Composite(_) { 'd' } else { 'i' }
+    if of is .Range(_) { return Look { len: -1, by_value: false, align, storage: 'x', collation: 0, category: 'R', out: "range_out", send: "range_send" } }
     f.looks.get_cloned(of.oid()) ?? Look { len: -1, by_value: false, align, storage: 'x', collation: 0, category: 'A', out: "array_out", send: "array_send" }
 }
 
@@ -492,7 +497,7 @@ fn Table.index_column_name(t: Table, x: Listed_index, k: u64) -> str fails { exp
 }
 
 priv fn SystemFacts.class_number(f: SystemFacts, of: types.Type, given: str) -> u32 {
-    let id: u32 = match of { .Varchar => types.Type.Text.oid(), .Array(_) => 2277, .Range(_) => 3831, _ => of.oid() }
+    let id: u32 = match of { .Varchar => types.Type.Text.oid(), .Cidr => types.Type.Inet.oid(), .Array(_) => 2277, .Range(_) => 3831, _ => of.oid() }
     for c in f.classes { if if given.is_empty() { c.is_default && c.of == id } else { c.name == given } { return c.id } }
     0
 }
@@ -662,23 +667,23 @@ priv fn Table.domain_needs(t: Table) -> Vec<Dependence> {
 /// What a domain is over, as the column of its shape, and its default as text.
 priv struct Under { c: Column, default: Option<str> }
 
-priv enum MadeAs { Labels, Over(Under), Rows }
+priv enum MadeAs { Labels, Over(Under), Rows, Range }
 
 priv fn SystemFacts.function(f: SystemFacts, name: str) -> types.Value { types.Value.named(.Regproc, f.functions.get_cloned(name) ?? 0, if name.is_empty() { "-" } else { name }) }
 
 /// A type that a user made, or its array.
 priv fn SystemFacts.type_row(f: SystemFacts, id: u32, name: str, schema: u32, what: MadeAs, is_array: bool) -> Vec<types.Value> {
     let under: Option<Under> = if what is .Over(u) { .Some(u.clone()) } else { .None }
-    let of: types.Type = match what { .Over(u) => u.c.of, .Labels => .Enum(id), .Rows => .Composite(id) }
+    let of: types.Type = match what { .Over(u) => u.c.of, .Labels => .Enum(id), .Rows => .Composite(id), .Range => .Range(id) }
     let look = f.look_of(if is_array { of.array() ?? of } else { of })
     let over_array = under is .Some(u) && u.c.of is .Array(_)
-    let kind = if is_array { "array" } else { match what { .Over(_) => "domain", .Labels => "enum", .Rows => "record" } }
-    let mark: u8 = if is_array { 'b' } else { match what { .Over(_) => 'd', .Labels => 'e', .Rows => 'c' } }
+    let kind = if is_array { "array" } else { match what { .Over(_) => "domain", .Labels => "enum", .Rows => "record", .Range => "range" } }
+    let mark: u8 = if is_array { 'b' } else { match what { .Over(_) => 'd', .Labels => 'e', .Rows => 'c', .Range => 'r' } }
     let row: Vec<types.Value> = [
         .Oid(if is_array { types.number_of_array(id) } else { id }), .Name(name.clone()), .Oid(schema), .Oid(f.owner()), .Int2(look.len), .Bool(look.by_value)
         .Char(mark), .Char(look.category), .Bool(false), .Bool(true), .Char(','), .Oid(if what is .Rows && !is_array { id } else { 0 })
         f.function(if is_array { "array_subscript_handler" } else { "" }), .Oid(if is_array { id } else { 0 }), .Oid(if is_array { 0 } else { types.number_of_array(id) })
-        f.function("${kind}_in"), f.function(look.out), f.function("${kind}_recv"), f.function(look.send), f.function(""), f.function(""), f.function(if is_array || over_array { "array_typanalyze" } else { "" })
+        f.function("${kind}_in"), f.function(look.out), f.function("${kind}_recv"), f.function(look.send), f.function(""), f.function(""), f.function(if is_array || over_array { "array_typanalyze" } else if what is .Range { "range_typanalyze" } else { "" })
         .Char(look.align), .Char(look.storage), .Bool(false), .Oid(0), .Int4(-1), .Int4(0), .Oid(0), .Null, .Null, if is_array { .Null } else { f.acl(0) }
     ]
     if under is .Some(u) && !is_array {
@@ -702,6 +707,17 @@ priv fn SystemFacts.row_type(f: SystemFacts, id: u32, table: u32, name: str, sch
 }
 
 /// Labels count from 1 in their order, also those that came in between later.
+/// The two constructor overloads use the range and array numbers in the function namespace.
+priv fn SystemFacts.range_row(f: SystemFacts, r: types.RangeType) -> Vec<types.Value> fails { expr.Error } {
+    let item = types.Type.Range(r.id).range_item() ?? fail damaged("range with no subtype")
+    let name = whole_name(r.schema, r.name)
+    [
+        .Oid(r.id), .Oid(item.oid()), .Oid(0), .Oid(0), .Oid(f.class_number(item, ""))
+        types.Value.named(.Regproc, r.id, name), types.Value.named(.Regproc, types.number_of_array(r.id), name)
+        f.function(""), f.function(""), f.function(""), f.function(""), f.function("")
+    ]
+}
+
 priv fn label_values(e: types.EnumType, i: u64) -> Vec<types.Value> { [.Oid(e.labels[i].id), .Oid(e.id), .Float4((i + 1).to_f64().to_f32()), .Name(e.labels[i].name.clone())] }
 
 // ---- collations ----
