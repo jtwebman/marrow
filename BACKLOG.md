@@ -4,7 +4,7 @@ What's done and what's next. How to work through it: `AGENTS.md`. Why we're doin
 Status is `todo`, `doing` (begun), `built` (on `main` and through `blood check`, not tested yet), `done` or `blocked (why)`. Task IDs start with their step in `plan.md`. Later steps are rough on purpose; split them when we get there. A finished task becomes one line under **Done**.
 
 ## Where we are (2027-01-01)
-- **Blood 0.0.30** The compiler and fork packages use [marrow-v0.0.30](https://github.com/jtwebman/blood/commit/f2d0631461a821e8bb73b659f08dd12f1fbb3d89). All 16 open reports still reproduce on the official release. The 12 standalone compiler examples failed as reported. The other four failed their regression tests for native array reads (#9609), recursive views (#10653), certificate loading (#13084) and server alerts (#13240). The same reports reproduce on upstream `dev` at `bc566140f` and pass with the fork. The 12 standalone examples still reproduce at `0feaf74d0`. No patch removed. Direct lint on the carried Blood changes still reports 24 existing warnings. The fork's comparison with the previous pin found no new diagnostics.
+- **Blood 0.0.30** The compiler and fork packages use [marrow-v0.0.30](https://github.com/jtwebman/blood/commit/f2d0631461a821e8bb73b659f08dd12f1fbb3d89). All 16 open reports still reproduce on the official release. The 12 standalone compiler examples failed as reported. The other four failed their regression tests for native array reads (#9609), recursive views (#10653), certificate loading (#13084) and server alerts (#13240). The same reports reproduce on upstream `dev` at `bc566140f` and pass with the fork. The 12 standalone examples still reproduce at `7fc2f7b62`. No patch removed. Direct lint on the carried Blood changes still reports 24 existing warnings. The fork's comparison with the previous pin found no new diagnostics.
 - **Development resumed.** Focused checks during development and a separate continuous tester. Data loss, corruption or wrong answers take priority. No release requested.
 - **Released** 0.0.1 and 0.2.0. The fix for 0.2.0 losing rows during certain concurrent schema changes and repeatable reads is on `main`. No further release has been requested.
 - **On local `main` since 0.2.0** Named composite types, built-in and custom ranges, anonymous PL/pgSQL blocks, named databases in the shell and library, TLS 1.3, `EXPLAIN`, activity views, keepalive, memory reserved before a statement starts, unique keys held at the row, and `IGNORE NULLS` for window functions.
@@ -204,7 +204,7 @@ Along with the full checks in `docs/building.md`, run the following once a relea
 ### S2-8e Warn by free disk space
 - status: todo
 - deps: S0-B
-- do: `std.sys.Fs` can't tell how much room is left on a disk (anomalyco/blood#3692). Add it in our fork, and warn once less than a settable part is free.
+- do: `std.sys.Fs` can't tell how much room is left on a disk ([anomalyco/blood#2996](https://github.com/anomalyco/blood/issues/2996), which supersedes #3692). Add it in our fork, and warn once less than a settable part is free.
 - done when: the server warns before a file can't grow, tested with a pretend disk that fills up, on Windows, Linux and the Mac.
 
 ### S2-8h A big rollback reads the disk once for each row
@@ -385,9 +385,11 @@ Along with the full checks in `docs/building.md`, run the following once a relea
 - done when: `pgbench -i` and its built-in tests run unchanged, in all three query modes.
 
 ### S4-4 Behave when things run low
-- status: todo
+- status: doing
 - deps: S4-1, S2-8b
-- do: the 80/85/90/95% steps in `plan.md`, spare admin connections and the `marrow_health` table.
+- `pg_catalog.marrow_health` samples the connected database once per statement. It reports memory and temporary space usage and limits, database size, connected sessions, the oldest transaction, pending WAL bytes and stalled or stopped writers. No on-disk change.
+- With psycopg 3, a prepared query counted one, two and one connections as a second client came and went. An idle transaction was visible until rollback. With 195 prepared statements, the view remained readable above 90% of a 32 MB budget. After `DEALLOCATE ALL`, usage returned to within 1 KB of the starting value. A scrollable cursor used 6,193,152 temporary bytes and rollback freed all of them.
+- The remaining work includes disk free space (S2-8e), damage reporting, the 80/85/90/95% actions in `plan.md` and spare admin connections.
 - done when: floods of connections, tiny memory and a full disk give the right errors, and it recovers by itself.
 
 ### S4-5 Prove ACID on the real server

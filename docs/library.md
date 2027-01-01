@@ -127,6 +127,8 @@ while c.fetch()? { for i in 0..c.rows() { use_it(c.row(i)) } }
 - **A new database takes about 1 MB,** and some of that is room set aside so that deletes and rollbacks still work on a full disk. It grows with the database. `reserve_mb` sets about how much it is. With 0 nothing is set aside, and a full disk stops all changes until there's room, but nothing committed is lost.
 - **A full disk** fails what needs more room with `53100`. A commit can fail with `08007`: it will last as soon as there's room, unless the program ends before that.
 
+Use [`marrow_health`](server.md#checking-database-health) to inspect the current database's memory and temporary space budgets, active connections and write status from SQL.
+
 ### The stack
 
 Queries run on the thread that calls, and one that nests very deep needs up to 4 MB of its stack. **Give each thread that uses the library 8 MB,** as Blood does for its own threads and for a program's main thread on Windows. On Linux and macOS the main thread has what `ulimit -s` says, usually 8 MB. Other threads on macOS get only 512 KB unless you ask for more, and there one join of 250 tables can end your program. With too little stack that happens instead of an error (`54001`). An unoptimised build needs up to 7.5 MB.

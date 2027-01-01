@@ -50,6 +50,26 @@ A new root lists just `postgres`. Ready databases show `datallowconn = true`. Th
 
 Grants and roles belong to individual databases. `has_database_privilege` returns `NULL` for another database's name or OID, and `\l+` shows `No Access` for its size. Looking up role names in an app database uses that app's roles. To check who can drop a database, query `postgres`.
 
+## Checking database health
+
+Run `SELECT * FROM pg_catalog.marrow_health` in the shell, through a Postgres driver or in the library. The view returns one row for the connected database. In directory mode the limits are that database's share of the server budgets.
+
+```sql
+SELECT datname, connections, oldest_xact_start,
+       round(100.0 * memory_used_bytes / memory_limit_bytes, 1) AS memory_pct,
+       memory_used_bytes, memory_limit_bytes,
+       temp_used_bytes, temp_limit_bytes,
+       wal_pending_bytes, wal_stuck, wal_stopped, history_stopped
+FROM marrow_health;
+```
+
+- `datname` and `datid` identify the current database. `connections` includes the connection running the query. `oldest_xact_start` includes idle transactions and can be the start of the health query itself.
+- `database_bytes` counts pages in use, as `pg_database_size(current_database())` does. It excludes the WAL and temporary files. Filesystem free space is still unavailable.
+- `memory_used_bytes` counts memory charged to the database, including its fixed allocations. `temp_used_bytes` counts temporary blocks in use. The limits use bytes. A temporary limit too large for a SQL `bigint` is `NULL`.
+- `wal_pending_bytes` estimates how much log data awaits a flush. `wal_stuck` means a flush failed. Check available disk space. `wal_stopped` and `history_stopped` indicate that the respective writer stopped after an error. Check the storage error before reopening the database.
+
+Each execution takes a fresh sample. Repeated references in one statement use the same sample. Counters can change while Marrow collects them. The view does not run a corruption check or expose individual sessions' SQL.
+
 ## What works
 
 - **Simple queries:** what `psql` sends, with any number of statements in one message. They're one transaction, as in Postgres.
