@@ -26,6 +26,7 @@ What decides the order (the user, 2026-12-27): why does anyone have a database, 
 Use `python scripts/watch.py status` to see the running batch and any failure reports. Each incident needs a replay or a small reproducer. Fix confirmed correctness failures first. See [the workflow](docs/building.md#continuous-testing).
 
 - Fixed seed 873102557. Scalar `json_populate_record` and `jsonb_populate_record` return one typed composite, including beside a set-returning function. The PostgreSQL 19 replay had no differing scripts in 235 statements.
+- The related `json_populate_recordset` and `jsonb_populate_recordset` now keep the records' fields in the SELECT list and subqueries. Tests cover a second set-returning function, inherited values, nulls and domain checks.
 - Fixed seed 667592362. `pg_get_expr` preserves whole-row and explicit `ROW` null tests in policies. The PostgreSQL 19 replay matched in 364 statements.
 
 PostgreSQL 19 comparisons on 2026-12-31 reproduced two timing differences. Both have focused tests in `apps/sql_diff` and remain visible to the worker.
