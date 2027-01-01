@@ -334,6 +334,8 @@ test "a root leaves both files intact when the dropping record cannot be flushed
         r.record_child("shop", 41, catalog.OWNER, .None, .Some(.Building))?
         r.finish_creation("shop")?
         let path = std.path.join("data", "shop.db")
+        let temp = store.temp_path("$path-41")
+        std.sys.Fs.write(temp, [7, 8, 9])?
         let before = std.sys.Fs.read(path)?
         let log = std.sys.Fs.read(store.log_path(path))?
         faultdisk.Control.arm(.Error, 1, 1)
@@ -341,6 +343,7 @@ test "a root leaves both files intact when the dropping record cannot be flushed
         faultdisk.Control.disarm()
         assert failed is .Err(e) && e.code == "58030"
         assert std.sys.Fs.read(path)? == before && std.sys.Fs.read(store.log_path(path))? == log
+        assert std.sys.Fs.read(temp)? == [7, 8, 9]
         match move (try r.select_database("shop")) {
             .Ok(lease) => { r.release(move lease); assert false }
             .Err(e) => assert e.code == "58030"
@@ -349,43 +352,63 @@ test "a root leaves both files intact when the dropping record cannot be flushed
 }
 
 test "a root resumes a drop after either unlink or directory flush fails" {
-    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live } {
-        std.sys.Fs.make_dir_all("data")?
-        store.sync_folder_of("data")?
+    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live } { interrupted_drop(false)? }
+}
+
+test "a root keeps the pair until every sidecar removal is durable" {
+    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live } { interrupted_drop(true)? }
+}
+
+priv fn interrupted_drop(with_sidecars: bool) needs { std.sys.Fs, std.sys.Random, faultdisk.Control, std.test.Asserts } fails { std.sys.IoError, store.Error, expr.Error } {
+    std.sys.Fs.make_dir_all("data")?
+    store.sync_folder_of("data")?
+    let path = std.path.join("data", "shop.db")
+    let old = store.history_path("$path-41", 1)
+    let extras: Vec<str> = if with_sidecars { [old.clone(), "$old-redo", store.temp_path("$path-41")] } else { [] }
+    {
+        let r = Root.start("data", root_options(), 2, 2)?
+        defer r.close()
+        r.record_child("shop", 41, catalog.OWNER, .None, .Some(.Building))?
+        r.finish_creation("shop")?
+        for extra in extras { std.sys.Fs.write(extra, [1, 2, 3])? }
+        store.sync_folder_of(path)?
+        r.record_child("shop", 41, catalog.OWNER, .Some(.Ready), .Some(.Dropping))?
+    }
+    faultdisk.Control.save(1)
+    let options = OpenHow { create: false, ..root_options() }
+    // A retry flushes earlier sidecar removals even with no names left.
+    // Then it removes the WAL and data file, flushing after each.
+    let first_flush = extras.len() + 1
+    for at in 1u64..=first_flush + 4 {
+        assert faultdisk.Control.restore(1)
         {
-            let r = Root.start("data", root_options(), 2, 2)?
-            defer r.close()
-            r.record_child("shop", 41, catalog.OWNER, .None, .Some(.Building))?
-            r.finish_creation("shop")?
-            r.record_child("shop", 41, catalog.OWNER, .Some(.Ready), .Some(.Dropping))?
-        }
-        faultdisk.Control.save(1)
-        let options = OpenHow { create: false, ..root_options() }
-        let path = std.path.join("data", "shop.db")
-        for at in 1u64..=4 {
-            assert faultdisk.Control.restore(1)
-            {
-                let r = Root.start("data", options, 2, 2)?
-                defer r.close()
-                faultdisk.Control.arm(.Error, at, 1)
-                let failed = try r.drop_database("shop", 41, catalog.OWNER, true)
-                faultdisk.Control.disarm()
-                assert failed is .Err(e) && e.code == "58030"
-                unavailable(mut r, "shop")
-            }
-            faultdisk.Control.power_off(at)
-            {
-                let r = Root.start("data", options, 2, 2)?
-                defer r.close()
-                r.drop_database("shop", 41, catalog.OWNER, true)?
-                assert !std.sys.Fs.exists(path)? && !std.sys.Fs.exists(store.log_path(path))?
-            }
-            faultdisk.Control.power_off(at + 4)
             let r = Root.start("data", options, 2, 2)?
             defer r.close()
+            faultdisk.Control.trace(true)
+            faultdisk.Control.arm(.Error, at, 1)
+            let failed = try r.drop_database("shop", 41, catalog.OWNER, true)
+            faultdisk.Control.disarm()
+            assert failed is .Err(e) && e.code == "58030"
+            if at <= first_flush {
+                assert std.sys.Fs.exists(path)? && std.sys.Fs.exists(store.log_path(path))?
+                if at == first_flush { assert faultdisk.Control.ops()[at - 1].what is .Flush }
+            }
             unavailable(mut r, "shop")
-            r.create_database("shop", catalog.OWNER)?
         }
+        faultdisk.Control.power_off(at)
+        {
+            let r = Root.start("data", options, 2, 2)?
+            defer r.close()
+            let .Some(step) = r.recover_next("")? else { assert false; return }
+            assert step.name == "shop" && step.state is .Dropping && step.error.is_none()
+            for extra in extras { assert !std.sys.Fs.exists(extra)? }
+            assert !std.sys.Fs.exists(path)? && !std.sys.Fs.exists(store.log_path(path))?
+        }
+        faultdisk.Control.power_off(at + 4)
+        let r = Root.start("data", options, 2, 2)?
+        defer r.close()
+        unavailable(mut r, "shop")
+        r.create_database("shop", catalog.OWNER)?
     }
 }
 

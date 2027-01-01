@@ -20,9 +20,11 @@ Only a ready row allows selection. The directory helper checks it for each conne
 
 A recovery pass can walk the catalog one name at a time. Each step resumes strictly after the previous key, releases its snapshot, then handles a building or dropping row. It returns the name with any error from that child so the next call can move past it. The helper leaves ready stores closed. A failure reading the maintenance catalog itself stops the pass.
 
-A drop first closes the idle store and locks the data file. It checks the header against the recorded name and ID and checks the WAL against the header. Only a pair of regular files with no links or extra files under that name is eligible. A store with history or temporary files needs separate recovery first.
+A drop first closes the idle store and locks the data file. It checks the header against the recorded name and ID and checks the WAL against the header. Only the pair and history, redo and temporary files named for that database ID may occupy the reserved names. Links, alternative spellings and files from another use of the name stop the drop.
 
-The directory helper keeps the lock while it commits dropping, removes the WAL, flushes the directory, removes the data file and flushes the directory again. It removes the catalog row last. A retry of a durable drop may find the pair, just the matching data file, or neither file. It refuses a lone WAL. The role remains an owner through cleanup. Each change checks the old ID, owner and state, so a stale request cannot remove a new database that reused the name. The network listener still serves a single file.
+The directory helper keeps the lock while it commits dropping. Before removing anything it rechecks the pair and the names and file identities of all sidecars. It removes the sidecars first and flushes the directory, then removes the WAL and flushes again, then removes the data file and flushes again. It removes the catalog row last.
+
+A retry of a durable drop may find the pair, just the matching data file, or neither file. It refuses a lone WAL or sidecars without the pair. Before removing a remaining WAL it repeats the directory flush even if no sidecars are visible, since a previous flush may have failed. The role remains an owner through cleanup. Each change checks the old ID, owner and state, so a stale request cannot remove a new database that reused the name. The network listener still serves a single file.
 
 ## Pages
 
