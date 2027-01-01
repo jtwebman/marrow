@@ -301,6 +301,111 @@ test "named history survives a failed directory flush and power loss after retry
     }
 }
 
+priv const RESERVED_NAMED: Means = Means { memory: .Frames { frames: MIN_FRAMES }, reserve: .Divided { stores: 2 }, named: true }
+
+test "named history reserves leave occupied paths alone" {
+    for linked in [false, true] {
+        provide { faultdisk.Disk, std.sys.SimFs } {
+            let h = History.new("app.db-99", 99, HistoryHow { named: true, ..history_of(3, .Share) })
+            defer h.free()
+            let path = history_path(h.path, 1)
+            let other = if linked { "kept" } else { path.clone() }
+            let saved: Vec<u8> = [7, 8, 9]
+            std.sys.Fs.write(other, saved)?
+            if linked { let _ = std.sim.Disk.run(.Symlink { target: other.clone(), link: path.clone() })? }
+            let made = try h.make_ready()
+            assert std.sys.Fs.read(other)? == saved
+            assert made.is_err() && !h.is_ready(.Delete)
+            h.make_ready()?
+            assert h.is_ready(.Ordinary) && h.is_ready(.Delete)
+        }
+    }
+}
+
+test "named history reserves refuse growth and spills into a replacement" {
+    for grow in [false, true] {
+        provide { faultdisk.Disk, std.sys.SimFs } {
+            let OpenStore { store: s, writer: pw } = create_store_with(TREE_PATH, NEW_FILE, RESERVED_NAMED, 1)?
+            defer s.close()
+            let (at, blocks, path) = pending_history(s.history)?
+            if !grow {
+                // A second block would be trimmed before removing the spare.
+                s.history.make_ready()?
+                assert std.sys.Fs.stat(path)?.len == 2 * s.history.block
+            }
+            replace_with_copy(path)?
+            if grow { assert (try s.history.make_ready()) is .Err(.InUse) }
+            else { assert (try s.history.spill()) is .Err(.InUse) }
+            assert is_record(s.history, at, 1, 1, 100)?
+            s.history.leave(blocks, 10, false)
+            s.history.drop_unread(Unread { at: 11, taken: 11 })
+            s.trim_history(mut pw)?
+            assert std.sys.Fs.exists(path)? && std.sys.Fs.read(path)? == std.sys.Fs.read("kept")?
+        }
+    }
+}
+
+test "named history reserves check both names before reusing a spare" {
+    for source in [false, true] {
+        provide { faultdisk.Disk, std.sys.SimFs } {
+            let OpenStore { store: s, writer: _ } = create_store_with(TREE_PATH, NEW_FILE, RESERVED_NAMED, 1)?
+            defer s.close()
+            let (_, blocks, path) = pending_history(s.history)?
+            s.history.leave(blocks, 10, false)
+            s.history.drop_unread(Unread { at: 11, taken: 11 })
+            let next = history_path(s.history.path, s.history.top_file() + 1)
+            let saved: Vec<u8> = [7, 8, 9]
+            if source { replace_with_copy(path)? } else { std.sys.Fs.write(next, saved)? }
+            let made = try s.history.make_ready()
+            assert std.sys.Fs.exists(path)? && !s.history.is_ready(.Ordinary)
+            if source {
+                assert made is .Err(.InUse) && !std.sys.Fs.exists(next)?
+            } else {
+                assert made is .Err(.UnverifiedFile { .. }) && std.sys.Fs.read(next)? == saved
+                // A failed inspection on retry must leave the same spare available.
+                faultdisk.Control.fill(0)
+                faultdisk.Control.arm(.ReadError, 1, 5)
+                assert (try s.history.make_ready()) is .Err(.Io { .. })
+                faultdisk.Control.disarm()
+                s.history.make_ready()?
+                assert s.history.is_ready(.Ordinary) && std.sys.Fs.read(next)? == saved
+            }
+        }
+    }
+}
+
+test "named history reserves survive a failed directory flush after renaming a spare" {
+    provide { faultdisk.Disk, std.sys.SimFs } {
+        {
+            let OpenStore { store: s, writer: pw } = create_store_with(TREE_PATH, NEW_FILE, RESERVED_NAMED, 1)?
+            defer s.close()
+            s.history.trim()
+            // Rename one spare and fail to flush the directory. Reuse all
+            // three on a full disk, including the one with the new name.
+            faultdisk.Control.fill(0)
+            faultdisk.Control.arm(.Error, 2, 5)
+            assert (try s.history.make_ready()) is .Err(.Io { doing, .. }) && doing == NAMING
+            faultdisk.Control.disarm()
+            s.history.drop_unread(Unread { at: 1, taken: 1 })
+            s.history.make_ready()?
+            assert s.history.is_ready(.Ordinary) && s.history.is_ready(.Delete)
+            faultdisk.Control.make_space()
+            let _ = s.create_tree(7)?
+            let (h, x) = (Hands.new(move pw), Txn.new())
+            assert h.put(s, mut x, 1, .Insert { body: row_of(1, 80) })?
+            h.commit(s, mut x)?
+            assert h.put(s, mut x, 1, .Delete)?
+            s.retire(mut h.w)
+            assert s.history.spill()? == 1
+            save(s, mut h.pw)?
+        }
+        faultdisk.Control.power_off(3)
+        let OpenStore { store: s, writer: pw } = open_store_with(TREE_PATH, RESERVED_NAMED, 2)?
+        defer s.close()
+        assert look_at_count(s, mut pw)? == 1
+    }
+}
+
 test "a shared history writer cannot retire another database's lane" {
     provide { std.sys.MemFs } {
         let a = History.new("a.db", 41, history_of(4, .Nothing))

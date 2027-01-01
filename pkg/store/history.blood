@@ -65,7 +65,7 @@ priv struct OnDisk {
     priv last: bool
     /// It's on disk, and so is its name.
     priv made: bool
-    /// With no reserve a named store claims the file on first write.
+    /// A named store claims the file at preallocation or on first write.
     /// A failed write can leave it claimed before its name is durable.
     priv id: Option<std.sys.FileId> = .None
 }
@@ -444,23 +444,38 @@ priv fn take_tail(mut b: Block, block: u64, mut tail: Vec<u8>) -> u64 {
     b.written
 }
 
+/// Only recovery can adopt an existing file, when measuring it for reuse.
+/// All later writes must find the file we created or adopted.
+priv fn History.open_file(h: History, file: u64, how: std.sys.OpenHow, mut id: Option<std.sys.FileId>) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    let path = history_path(h.path, file)
+    if !h.named { return io(OPENING, try std.sys.Fs.open(path, how))? }
+    let mode: std.sys.OpenHow = if how is .Read { .ReadNonBlockNoFollow }
+        else if id.is_some() { .ReadWriteNoFollow }
+        else if how is .ReadWriteCreate { .ReadWriteCreateNew }
+        else { fail .UnverifiedFile { path } }
+    let fd = io(OPENING, try std.sys.Fs.open(path, mode))?
+    errdefer std.sys.close_quiet(move fd)
+    let held = held_id(fd, path)?
+    if id is .Some(expected) && held != expected { fail .InUse }
+    check_identity(.Some(held), path, true)?
+    id = .Some(held)
+    fd
+}
+
 /// The gate covers creation, retries and cleanup. Allocating a block in
 /// memory gives us no right to write a file already at its future path.
 priv fn History.open_tail(h: History, file: u64, write: bool) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
-    let path = history_path(h.path, file)
-    if !h.named || !(h.reserve is .Nothing) {
-        return io(OPENING, try std.sys.Fs.open(path, if write { .ReadWriteCreate } else { .ReadWrite }))?
+    let id: Option<std.sys.FileId> = .None
+    let create = write
+    if h.named {
+        let .Some(f) = h.list.with({ mut l => l.files.lookup(file) }) else { fail .UnverifiedFile { path: history_path(h.path, file) } }
+        id = f.id
+        create = write && !f.made && id.is_none()
     }
-    let .Some(f) = h.list.with({ mut l => l.files.lookup(file) }) else { fail .UnverifiedFile { path } }
-    if f.id.is_none() && (!write || f.made) { fail .UnverifiedFile { path } }
-    let fd = io(OPENING, try std.sys.Fs.open(path, if f.id.is_none() { .ReadWriteCreateNew } else { .ReadWriteNoFollow }))?
-    errdefer std.sys.close_quiet(move fd)
-    let id = held_id(fd, path)?
-    if f.id is .Some(expected) && id != expected { fail .InUse }
-    if f.id.is_none() {
-        h.list.with { mut l => l.files.insert(file, OnDisk { id: .Some(id), ..f }) }
+    let fd = h.open_file(file, if create { .ReadWriteCreate } else { .ReadWrite }, mut id)?
+    if h.named && create {
+        h.list.with { mut l => if l.files.lookup(file) is .Some(f) { l.files.insert(file, OnDisk { id, ..f }) } }
     }
-    check_identity(.Some(id), path, true)?
     fd
 }
 
@@ -570,29 +585,46 @@ priv fn History.flush_names(h: History) needs { std.sys.Fs } fails { Error } {
 /// Makes one or more blocks, up to `count` if the disk has the room.
 priv fn History.make_blocks(h: History, for_last: bool, count: u64) needs { std.sys.Fs } fails { Error } {
     if h.list.with({ mut l => take_spare(mut l, count) }) is .Some((file, s)) {
-        if (try std.sys.Fs.rename(history_path(h.path, s.file), history_path(h.path, file))) is .Err(_) {
+        let from = history_path(h.path, s.file)
+        let to = history_path(h.path, file)
+        if h.named {
+            if (try check_identity(s.id, from, true)) is .Err(e) {
+                // A transient inspection failure must not strand the only
+                // room for a delete on a full disk.
+                if e is .Io { error, .. } && !(error.kind is .NotFound) { h.list.with { mut l => l.spares.push(s) } }
+                fail e
+            }
+            // The database lock serializes renames. A number we haven't
+            // used yet can still have an unrelated file at its path.
+            errdefer h.list.with { mut l => l.spares.push(s) }
+            if io(OPENING, try std.sys.Fs.exists(to))? { fail .UnverifiedFile { path: to } }
+        }
+        if (try std.sys.Fs.rename(from, to)) is .Err(_) {
             h.list.with { mut l => l.leftover.push(s) }
             return
         }
-        // A crash must not leave the old name, or undoing would need room for the new one.
-        if (try h.flush_names()) is .Err(e) {
-            h.list.with { mut l => l.leftover.push(Spare { file, ..s }) }
-            fail e
-        }
-        h.list.with { mut l => add_blocks(mut l, OnDisk { room: 0, used: 0, ready: 0, last: for_last, made: true }, file, 0, s.room) }
+        h.ready_blocks(Spare { file, ..s }, 0, for_last)?
         return
     }
-    let (file, first) = h.list.with({ mut l => where_to_grow(mut l, for_last) }) ?? fail .HistoryLimit
-    let (made, why) = fill_blocks(history_path(h.path, file), h.block, first, std.num.min(count, HISTORY_FILE / h.block - first))
+    let (file, first, id) = h.list.with({ mut l => where_to_grow(mut l, for_last) }) ?? fail .HistoryLimit
+    let (made, why) = h.fill_blocks(file, mut id, first, std.num.min(count, HISTORY_FILE / h.block - first))
     if made == 0 && why is .Some(e) {
-        if e.is_disk_full() && first == 0 { let _ = try std.sys.Fs.remove(history_path(h.path, file)) }
+        if e.is_disk_full() && first == 0 { let _ = try h.remove_file(file, id) }
         h.failed(e)?
     }
-    if first == 0 && (try h.flush_names()) is .Err(e) {
-        h.list.with { mut l => l.leftover.push(Spare { file, room: made, made: true }) }
-        fail e
+    h.ready_blocks(Spare { file, room: made, made: true, id }, first, for_last)?
+}
+
+/// A crash must not leave a spare under its old name, or undoing would
+/// need room for the new one. Only publish blocks after the flush.
+priv fn History.ready_blocks(h: History, s: Spare, first: u64, for_last: bool) needs { std.sys.Fs } fails { Error } {
+    if first == 0 {
+        errdefer h.list.with { mut l => l.leftover.push(s) }
+        h.flush_names()?
+        if h.named { check_identity(s.id, history_path(h.path, s.file), true)? }
     }
-    h.list.with { mut l => add_blocks(mut l, OnDisk { room: 0, used: 0, ready: 0, last: for_last, made: true }, file, first, made) }
+    let new = OnDisk { room: 0, used: 0, ready: 0, last: for_last, made: true, id: s.id }
+    h.list.with { mut l => add_blocks(mut l, new, s.file, first, s.room) }
 }
 
 /// None of its blocks is handed out any more.
@@ -608,10 +640,11 @@ priv fn give_up(mut l: BlockList, file: u64, f: OnDisk) -> Spare {
 priv const FILL_STEP: u64 = 1 << 20
 
 /// Fills blocks from `first` on with zeros and flushes them. Says how many, and if that's fewer than `count`, why.
-priv fn fill_blocks(path: str, size: u64, first: u64, count: u64) -> (u64, Option<Error>) needs { std.sys.Fs } {
+priv fn History.fill_blocks(h: History, file: u64, mut id: Option<std.sys.FileId>, first: u64, count: u64) -> (u64, Option<Error>) needs { std.sys.Fs } {
+    let size = h.block
     let done: u64 = 0
     let got: Result<(), Error> = try {
-        let fd = io(OPENING, try std.sys.Fs.open(path, .ReadWriteCreate))?
+        let fd = h.open_file(file, if first == 0 || !h.named { .ReadWriteCreate } else { .ReadWrite }, mut id)?
         defer std.sys.close_quiet(move fd)
         let step = std.num.min(count, std.num.max(FILL_STEP / size, 1))
         let zeros: Vec<u8> = Vec.zeroed_u8(step * size)
@@ -656,13 +689,13 @@ priv fn take_spare(mut l: BlockList, count: u64) -> Option<(u64, Spare)> {
 
 /// The newest file gets longer, unless most of what it has isn't needed any more: then a new one lets it go sooner. What's
 /// for deletes gets a file of its own, so that nothing else keeps it.
-priv fn where_to_grow(mut l: BlockList, for_last: bool) -> Option<(u64, u64)> {
+priv fn where_to_grow(mut l: BlockList, for_last: bool) -> Option<(u64, u64, Option<std.sys.FileId>)> {
     let newest: u64 = 0
     for file in l.files.keys_view() { newest = std.num.max(newest, file) }
     if !for_last && l.files.lookup(newest) is .Some(f) && f.room < l.per && 2 * (f.used + f.ready) > f.room && !f.last {
-        return .Some((newest, f.room))
+        return .Some((newest, f.room, f.id))
     }
-    .Some((next_number(mut l) ?? return .None, 0))
+    .Some((next_number(mut l) ?? return .None, 0, .None))
 }
 
 /// The file has room for `count` more blocks. If it's new, it's as `new` says.
@@ -677,13 +710,13 @@ priv fn add_blocks(mut l: BlockList, new: OnDisk, file: u64, first: u64, count: 
 
 priv fn History.remove_file(h: History, file: u64, id: Option<std.sys.FileId>) needs { std.sys.Fs } fails { Error } {
     let path = history_path(h.path, file)
-    if id.is_some() { check_identity(id, path, true)? }
+    if h.named { check_identity(id, path, true)? }
     io("remove old rows", try std.sys.Fs.remove(path))?
 }
 
 /// Keeps a file that nobody needs for its room, or deletes it. The caller has the gate, or is alone.
 priv fn History.recycle(h: History, s: Spare) needs { std.sys.Fs } {
-    if h.named && !s.made && s.id.is_none() { return }
+    if h.named && s.id.is_none() { return }
     let most = h.reserve.spare_blocks(h.block)
     let keeps = s.room > 0 && h.list.with { mut l =>
         let all: u64 = s.room
@@ -754,30 +787,32 @@ priv fn History.keep_some(h: History, s: Spare, keep: u64) needs { std.sys.Fs } 
     }
     let room = std.num.min(s.room, keep.saturating_sub(kept))
     // If that doesn't work, it only stays longer than it has to.
-    if room > 0 && room < s.room { let _ = try cut_history(history_path(h.path, s.file), room * h.block) }
+    if room > 0 && room < s.room { let _ = try h.cut_history(s, room * h.block) }
     h.recycle(Spare { room, ..s })
 }
 
-priv fn cut_history(path: str, len: u64) needs { std.sys.Fs } fails { Error } {
-    let fd = io(OPENING, try std.sys.Fs.open(path, .ReadWrite))?
+priv fn History.cut_history(h: History, s: Spare, len: u64) needs { std.sys.Fs } fails { Error } {
+    let id = s.id
+    let fd = h.open_file(s.file, .ReadWrite, mut id)?
     defer std.sys.close_quiet(move fd)
     io("make old rows shorter", try std.sys.Fs.truncate(fd, len))?
 }
 
 /// Takes over a file from before the database was opened, once nothing needs it.
 pub fn History.take_over(h: History, file: u64) needs { std.sys.Fs } fails { Error } {
+    let id: Option<std.sys.FileId> = .None
     let size = {
-        let fd = io(OPENING, try std.sys.Fs.open(history_path(h.path, file), .Read))?
+        let fd = h.open_file(file, .Read, mut id)?
         defer std.sys.close_quiet(move fd)
         io("measure old rows", try std.sys.Fs.size(fd))?
     }
     let room = if h.reserve is .Nothing { 0 } else { std.num.min(size, HISTORY_FILE) / h.block }
     // Its end may be a block that a power cut left without room on disk, so that one is made again.
-    if room > 0 && fill_blocks(history_path(h.path, file), h.block, room - 1, 1).1 is .Some(e) {
+    if room > 0 && h.fill_blocks(file, mut id, room - 1, 1).1 is .Some(e) {
         if !e.is_disk_full() { h.failed(e)? }
         room -= 1
     }
-    h.keep_some(Spare { file, room, made: true }, h.to_keep.load(.Relaxed))
+    h.keep_some(Spare { file, room, made: true, id }, h.to_keep.load(.Relaxed))
 }
 
 /// The files that are only there for their room.
