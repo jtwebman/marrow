@@ -14,11 +14,11 @@ NOTICE = """// What Postgres's system tables are like, and what's in them in eve
 
 TYPES = [x for x in OURS if x not in ("_pg_node_tree", "unknown")]
 # Types that no column can have, but that stand in the rows of functions.
-PSEUDO = ["unknown", "cstring", "_cstring", "internal", "record", "void", "trigger", "any", "anyarray", "anyenum", "index_am_handler", "table_am_handler"]
+PSEUDO = ["unknown", "cstring", "_cstring", "internal", "record", "void", "trigger", "any", "anyarray", "anyenum", "anyrange", "anyelement", "index_am_handler", "table_am_handler"]
 
 # Tables whose rows we make from the database, or that are empty as long as we don't have what they list.
 OWN = """pg_class pg_attribute pg_namespace pg_index pg_constraint pg_attrdef pg_sequence pg_depend pg_database pg_authid
-    pg_auth_members pg_collation pg_description pg_shdescription pg_enum pg_range pg_inherits pg_trigger pg_rewrite pg_policy
+    pg_auth_members pg_collation pg_description pg_shdescription pg_enum pg_inherits pg_trigger pg_rewrite pg_policy
     pg_foreign_table pg_foreign_server pg_foreign_data_wrapper pg_user_mapping pg_partitioned_table
     pg_statistic_ext pg_publication pg_publication_rel pg_publication_namespace pg_subscription pg_event_trigger
     pg_seclabel pg_shseclabel pg_default_acl pg_init_privs pg_db_role_setting""".split()
@@ -32,14 +32,16 @@ FIXED = {
     "pg_proc": f"""oid in (select unnest(array[typinput, typoutput, typreceive, typsend, typmodin, typmodout, typanalyze, typsubscript]::oid[]) from pg_type
         where typname::text = any (array{TYPES + PSEUDO}) and typnamespace = 11 union all select amhandler from pg_am union all
         select unnest(array[lanplcallfoid, laninline, lanvalidator]) from pg_language union all
+        select unnest(array[rngconstruct2, rngconstruct3, rngmltconstruct0, rngmltconstruct1, rngmltconstruct2, rngcanonical, rngsubdiff]::oid[]) from pg_range union all
         select castfunc from pg_cast where {CASTS} union all
         select oid from pg_proc where proname in ('enum_in', 'enum_out', 'enum_recv', 'enum_send', 'domain_in', 'domain_recv'))""",
+    "pg_range": "true",
     "pg_cast": CASTS,
     "pg_am": "amname in ('heap', 'btree')",
     "pg_language": "true",
     "pg_extension": "true",
     "pg_tablespace": "true",
-    "pg_opclass": f"""opcmethod = 403 and opcintype in (select oid from pg_type where typname::text = any (array{TYPES}) or typname = 'anyarray')""",
+    "pg_opclass": f"""opcmethod = 403 and opcintype in (select oid from pg_type where typname::text = any (array{TYPES}) or typname in ('anyarray', 'anyrange'))""",
 }
 # What takes the place of types we don't have, in columns that are null.
 STAND_INS = {"_aclitem": "_text", "anyarray": "text", "pg_lsn": "text"}
@@ -70,8 +72,12 @@ def main():
                 shown.append(f"{column} {of}{'!' if not_null else '~' if by_language else ''}")
             rows = []
             if name in FIXED:
-                values = ", ".join('null::text' if of == "_aclitem" else f'"{column}"::text' for column, of, _, _ in columns)
-                for row in ask(f"select {values} from {name} where {FIXED[name]} order by oid"):
+                # Two constructors share each range name. Keep the actual function number with the displayed name.
+                values = ", ".join('null::text' if of == "_aclitem" else
+                                   f"{column}::oid::text || ':' || {column}::text" if name == "pg_range" and of == "regproc" else
+                                   f'"{column}"::text' for column, of, _, _ in columns)
+                key = "rngtypid" if name == "pg_range" else "oid"
+                for row in ask(f"select {values} from {name} where {FIXED[name]} order by {key}"):
                     assert not any(v is not None and (set("|\n") & set(v) or v == "~") for v in row), row
                     rows.append("|".join("~" if v is None else v for v in row))
             tables.append((name, oid, ", ".join(shown), rows))
