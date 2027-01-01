@@ -634,6 +634,8 @@ Before step 5, because everything should work before we test connections and spe
 - Catalog readers and cached table definitions now check the file ID and WAL epoch. Tests cover opposite `LOGIN` settings at identical snapshots, matching table numbers and stamps in different files, and system table collations.
 - Each open database counts server connections by login role. Admission checks the file ID and WAL epoch and returns the role slot if listing the session fails. Tests cover equal role numbers in postgres and a child, reopening and low memory.
 - Root logins check the database name, file ID and WAL epoch before looking up roles, resuming a catalog read or admitting the connection. Tests cover a mismatched name, another store, reopening and cleanup of a pending login on its original desk.
+- Directory lookups keep the requested name and the maintenance file ID and WAL epoch across waits. Tests cover two roots with the same connection number, reopening and late wakes after cancellation or successful selection.
+- For the Blood fork, `e217e7e607ae` rejects `Shared.new<House>` for handing an open child to the loops. Even `linear struct One { value: u64 }` fails the `Shareable` bound.
 - EF Core matches PostgreSQL on 44 of 45 steps. The remaining step calls `EnsureDeleted()` and stops at `DROP DATABASE` with `0A000`.
 - Next, route child logins through the directory helper off the event loops and authenticate against the selected store. Bound directory scans and account for the disk space retained by idle stores. SQL database commands and a root-wide `pg_database` are still pending.
 - done when: cross-database isolation and recovery tests pass, and Prisma, EF Core, Django and Rails can create and remove test databases on one server.

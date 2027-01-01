@@ -9,7 +9,7 @@ linear struct Root {
 /// Keep the open children and their limits when the listener takes postgres.
 /// Serialize opens and closes here, off the event loops.
 pub linear struct Directory {
-    priv maintenance: u64
+    priv maintenance: (u64, u64)
     priv folder: str
     priv how: OpenHow
     priv limit: u64
@@ -30,8 +30,27 @@ linear struct Resident {
 /// Held from selection through the last work left by that connection.
 /// Only the maintenance database can be selected without a child slot.
 pub linear struct Lease {
-    priv maintenance: u64
+    priv maintenance: (u64, u64)
     priv child: Option<std.SlotMap.Key<Resident>>
+}
+
+/// A login asks for one name at one maintenance desk. A completed or
+/// cancelled request has no name left for a late wake to select again.
+pub struct Selection {
+    priv maintenance: (u64, u64)
+    priv name: Option<str>
+    priv errand: desk.Errand
+}
+
+pub fn House.selection(h: House, who: desk.Who, name: str) -> Selection fails { expr.Error } {
+    if !catalog.database_name_allowed(name) { fail refused("42602", "invalid or reserved database name") }
+    Selection { maintenance: h.store.open_id(), name: .Some(name.clone()), errand: desk.Errand.new(who) }
+}
+
+pub fn Selection.cancel(mut request: Selection, h: House) fails { expr.Error } {
+    if request.maintenance != h.store.open_id() { fail refused("3D000", "the maintenance database has changed") }
+    request.errand.cancel(h.desk)
+    request.name = .None
 }
 
 priv fn resident(path: str, name: str, how: OpenHow, expected: Option<u64>, stores: u64) -> Resident needs { std.sys.Fs, std.sys.Random } fails { expr.Error } {
@@ -106,7 +125,7 @@ fn Root.start(folder: str, how: OpenHow, stores: u64, connections: u64) -> Root 
     // The slots, the name index and their growth are paid by postgres.
     if !main.house.store.take_shared(directory_room(stores - 1)) { fail expr.out_of_memory() }
     let directory = Directory {
-        folder: folder.clone(), maintenance: main.house.store.pager.file.database, limit: stores - 1, connections
+        folder: folder.clone(), maintenance: main.house.store.open_id(), limit: stores - 1, connections
         how: OpenHow { create: false, ..each }
         names: Map.new<str, std.SlotMap.Key<Resident>>(), children: std.SlotMap.new<Resident>()
     }
@@ -127,26 +146,31 @@ fn Root.select_database(mut r: Root, name: str) -> Lease needs { std.sys.Fs, std
 }
 
 /// One turn of the directory helper, off the event loops. On None, retry
-/// with the same name and errand when rung, or cancel the errand at the
-/// maintenance desk if the connection leaves. The wait holds no snapshot
-/// or connection slot.
-pub fn Directory.select_database<B: ?Discard + desk.Bell>(mut r: Directory, h: House, b: B, mut w: store.Worker, mut request: desk.Errand, name: str) -> Option<Lease> needs { std.sys.Fs, std.sys.Random } fails { expr.Error } {
-    if h.store.pager.file.database != r.maintenance { fail refused("3D000", "the maintenance database has changed") }
+/// the request when rung, or cancel it if the connection leaves. The
+/// wait holds no snapshot or connection slot.
+pub fn Directory.select_database<B: ?Discard + desk.Bell>(mut r: Directory, h: House, b: B, mut w: store.Worker, mut request: Selection) -> Option<Lease> needs { std.sys.Fs, std.sys.Random } fails { expr.Error } {
+    // Connection numbers can coincide. Check before collecting an answer.
+    if h.store.open_id() != r.maintenance || request.maintenance != r.maintenance {
+        fail refused("3D000", "the maintenance database has changed")
+    }
+    let .Some(name) = std.mem.take(mut request.name) else { fail refused("XX000", "database selection has already ended") }
     loop {
-        match request.resume(h.desk, h.store, mut w, .None) {
-            .Wait => return .None
+        match request.errand.resume(h.desk, h.store, mut w, .None) {
+            .Wait => break
             .Not { why } => fail trouble(why)
             .Go => ()
         }
         try { return .Some(r.try_select(h, mut w, name)?) } catch {
             e: expr.Error => fail e
-            stop: store.Stop => match request.stopped(h.desk, h.store, b, mut w, mut store.Txn.new(), stop) {
-                .Wait => return .None
+            stop: store.Stop => match request.errand.stopped(h.desk, h.store, b, mut w, mut store.Txn.new(), stop) {
+                .Wait => break
                 .Not { why } => fail trouble(why)
                 .Go => ()
             }
         }
     }
+    request.name = .Some(name)
+    .None
 }
 
 /// Always check committed state, even for an open child or after a wait.
@@ -156,7 +180,7 @@ priv fn Directory.try_select(mut r: Directory, h: House, mut w: store.Worker, na
     if r.pending is .Some((changed, at)) && changed == name && h.store.wal.log.flushed() <= at {
         fail refused("58030", "the database directory change has not been flushed")
     }
-    let expected = if name == "postgres" { r.maintenance } else {
+    let expected = if name == "postgres" { r.maintenance.0 } else {
         let .Some(child) = h.child(mut w, name)? else { fail refused("3D000", "database \"$name\" does not exist") }
         if !(child.state is .Ready) { fail refused("3D000", "database \"$name\" is not available") }
         child.database
@@ -354,7 +378,7 @@ fn Directory.acquire(mut r: Directory, name: str, expected: u64) -> Lease needs 
     let maintenance = r.maintenance
     let child: Option<std.SlotMap.Key<Resident>> = .None
     if name == "postgres" {
-        if expected != maintenance { fail refused("3D000", "the maintenance database has changed") }
+        if expected != maintenance.0 { fail refused("3D000", "the maintenance database has changed") }
     } else if r.names.lookup(name) is .Some(key) {
         if !(r.children.get_view(key) is .Some(d) && d.house.store.pager.file.database == expected) {
             fail refused("3D000", "the selected database has changed")
@@ -376,7 +400,7 @@ fn Directory.acquire(mut r: Directory, name: str, expected: u64) -> Lease needs 
 }
 
 fn Root.database(r: Root, lease: Lease) -> Option<view Resident> from { r } {
-    assert lease.maintenance == r.maintenance.house.store.pager.file.database
+    assert lease.maintenance == r.maintenance.house.store.open_id()
     let .Some(key) = lease.child else { return .Some(r.maintenance) }
     r.directory.children.get_view(key)
 }
@@ -445,7 +469,7 @@ priv fn Directory.make_space(mut r: Directory) -> bool needs { std.sys.Fs } {
 /// Close children and return their directory budget before unlocking postgres.
 pub fn Directory.close(move r: Directory, h: House) needs { std.sys.Fs } {
     let Directory { maintenance, children, taken, limit, .. } = move r
-    assert maintenance == h.store.pager.file.database && taken == 0
+    assert maintenance == h.store.open_id() && taken == 0
     std.Vec.drain_with(children.into_values()) { move d => d.close() }
     h.store.give_shared(directory_room(limit))
 }

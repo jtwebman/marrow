@@ -374,12 +374,79 @@ test "a root login waiting for the catalog keeps its request on the selected des
     }
 }
 
-priv fn wait_for_shop(mut r: Root, b: Rings, mut w: store.Worker, mut request: desk.Errand) needs { std.sys.Fs, std.sys.Random, std.test.Asserts } fails { expr.Error } {
+priv fn wait_for_shop(mut r: Root, b: Rings, mut w: store.Worker, mut request: Selection) needs { std.sys.Fs, std.sys.Random, std.test.Asserts } fails { expr.Error } {
     let h: view House = r.maintenance.house
-    let got = r.directory.select_database(h, b, mut w, mut request, "shop")?
+    let got = r.directory.select_database(h, b, mut w, mut request)?
     if move got is .Some(lease) { r.release(move lease); assert false }
     assert h.store.snapshots.oldest(std.u64.MAX) == std.u64.MAX
     assert r.directory.taken == 0 && r.directory.names.is_empty()
+}
+
+priv fn refused_selection(mut r: Root, b: Rings, mut w: store.Worker, mut request: Selection, code: str) needs { std.sys.Fs, std.sys.Random, std.test.Asserts } {
+    match move (try r.directory.select_database(r.maintenance.house, b, mut w, mut request)) {
+        .Ok(.Some(lease)) => { r.release(move lease); assert false }
+        .Ok(.None) => assert false
+        .Err(e) => std.test.assert_eq("database lookup", e.code, code)
+    }
+}
+
+test "a directory selection cannot collect or cancel the same connection number in another root" {
+    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("one")?
+        std.sys.Fs.make_dir_all("two")?
+        let a = Root.start("one", root_options(), 2, 1)?
+        defer a.close()
+        let b = Root.start("two", root_options(), 2, 1)?
+        defer b.close()
+        cool_catalog(mut a)?
+        cool_catalog(mut b)?
+        let bell = Rings { rung: std.sync.Mutex.new<Vec<u64>>([]) }
+        defer { let _ = std.sync.Mutex.into_inner(move bell.rung) }
+        let who = desk.Who { at: 0, id: 7 }
+        let first = a.maintenance.house.selection(who, "shop")?
+        let second = b.maintenance.house.selection(who, "shop")?
+        let wa = store.Worker.new(a.maintenance.house.store.page_size(), 4)
+        defer a.maintenance.house.store.retire(mut wa)
+        let wb = store.Worker.new(b.maintenance.house.store.page_size(), 4)
+        defer b.maintenance.house.store.retire(mut wb)
+        wait_for_shop(mut a, bell, mut wa, mut first)?
+        wait_for_shop(mut b, bell, mut wb, mut second)?
+        // Only the second desk has an answer. It must keep the read failure.
+        faultdisk.Control.arm(.ReadError, 1, 1)
+        assert b.maintenance.house.desk.read_turn(b.maintenance.house.store, bell, mut desk.Reader.new(), false) is .Did
+        faultdisk.Control.disarm()
+        refused_selection(mut b, bell, mut wb, mut first, "3D000")
+        assert (try first.cancel(b.maintenance.house)) is .Err(e) && e.code == "3D000"
+        assert a.maintenance.house.desk.open() == 1 && b.maintenance.house.desk.open() == 1
+        first.cancel(a.maintenance.house)?
+        refused_selection(mut a, bell, mut wa, mut first, "XX000")
+        refused_selection(mut b, bell, mut wb, mut second, "58030")
+        assert a.maintenance.house.desk.open() == 0 && b.maintenance.house.desk.open() == 0
+    }
+}
+
+test "a directory selection expires when the maintenance database reopens" {
+    provide { faultdisk.Disk, std.sys.SimFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("data")?
+        let who = desk.Who { at: 0, id: 1 }
+        let stale = {
+            let r = Root.start("data", root_options(), 2, 1)?
+            defer r.close()
+            r.maintenance.house.selection(who, "postgres")?
+        }
+        let r = Root.start("data", OpenHow { create: false, ..root_options() }, 2, 1)?
+        defer r.close()
+        let b = Rings { rung: std.sync.Mutex.new<Vec<u64>>([]) }
+        defer { let _ = std.sync.Mutex.into_inner(move b.rung) }
+        let w = store.Worker.new(r.maintenance.house.store.page_size(), 4)
+        defer r.maintenance.house.store.retire(mut w)
+        refused_selection(mut r, b, mut w, mut stale, "3D000")
+        let fresh = r.maintenance.house.selection(who, "postgres")?
+        let .Some(lease) = r.directory.select_database(r.maintenance.house, b, mut w, mut fresh)? else { assert false; return }
+        r.release(move lease)
+        refused_selection(mut r, b, mut w, mut fresh, "XX000")
+        assert r.directory.taken == 0
+    }
 }
 
 test "a root retries a cold directory lookup after cancellation and a shared catalog read" {
@@ -393,10 +460,10 @@ test "a root retries a cold directory lookup after cancellation and a shared cat
         defer { let _ = std.sync.Mutex.into_inner(move b.rung) }
         let w = store.Worker.new(r.maintenance.house.store.page_size(), 4)
         defer r.maintenance.house.store.retire(mut w)
-        let gone = desk.Errand.new(desk.Who { at: 0, id: 1 })
-        let request = desk.Errand.new(desk.Who { at: 0, id: 2 })
+        let gone = r.maintenance.house.selection(desk.Who { at: 0, id: 1 }, "shop")?
+        let request = r.maintenance.house.selection(desk.Who { at: 0, id: 2 }, "shop")?
         wait_for_shop(mut r, b, mut w, mut gone)?
-        gone.cancel(r.maintenance.house.desk)
+        gone.cancel(r.maintenance.house)?
         assert r.maintenance.house.desk.open() == 0
         wait_for_shop(mut r, b, mut w, mut request)?
         wait_for_shop(mut r, b, mut w, mut request)?
@@ -410,7 +477,7 @@ test "a root retries a cold directory lookup after cancellation and a shared cat
         }
         // The retry must see the child become ready during the wait.
         r.finish_creation("shop")?
-        let .Some(lease) = r.directory.select_database(r.maintenance.house, b, mut w, mut request, "shop")? else { assert false; return }
+        let .Some(lease) = r.directory.select_database(r.maintenance.house, b, mut w, mut request)? else { assert false; return }
         defer r.release(move lease)
         assert r.database(lease) is .Some(d) && d.house.store.pager.file.database == 41
         assert r.maintenance.house.desk.open() == 0
@@ -428,20 +495,16 @@ test "a root reports a failed directory read before retrying a missing database"
         let w = store.Worker.new(r.maintenance.house.store.page_size(), 4)
         defer r.maintenance.house.store.retire(mut w)
         let reader = desk.Reader.new()
-        let request = desk.Errand.new(desk.Who { at: 0, id: 1 })
         for code in ["58030", "3D000"] {
+            let request = r.maintenance.house.selection(desk.Who { at: 0, id: 1 }, "shop")?
             wait_for_shop(mut r, b, mut w, mut request)?
             let h: view House = r.maintenance.house
             if code == "58030" { faultdisk.Control.arm(.ReadError, 1, 1) }
             assert h.desk.read_turn(h.store, b, mut reader, false) is .Did
             faultdisk.Control.disarm()
             assert b.rung.with({ mut ids => std.mem.take(mut ids) }) == [1]
-            match move (try r.directory.select_database(h, b, mut w, mut request, "shop")) {
-                .Ok(.Some(lease)) => { r.release(move lease); assert false }
-                .Ok(.None) => assert false
-                .Err(e) => std.test.assert_eq("database lookup", e.code, code)
-            }
-            assert h.desk.open() == 0
+            refused_selection(mut r, b, mut w, mut request, code)
+            assert r.maintenance.house.desk.open() == 0
         }
         assert !std.sys.Fs.exists(std.path.join("data", "shop.db"))?
     }
