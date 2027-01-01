@@ -40,13 +40,13 @@ class SlotChecks(unittest.TestCase):
             root = Path(temp)
             p = root / "pkg/store/unit_tests.blood"
             p.parent.mkdir(parents=True)
-            p.write_text('test "plain" {}\ntest "first" (seed: u64) {}\n'
+            p.write_text('namespace store.node\n\ntest "plain" {}\ntest "first" (seed: u64) {}\n'
                          'test "second" (seed: u64, mut tape: std.Tape) {}\n', encoding="utf-8")
             self.assertEqual(list(slot_check.selections(root, ["store"], None)),
-                             [("store", [("pkg/store/unit_tests.blood", "store.first"),
-                                        ("pkg/store/unit_tests.blood", "store.second")])])
+                             [("store", [("pkg/store/unit_tests.blood", "store.node.first"),
+                                        ("pkg/store/unit_tests.blood", "store.node.second")])])
             self.assertEqual(list(slot_check.selections(root, ["store"], ["second"])),
-                             [("store", [("pkg/store/unit_tests.blood", "store.second")])])
+                             [("store", [("pkg/store/unit_tests.blood", "store.node.second")])])
             p.write_text('test "new syntax" (seed: i32) {}', encoding="utf-8")
             with self.assertRaises(RuntimeError):
                 list(slot_check.selections(root, ["store"], None))

@@ -60,8 +60,13 @@ def selections(root, packages, filters):
             names = SEEDED.findall(source)
             if len(names) != len(re.findall(r'^test .*"\s*\(seed:', source, re.M)):
                 raise RuntimeError(f"Unrecognized seeded test declaration in {file}")
+            if not names:
+                continue
+            namespace = re.findall(r"^namespace ([\w.]+)\s*$", source, re.M)
+            if len(namespace) != 1 or namespace[0].split(".")[0] != package:
+                raise RuntimeError(f"Expected one namespace in package {package} in {file}")
             for name in names:
-                full = f"{package}.{name}"
+                full = f"{namespace[0]}.{name}"
                 if not filters or any(word in full for word in filters):
                     chosen.append((file.relative_to(root).as_posix(), full))
         if chosen:
