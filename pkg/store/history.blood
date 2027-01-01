@@ -166,7 +166,10 @@ fn numbered_files(path: str, end: str) -> Vec<u64> needs { std.sys.Fs } fails { 
     let out: Vec<u64> = []
     for e in io("list the folder", try std.sys.Fs.list(if folder.is_empty() { "." } else { folder }))? {
         if !e.name.starts_with(start) || !e.name.ends_with(end) || e.name.len() < start.len() + end.len() { continue }
-        if file_number(e.name[start.len()..e.name.len() - end.len()]) is .Some(n) && n <= MAX_HISTORY { out.push(n) }
+        if file_number(e.name[start.len()..e.name.len() - end.len()]) is .Some(n) {
+            if n >= MAX_HISTORY { fail .UnverifiedFile { path: std.path.join(folder, e.name) } }
+            out.push(n)
+        }
     }
     out
 }
@@ -268,7 +271,7 @@ priv fn History.hand_out(h: History, mut l: BlockList, may_use_last: bool) -> Op
     if l.free.is_empty() { return .None }
     if l.ready.is_empty() && h.reserve is .Nothing {
         // Each has a file of its own, which is made only if it has to be written. So no file ever has a hole.
-        let file = next_number(mut l)
+        let file = next_number(mut l) ?? return .None
         add_blocks(mut l, OnDisk { room: 1, used: 0, ready: 0, last: false, made: false }, file, 0, 1)
     }
     let taken = (try l.ready.pop()).ok()
@@ -467,12 +470,25 @@ priv fn sync_history(path: str, file: u64) needs { std.sys.Fs } fails { Error } 
 
 // ---- room on disk ----
 
+/// Opening can still serve reads when no more history files can be made.
+/// A change that needs another block gets the error from make_ready.
+pub fn History.prepare_reserve(h: History) -> bool needs { std.sys.Fs } fails { Error } {
+    if (try h.make_ready()) is .Err(e) {
+        if e.is_disk_full() || e is .HistoryLimit { return false }
+        fail e
+    }
+    true
+}
+
 /// Makes blocks ready, and a few more for deletes, so that few have to wait for that. Fails if the disk has no room for them.
 pub fn History.make_ready(h: History) needs { std.sys.Fs } fails { Error } {
     h.gate.acquire(1)
     defer h.gate.release(1)
     if h.is_stopped() { fail .WritesStopped }
-    if h.reserve is .Nothing { return }
+    if h.reserve is .Nothing {
+        if h.list.with({ mut l => l.next_file >= MAX_HISTORY }) { fail .HistoryLimit }
+        return
+    }
     let wanted = h.for_deletes.load(.Relaxed)
     // The least that each needs comes first, or a full disk would give all the room to deletes, and never take more rows.
     h.keep_last(LEAST_FOR_DELETES)?
@@ -508,7 +524,11 @@ priv fn BlockList.short_of_ready(l: BlockList, most: u64) -> u64 {
 
 /// Whether a new block could be handed out for a change of this rank.
 pub fn History.is_ready(h: History, rank: Rank) -> bool {
-    h.list.with { mut l => l.free.len() > 0 && (h.reserve is .Nothing || l.ready.len() > 0 || !(rank is .Ordinary) && l.last.len() > 0) }
+    h.list.with { mut l =>
+        if l.free.is_empty() { return false }
+        if h.reserve is .Nothing { return l.next_file < MAX_HISTORY }
+        !l.ready.is_empty() || !(rank is .Ordinary) && !l.last.is_empty()
+    }
 }
 
 pub fn History.has_free_memory(h: History) -> bool { h.list.with { mut l => l.free.len() > 0 } }
@@ -522,8 +542,7 @@ priv fn History.flush_names(h: History) needs { std.sys.Fs } fails { Error } {
 
 /// Makes one or more blocks, up to `count` if the disk has the room.
 priv fn History.make_blocks(h: History, for_last: bool, count: u64) needs { std.sys.Fs } fails { Error } {
-    if h.list.with({ mut l => take_spare(mut l, count) }) is .Some(s) {
-        let file = h.list.with { mut l => next_number(mut l) }
+    if h.list.with({ mut l => take_spare(mut l, count) }) is .Some((file, s)) {
         if (try std.sys.Fs.rename(history_path(h.path, s.file), history_path(h.path, file))) is .Err(_) {
             h.list.with { mut l => l.leftover.push(s) }
             return
@@ -536,7 +555,7 @@ priv fn History.make_blocks(h: History, for_last: bool, count: u64) needs { std.
         h.list.with { mut l => add_blocks(mut l, OnDisk { room: 0, used: 0, ready: 0, last: for_last, made: true }, file, 0, s.room) }
         return
     }
-    let (file, first) = h.list.with { mut l => where_to_grow(mut l, for_last) }
+    let (file, first) = h.list.with({ mut l => where_to_grow(mut l, for_last) }) ?? fail .HistoryLimit
     let (made, why) = fill_blocks(history_path(h.path, file), h.block, first, std.num.min(count, HISTORY_FILE / h.block - first))
     if made == 0 && why is .Some(e) {
         if e.is_disk_full() && first == 0 { let _ = try std.sys.Fs.remove(history_path(h.path, file)) }
@@ -589,32 +608,34 @@ priv fn fill_blocks(path: str, size: u64, first: u64, count: u64) -> (u64, Optio
     (done, got.err())
 }
 
-priv fn next_number(mut l: BlockList) -> u64 {
+priv fn next_number(mut l: BlockList) -> Option<u64> {
+    if l.next_file >= MAX_HISTORY { return .None }
     l.next_file += 1
-    l.next_file - 1
+    .Some(l.next_file - 1)
 }
 
 /// Prefer the smallest spare that fits. Otherwise take the largest one available.
-priv fn take_spare(mut l: BlockList, count: u64) -> Option<Spare> {
+priv fn take_spare(mut l: BlockList, count: u64) -> Option<(u64, Spare)> {
     if l.spares.is_empty() { return .None }
+    let file = next_number(mut l) ?? return .None
     let best = 0u64
     for i in 1..l.spares.len() {
         let was = l.spares[best].room
         let next = l.spares[i].room
         if was < count && next > was || next >= count && next < was { best = i }
     }
-    (try l.spares.swap_remove(best)).ok()
+    .Some((file, l.spares.swap_remove(best) ?? return .None))
 }
 
 /// The newest file gets longer, unless most of what it has isn't needed any more: then a new one lets it go sooner. What's
 /// for deletes gets a file of its own, so that nothing else keeps it.
-priv fn where_to_grow(mut l: BlockList, for_last: bool) -> (u64, u64) {
+priv fn where_to_grow(mut l: BlockList, for_last: bool) -> Option<(u64, u64)> {
     let newest: u64 = 0
     for file in l.files.keys_view() { newest = std.num.max(newest, file) }
     if !for_last && l.files.lookup(newest) is .Some(f) && f.room < l.per && 2 * (f.used + f.ready) > f.room && !f.last {
-        return (newest, f.room)
+        return .Some((newest, f.room))
     }
-    (next_number(mut l), 0)
+    .Some((next_number(mut l) ?? return .None, 0))
 }
 
 /// The file has room for `count` more blocks. If it's new, it's as `new` says.
