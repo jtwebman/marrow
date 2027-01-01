@@ -10,6 +10,14 @@ How `pkg/store` keeps data safe and fast. `plan.md` says what we promise; this s
 - A commit is safe once its log records are flushed. After a crash we load the last checkpoint, replay the log, then undo whatever didn't commit.
 - Rows change in place. The old version goes to **history**, append-only files, so it can be bigger than memory and survives a crash without ever growing `app.db`.
 
+### The server's maintenance catalog
+
+The internal multi-database session code stores the directory in the catalog tree of `postgres.db`, under key byte 18 followed by the database name. The row contains the high and low halves of the file ID, the owner's role number and the state. Building, ready and dropping have codes 1, 2 and 3. The store commits that row through `postgres.db-wal`. A standalone file and a database opened with the library's `open_in` do not need this catalog.
+
+Only a ready row allows selection. The directory helper checks it for each connection, including when the file is already open. The file ID must agree before recovery writes. If a commit is visible in memory but its log flush failed, the helper remembers the name and log position. It refuses that name until the log is durable or the maintenance store reopens and recovers. A failed flush for one name leaves other databases available.
+
+Dropping requires the store to be idle. The role remains an owner through cleanup. Each state change checks the old ID, owner and state, including the final removal of the row. A retry from an earlier use of a name cannot remove the current record. The network listener still serves a single file.
+
 ## Pages
 
 - **Size:** a power of two from 4 to 64 KB, fixed when the file is made and stored in its header. The default is 8 KB: as fast as 16 KB in memory, and half the bytes to read and write past it (`docs/speed.md`). Keys can be up to an eighth of a page, 1,014 bytes at 8 KB; Postgres allows about 2,700.
