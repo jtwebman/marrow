@@ -18,6 +18,16 @@ Use an existing private directory that only Marrow manages. The server opens or 
 
 For now **only `postgres` accepts connections**. Other names get `3D000`, including a client's default when it asks for a database named after the user. SQL `CREATE DATABASE` and `DROP DATABASE` remain unsupported. The same server options apply. Memory, temporary space and any explicit disk reserve are split evenly between `postgres` and one slot for recovery. To set a password before listening on other computers, use `marrow --root ./data postgres` in the shell.
 
+On `postgres` in root mode, this query lists the databases recorded as ready.
+
+```sql
+SELECT oid, datname, pg_get_userbyid(datdba) AS owner, datallowconn
+FROM pg_catalog.pg_database
+ORDER BY datname;
+```
+
+A new root lists just `postgres`. Registered children show `datallowconn = false` until the listener can serve them. Each child's grants stay in its own file, so `has_database_privilege` on `postgres` returns `NULL` for a registered child's name or OID. The query skips unfinished changes and files created independently with `open_in`. In `psql`, `\l` lists the same names and `\l+` shows `No Access` for child sizes.
+
 ## What works
 
 - **Simple queries:** what `psql` sends, with any number of statements in one message. They're one transaction, as in Postgres.

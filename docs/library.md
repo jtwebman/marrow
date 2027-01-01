@@ -24,6 +24,8 @@ marrow --root data shop "select * from items"
 
 The library calls are `marrow.open_in("data", "shop", options)` and `marrow.open_in("data", "shop_test", options)`. Each handle has its own memory budget, transactions and file lock. Set `options.create` to `false` to require an existing database. A missing name then gives `3D000`.
 
+Opening `postgres` with `open_in` or `marrow --root` lets you [list registered databases](server.md#starting-with-a-database-directory) in `pg_database`. Opening another name or using `marrow.open` shows just the current database. Creating a file with `open_in` does not register it with a server.
+
 Use 1 to 63 lowercase ASCII letters, digits, underscores or hyphens. A leading hyphen and Windows device names are reserved. Use a directory under your control. Nobody else should be able to replace its files or links while Marrow is using it.
 
 After a normal close the directory contains `shop.db`, `shop.db-wal`, `shop_test.db` and `shop_test.db-wal`. Marrow can create history and temporary files while it runs. History files can remain after a crash, a failed close or when the disk is too full to move the reserve into the database. Leave these files in place for Marrow. Copying a live `.db` file alone can lose commits. See [storage and recovery](storage.md). The server still serves a single file per listener.
