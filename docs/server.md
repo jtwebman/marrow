@@ -7,6 +7,17 @@ psql -h 127.0.0.1 app
 
 It makes the file if it isn't there. The defaults are port 5432, 256 MB, 10,000 connections and 4 event loops. Sorts that don't fit in memory may take 10 GB of disk (`--temp`), then they fail with `53400`. `--collation` says how a new database sorts text (`docs/collations.md`). Only programs on the same computer can connect, unless you say so with `--listen` (see [Passwords](#passwords)).
 
+## Starting with a database directory
+
+```
+marrow serve --root ./data
+psql -h 127.0.0.1 -d postgres
+```
+
+Use an existing private directory that only Marrow manages. The server opens or creates `postgres.db` and its WAL there. Before accepting clients it retries unfinished creates and drops recorded in the [maintenance catalog](storage.md#the-servers-maintenance-catalog). It leaves unregistered databases alone. Serving a file directly never runs this directory recovery, even for a file called `postgres.db`.
+
+For now **only `postgres` accepts connections**. Other names get `3D000`, including a client's default when it asks for a database named after the user. SQL `CREATE DATABASE` and `DROP DATABASE` remain unsupported. The same server options apply. Memory, temporary space and any explicit disk reserve are split evenly between `postgres` and one slot for recovery. To set a password before listening on other computers, use `marrow --root ./data postgres` in the shell.
+
 ## What works
 
 - **Simple queries:** what `psql` sends, with any number of statements in one message. They're one transaction, as in Postgres.
