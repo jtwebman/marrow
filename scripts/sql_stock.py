@@ -304,13 +304,18 @@ def expr(n):
         out = group(n["boolop"], *exprs(n["args"]))
     elif kind == "NULLTEST":
         out = group(["null", "not-null"][int(n["nulltesttype"])], expr(n["arg"]))
-    elif kind in ("JSONARRAYCONSTRUCTOR", "JSONOBJECTCONSTRUCTOR"):
+    elif kind in ("JSONARRAYCONSTRUCTOR", "JSONOBJECTCONSTRUCTOR", "JSONARRAYQUERYCONSTRUCTOR"):
         parts = []
-        if n["absent_on_null"] == "true":
+        if kind == "JSONARRAYQUERYCONSTRUCTOR":
+            parts.append(select(n["query"]))
+            fmt = n["format"]
+            if fmt["format_type"] != "0":
+                parts.extend(["format-json", json_encoding(fmt)])
+        elif n["absent_on_null"] == "true":
             parts.append("absent")
         if n.get("unique") == "true":
             parts.append("unique")
-        for item in n["exprs"] or []:
+        for item in n.get("exprs") or []:
             if item["node"] == "JSONKEYVALUE":
                 parts.append(expr(item["key"]))
                 item = item["value"]
@@ -324,7 +329,9 @@ def expr(n):
             fmt = output["returning"]["format"]
             if fmt["format_type"] != "0":
                 parts.extend(["format-json", json_encoding(fmt)])
-        out = group("json-array" if kind == "JSONARRAYCONSTRUCTOR" else "json-object", *parts)
+        tag = {"JSONARRAYCONSTRUCTOR": "json-array", "JSONOBJECTCONSTRUCTOR": "json-object",
+               "JSONARRAYQUERYCONSTRUCTOR": "json-array-query"}[kind]
+        out = group(tag, *parts)
     elif kind == "JSONISPREDICATE":
         shape = ["value", "object", "array", "scalar"][int(n["item_type"])]
         out = group("is-json", shape, "unique" if n["unique_keys"] == "true" else "", expr(n["expr"]))
