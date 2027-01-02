@@ -1,4 +1,39 @@
-# PL/pgSQL
+# PL/pgSQL and SQL routines
+
+## Stored functions and procedures
+
+A function returns one value. Call it as the only expression in a standalone `SELECT`. A procedure runs with `CALL`. Both use the caller's transaction and permissions.
+
+```sql
+CREATE FUNCTION line_total(quantity integer, price numeric)
+RETURNS numeric LANGUAGE sql STRICT AS $$
+    SELECT quantity * price
+$$;
+
+SELECT line_total(3, 2.50) AS total;
+
+CREATE TABLE sales (quantity integer, price numeric);
+CREATE PROCEDURE sell(q integer, p numeric)
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF q < 1 THEN
+        RAISE EXCEPTION 'quantity must be positive';
+    END IF;
+    INSERT INTO sales VALUES (q, p);
+END;
+$$;
+
+CALL sell(3, 2.50);
+```
+
+- An input can be named or referred to by position with `$1`, `$2` and so on. The input types distinguish overloads. Use the signature to pick one, for example `DROP FUNCTION line_total(integer, numeric)`.
+- `STRICT` returns null without running the body when any input is null. A SQL function returns the first row of its final statement, or null if it gives none. A statement that changes rows still completes every change. In PL/pgSQL use `RETURN expression` for a value.
+- `CREATE OR REPLACE` keeps the owner and grants. Changing the return type requires dropping the existing signature. New routines normally allow `PUBLIC` to execute them. Use `REVOKE EXECUTE ON PROCEDURE sell(integer, numeric) FROM PUBLIC` and grant access to the roles that need it.
+- Look up definitions in `pg_proc` with `pg_get_functiondef(oid)`. `marrow dump` includes the bodies. Restore owners and grants separately.
+- Quoted bodies resolve table names at execution. Dropping a referenced table leaves the routine in place. A later call that reaches the statement will fail if the table is still missing.
+- The current scope covers input parameters with built-in types and one scalar result or `void`. Output parameters, defaults, sets of rows, calls inside larger expressions and `SECURITY DEFINER` are pending. You can define a PL/pgSQL function returning `trigger` for a migration. Attaching it to a table and firing it are still pending.
+
+## Anonymous blocks
 
 `DO` runs a block of PL/pgSQL. Migrations use it for what SQL can't say in one statement: "make this only if it isn't there yet", or "go on if it's there already".
 
@@ -26,7 +61,6 @@ END $$;
 - **Errors:** `EXCEPTION WHEN`, `RAISE` with all its options, `ASSERT`, `SQLSTATE`, `SQLERRM` and `GET STACKED DIAGNOSTICS`. What a block did before its error is undone, as in Postgres.
 
 **What's missing** is `0A000` when the block is read, before anything in it runs:
-- Functions, procedures and triggers of your own (S6-14g to S6-14i in `BACKLOG.md`).
 - Cursors in a block (`OPEN`, `FETCH`, `refcursor`). A `FOR` over a query does what most of them are for, without holding all rows.
 - `COMMIT` and `ROLLBACK` in a block.
 - A whole row as a value (`x := r`, `f(r)`), arrays of rows, assigning to a slice of an array or to a part of a `jsonb`, and `COLLATE` for a variable.

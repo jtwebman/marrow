@@ -4,17 +4,17 @@ What's done and what's next. How to work through it: `AGENTS.md`. Why we're doin
 Status is `todo`, `doing` (begun), `built` (on `main` and through `blood check`, not tested yet), `done` or `blocked (why)`. Task IDs start with their step in `plan.md`. Later steps are rough on purpose; split them when we get there. A finished task becomes one line under **Done**.
 
 ## Where we are (2027-01-01)
-- **Blood 0.0.30** The compiler and fork packages use [marrow-v0.0.30](https://github.com/jtwebman/blood/commit/f2d0631461a821e8bb73b659f08dd12f1fbb3d89). All 16 open reports still reproduce on the official release. The 12 standalone compiler examples failed as reported. The other four failed their regression tests for native array reads (#9609), recursive views (#10653), certificate loading (#13084) and server alerts (#13240). The same reports reproduce on upstream `dev` at `bc566140f` and pass with the fork. At `2235a1669`, the 12 standalone examples gave the same diagnostics as `1e5344f05`. The native array and recursive view regressions also still fail on that revision. The other two reports were outside this recheck. No patch removed. Direct lint on the carried Blood changes still reports 24 existing warnings. The fork's comparison with the previous pin found no new diagnostics.
+- **Blood 0.0.30** The compiler and fork packages use [marrow-v0.0.30](https://github.com/jtwebman/blood/commit/f2d0631461a821e8bb73b659f08dd12f1fbb3d89). All 16 open reports still reproduce on the official release. The 12 standalone compiler examples failed as reported. The other four failed their regression tests for native array reads (#9609), recursive views (#10653), certificate loading (#13084) and server alerts (#13240). The same reports reproduce on upstream `dev` at `bc566140f` and pass with the fork. At `5ac55a73a`, the 12 standalone examples gave the same diagnostics as `f424a26c9`. The native array and recursive view regressions still fail. This development recheck covered 14 of 16 reports. No patch removed. Direct lint on the carried Blood changes still reports 24 existing warnings. The fork's comparison with the previous pin found no new diagnostics.
 - **Development resumed.** Focused checks during development and a separate continuous tester. Data loss, corruption or wrong answers take priority. No release requested.
 - **Released** 0.0.1 and 0.2.0. The fix for 0.2.0 losing rows during certain concurrent schema changes and repeatable reads is on `main`. No further release has been requested.
-- **On local `main` since 0.2.0** Named composite types, built-in and custom ranges, anonymous PL/pgSQL blocks, named databases in the shell and library, TLS 1.3, `EXPLAIN`, activity views, keepalive, memory reserved before a statement starts, unique keys held at the row, and `IGNORE NULLS` for window functions.
+- **On local `main` since 0.2.0** Named composite types, built-in and custom ranges, PL/pgSQL blocks, stored SQL and PL/pgSQL routines, named databases in the shell and library, TLS 1.3, `EXPLAIN`, activity views, keepalive, memory reserved before a statement starts, unique keys held at the row, and `IGNORE NULLS` for window functions.
 - **In local integration** TLS 1.2 remains on `integrate/claude`. The original `with-composite` worktree retains its uncommitted work.
 
 ## What comes first
 **Development order (2026-12-30).** Finish one change at a time, including its focused tests. After the work already begun, prioritize multiple databases (S6-14f), memory and disk limits (S4-1p, S2-8e, S4-4), then serializable transactions (S6-12). Continue with the remaining items below.
 1. **What's begun** Finish validating S6-13e and S6-10h. Use fresh test databases for incompatible development builds. Keep Blood upgrades on a separate branch.
 2. **Types** Verify the four S6-10h driver steps during release testing.
-3. **Functions and tools:** S6-14k, S6-14g, S6-14h, S6-14i.
+3. **Functions and tools:** S6-14k, S6-14h, S6-14i.
 4. **Types:** S6-10f, S6-10d.
 5. **Who may see what:** S6-13g, S6-13b, S6-13c, S6-13f.
 6. **Search:** S6-15, S6-16, S6-17, S6-18, S6-14b.
@@ -610,13 +610,6 @@ Before step 5, because everything should work before we test connections and spe
 - note: a statement that isn't explained mustn't get slower by it.
 - done when: on random queries the rows of each step are those that its query gives (`scripts/explain-diff.sh` makes it), a statement that changes rows does so, and `pgbench` runs as many instructions as before.
 
-### S6-14g Functions of your own
-- status: doing
-- deps: S6-14d
-- do: the second part of PL/pgSQL (`plan.md`): `CREATE FUNCTION`, `CREATE PROCEDURE` and `CREATE OR REPLACE` in PL/pgSQL and SQL, `DROP FUNCTION`, called by itself with `SELECT f(1)` and `CALL`. Rights to run them, what they need when a table goes, `pg_proc`, `pg_get_functiondef` and `marrow dump`. Catalog changes approved on 2027-01-01. Use fresh development databases and review format numbers at release time.
-- On disk in development, catalog key 19 holds a routine by object number. Key 20 maps its schema, name and input type numbers to that object. Overloads share the name and keep distinct identities. The header still says format 8.
-- done when: `diesel setup` works in a new project (step "setup as in the guide" of `compat/diesel`), random functions give the same as stock, and a dump brings them back.
-
 ### S6-14h Triggers
 - status: todo
 - deps: S6-14g
@@ -823,6 +816,7 @@ Before step 5, because everything should work before we test connections and spe
 - **Ideas:** time travel, backups of only what changed, page compression and grouped writes, automatic restart, and one crash per query once [Blood issue 3113](https://github.com/anomalyco/blood/issues/3113) lands.
 
 ## Done
+
 One line each. What was done, measured and decided stands in full in this file as it was at commit 7d78f54c (`git show 7d78f54c:BACKLOG.md`), and how things work is in `docs/`.
 
 **Setup, releases and Blood**
@@ -910,6 +904,7 @@ One line each. What was done, measured and decided stands in full in this file a
 
 **Wider SQL**
 - S6-14d [Anonymous PL/pgSQL blocks](docs/plpgsql.md) with savepoints, dynamic SQL and cancellation. The PostgreSQL 19 comparison passed on 721 statements in 35 scripts, including random cases. EF Core migrations and two runs of the idempotent script match.
+- S6-14g [Stored functions and procedures](docs/plpgsql.md) in SQL and PL/pgSQL with standalone calls, overloads, `EXECUTE` rights, `pg_proc` and dump/restore. PostgreSQL 19 matched on 5,020 statements, and a fresh Diesel 2.4.1 project applied its initial migration. Development catalog key 19 holds each routine by object number. Key 20 maps schema, name and input type numbers to that object. Use fresh databases and review format 8 at release time. Trigger definitions can be stored. S6-14h covers firing them.
 - S6-10a Time zones by name
 - S6-8c Text in the order of a language
 - S6-1 Joins

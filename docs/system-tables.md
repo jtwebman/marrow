@@ -5,9 +5,9 @@ Tools find out what tables there are by asking Postgres's own tables: `pg_class`
 ## What's there
 
 - About the database's own objects: `pg_class`, `pg_attribute`, `pg_index`, `pg_constraint`, `pg_attrdef`, `pg_sequence`, `pg_enum`, `pg_depend`, `pg_policy`, `pg_namespace`, `pg_database`, `pg_authid` and `pg_collation`.
-- The same in every database: `pg_proc`, `pg_am`, `pg_opclass` and others. They only list what Marrow has. `pg_type` has the enums and domains too, and the array of each.
+- `pg_proc` includes this database's stored functions and procedures. `pg_get_functiondef(oid)`, `pg_get_function_arguments(oid)` and `pg_get_function_result(oid)` describe them. `pg_type` includes enums, domains and their arrays. `pg_am` and `pg_opclass` are the same in every database.
 - Always empty, because Marrow has no such things yet: `pg_trigger`, `pg_inherits` and others.
-- The views `pg_tables`, `pg_indexes`, `pg_sequences`, `pg_roles`, `pg_user`, `pg_views`, `pg_policies`, `pg_stat_user_tables`, `pg_settings`, `pg_stat_activity` (`docs/activity.md`) and others, and those of `information_schema` that tools ask for: `tables`, `columns`, `table_constraints`, `key_column_usage`, `referential_constraints`, `views`, `view_column_usage`, `table_privileges`, `applicable_roles` and more. As in Postgres, those of `information_schema` show each user only what they own or have some right on, and a view's definition only to its owner. Those about things that Marrow doesn't have, such as triggers and routines, are there and empty.
+- The views `pg_tables`, `pg_indexes`, `pg_sequences`, `pg_roles`, `pg_user`, `pg_views`, `pg_policies`, `pg_stat_user_tables`, `pg_settings`, `pg_stat_activity` (`docs/activity.md`) and others, and those of `information_schema` that tools ask for: `tables`, `columns`, `table_constraints`, `key_column_usage`, `referential_constraints`, `views`, `view_column_usage`, `table_privileges`, `applicable_roles` and more. As in Postgres, those of `information_schema` show each user only what they own or have some right on, and a view's definition only to its owner. `information_schema.routines` and `information_schema.triggers` remain empty. Use `pg_proc` for stored functions and procedures.
 - Functions that give such rows: `pg_get_keywords()`, `pg_show_all_settings()`, `pg_available_extensions()` and `information_schema._pg_expandarray()`, which JDBC's driver uses to list a primary key.
 - Any other system table or view gets `0A000`.
 
@@ -27,7 +27,7 @@ Tools find out what tables there are by asking Postgres's own tables: `pg_class`
 - `information_schema` gives its columns' plain types (`varchar`, `int4`, `name`), which is also what a client of Postgres is told, and not the domains `sql_identifier` and so on.
 - Numbers of objects differ. Those of Postgres's own tables, types and functions are the same.
 - Columns for things that Marrow doesn't have are 0, null or false: sizes in pages, toast tables and `relfrozenxid`. `reltuples` is -1, "not counted".
-- `regproc` and `pg_proc` know the functions that types and casts are made of, such as `array_in`. Other functions, such as `now`, are `0A000` as a `regproc`.
+- `regproc` knows the built-in functions that types and casts are made of, such as `array_in`. Other functions, such as `now`, are `0A000` as a `regproc`.
 - The type of a table's or view's rows has the same number as the table itself (`pg_class.reltype` is `pg_class.oid`), where Postgres gives it one of its own. It has no array type: its `typarray` is 0, and an array of a table's rows is a `record[]`.
 - `adbin`, `conbin`, `indexprs`, `indpred`, `polqual` and `polwithcheck` hold the expression as SQL, and not Postgres's inner form. `pg_get_expr` gives the same text as in Postgres.
 - `pg_get_constraintdef(oid, true)` and `pg_get_indexdef(oid, 0, true)` give the same text as without `true`. Postgres leaves out some parentheses there.
