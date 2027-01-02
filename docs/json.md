@@ -49,6 +49,33 @@ SELECT JSON_ARRAY(
 
 A query with no rows gives `[]`. SQL nulls are skipped. To parse text as JSON, put `FORMAT JSON` after the query. For instance, `SELECT JSON_ARRAY(SELECT 'null' FORMAT JSON)` gives `[null]`. When the column already has type `jsonb`, the result defaults to `jsonb`.
 
+### Building one document per group
+
+Use `JSON_ARRAYAGG` to collect a group's values and `JSON_OBJECTAGG` to pair its keys with values. For example, this gives each team an ordered task list and a count by label.
+
+```sql
+WITH tasks(team, id, label, n) AS (
+    VALUES ('red', 2, 'done', 3), ('red', 1, 'open', 5),
+           ('blue', 3, 'open', 2), ('blue', 4, 'review', NULL)
+)
+SELECT team,
+       JSON_ARRAYAGG(label ORDER BY id RETURNING jsonb) AS labels,
+       JSON_OBJECTAGG(label VALUE n ABSENT ON NULL WITH UNIQUE KEYS
+                      RETURNING jsonb) AS counts
+FROM tasks
+GROUP BY team
+ORDER BY team;
+```
+
+The blue team gets `["open", "review"]` and `{"open": 2}`. Put the ordering inside `JSON_ARRAYAGG` to control the order of items. Both aggregates accept `FILTER (WHERE ...)` and `OVER (...)`. For a running list use `JSON_ARRAYAGG(label) OVER (PARTITION BY team ORDER BY id)`.
+
+- Arrays skip SQL nulls by default. Objects keep them by default. Use `NULL ON NULL` or `ABSENT ON NULL` to choose.
+- With no input rows, both aggregates return SQL `NULL`. Use `COALESCE(JSON_ARRAYAGG(label RETURNING jsonb), '[]'::jsonb)` to get an empty array instead.
+- Object keys cannot be null. `WITH UNIQUE KEYS` checks every key in the group, including those omitted by `ABSENT ON NULL`. Repeated keys raise SQLSTATE `22030`.
+- Use `FORMAT JSON` after a value to parse JSON text. The default result is `jsonb` for a `jsonb` value and `json` otherwise. Use `RETURNING` to choose a different result type.
+
+Postgres also calls the unique-key aggregates `json_object_agg_unique` and `jsonb_object_agg_unique`. Append `_strict` to omit SQL null values.
+
 ### Validating an import
 
 Use `IS JSON` to check text before casting it. Add `OBJECT`, `ARRAY` or `SCALAR` to require a specific shape. `IS JSON VALUE` accepts any JSON value. Malformed text returns false. SQL `NULL` gives SQL `NULL` for both `IS JSON` and `IS NOT JSON`. The text `'null'` is a valid JSON scalar.
@@ -97,7 +124,7 @@ Assigning SQL `NULL` stores a JSON null. A null subscript is an error (22004). T
 
 A key for sorting holds the whole document in the order of Postgres: an empty array first, then `null`, text, numbers, `false`, `true`, arrays and objects by their size, then what's in them. Numbers that are equal but look different, such as 1 and 1.0, have the same key, and how they look is kept behind it.
 
-Marrow still lacks `jsonpath`, `JSON_ARRAYAGG`, `JSON_OBJECTAGG`, `JSON_VALUE`, `JSON_TABLE`, an index for `@>`, and partial reads of long documents.
+Marrow still lacks `jsonpath`, `JSON_VALUE`, `JSON_TABLE`, an index for `@>`, and partial reads of long documents.
 
 ## The layout
 

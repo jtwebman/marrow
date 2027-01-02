@@ -245,6 +245,7 @@ That's enough for more than 100 of any one thing in each other, except queries t
 ### Groups and repeats
 
 - **`GROUP BY`** is a step (`pkg/run/group.blood`). It sorts its rows by the values they're grouped by, through the temporary file if there are many, and sums up one group at a time. So memory doesn't depend on how many groups there are.
+- [`JSON_ARRAYAGG` and `JSON_OBJECTAGG`](json.md#building-one-document-per-group) build a document for each group. Use `WITH UNIQUE KEYS` on an object to reject duplicate keys within that group.
 - **Aggregates that keep their rows** (`array_agg`, `string_agg`, `json_agg` and the like, `pkg/calls/collect.blood`) count their memory before they take it. An answer that's too big is `53200`. Rows come in the order they were read in.
 - **`ORDER BY` and `DISTINCT` in an aggregate:** each such aggregate has a sorter and a share of the memory of its own, so none can starve another, and starts over with every group. A small group never touches the temporary file, and a big one needs little memory. Without `GROUP BY`, such a query is one group that's always there.
 - **`ROLLUP`, `CUBE` and `GROUPING SETS`** turn into a list of sets, 4096 at most. Each row goes into the sort once for each set, by the set's number and only that set's values, and has nulls for the rest. So it's one pass over the table however many sets there are, but the sort has that many times the rows. `GROUPING(..)` is a small number beside a group's values, known while planning. A set without values gives a row even if the query reads none.
