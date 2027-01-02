@@ -61,6 +61,9 @@ priv struct Listed {
     who: Newcomer
     ear: Ear = Ear { at: 0, id: 0 }
     cancel: bool = false
+    /// Connections waiting for this session's rollback and departure.
+    waiters: Vec<Ear> = []
+    waiter_bytes: u64 = 0
     mood: Mood
     changed: i64
     awaits: Awaits
@@ -103,12 +106,12 @@ pub fn Roster.free(move r: Roster) {
 priv fn cost_of_place() -> u64 { 2 * (std.mem.size_of<Listed>() + 8 + MOST_NAME + 1) }
 
 /// A session is there from now on. The number it gets, which is never 0, says where it's listed. `None` without memory.
-pub fn Store.arrive(s: Store, move who: Newcomer) -> Option<u64> requires who.session > 0 {
+pub fn Store.arrive(s: Store, move who: Newcomer, ear: Ear = Ear { at: 0, id: 0 }) -> Option<u64> requires who.session > 0 {
     if !s.take_shared(cost_of_place()) { return .None }
     let part = part_of(who.process)
     let _ = s.roster.present.fetch_add(1, .Relaxed)
     let now = who.now
-    let place = Listed { who, mood: .Idle, changed: now, awaits: .Nothing, begun: .None, asked: .None, txn: 0, query: std.bytes.Bytes.new(), application: std.bytes.Bytes.new(), room: 0 }
+    let place = Listed { who, ear, mood: .Idle, changed: now, awaits: .Nothing, begun: .None, asked: .None, txn: 0, query: std.bytes.Bytes.new(), application: std.bytes.Bytes.new(), room: 0 }
     let at = s.roster.parts[part].with { mut p => p.seat(place) }
     .Some(at * PARTS + part + 1)
 }
@@ -122,18 +125,27 @@ priv fn Sheet.seat(mut p: Sheet, move x: Listed) -> u64 {
     p.places.len() - 1
 }
 
+/// Leave a session that has no external termination endpoint.
 pub fn Store.depart(s: Store, listed: u64) requires listed > 0 {
+    let waiting = s.depart_and_collect(listed)
+    assert waiting.is_empty()
+}
+
+/// Wake the returned connections after the roster lock is released.
+pub fn Store.depart_and_collect(s: Store, listed: u64) -> Vec<Ear> requires listed > 0 {
     let (part, at) = ((listed - 1) % PARTS, (listed - 1) / PARTS)
-    let room = s.roster.parts[part].with { mut p =>
+    let (room, waiters) = s.roster.parts[part].with { mut p =>
         let _ = p.places[at].take_cancel(s)
-        p.clear(at)
+        let waiting = std.mem.take(mut p.places[at].waiters)
+        (p.clear(at), waiting)
     }
     let _ = s.roster.present.fetch_sub(1, .Relaxed)
     s.give_shared(cost_of_place() + room)
+    waiters
 }
 
 priv fn Sheet.clear(mut p: Sheet, at: u64) -> u64 {
-    let room = p.places[at].room
+    let room = p.places[at].room + p.places[at].waiter_bytes
     p.places[at] = Listed {
         who: Newcomer { session: 0, process: 0, role: 0, peer: .None, now: 0 }, mood: .Idle, changed: 0, awaits: .Nothing, begun: .None, asked: .None, txn: 0, query: std.bytes.Bytes.new(), application: std.bytes.Bytes.new(), room: 0
     }
@@ -243,6 +255,59 @@ pub fn Store.backend(s: Store, process: u32) -> Option<Backend> {
 
 @derive(Copy, Eq, Show)
 pub enum Cancellation { Gone, Quiet, Wake(Ear) }
+
+@derive(Copy, Eq, Show)
+pub enum Termination { Gone, NoMemory, Send(Ear) }
+
+/// Register the waiter and get the full connection identity in one operation.
+/// The PID alone can be reused before the request reaches the event loop.
+pub fn Store.termination_address(s: Store, target: Backend, waiter: Option<Ear>) -> Termination {
+    let i = target.listed - 1
+    s.roster.parts[i % PARTS].with { mut p =>
+        let at = i / PARTS
+        if p.places[at].who.session != target.session { return .Gone }
+        if waiter is .Some(ear) && !p.places[at].wait_for_exit(s, ear) { return .NoMemory }
+        .Send(p.places[at].ear)
+    }
+}
+
+priv fn Listed.wait_for_exit(mut p: Listed, s: Store, ear: Ear) -> bool {
+    let cap = p.waiters.cap()
+    if p.waiters.len() == cap {
+        // Both allocations are live while copying. The allocator may grant extra capacity.
+        let count = std.num.max(2 * cap, 1)
+        let need = count * std.mem.size_of<Ear>()
+        if !s.take_shared(need) { return false }
+        let grown = Vec.with_capacity<Ear>(count)
+        let bytes = grown.cap() * std.mem.size_of<Ear>()
+        if bytes > need && !s.take_shared(bytes - need) {
+            s.give_shared(need)
+            return false
+        }
+        for x in p.waiters { grown.push(x) }
+        p.waiters = grown
+        s.give_shared(std.mem.replace(mut p.waiter_bytes, bytes))
+    }
+    p.waiters.push(ear)
+    true
+}
+
+/// If a deadline or cancellation ended the wait first, withdraw just that waiter.
+pub fn Store.departed(s: Store, target: Backend, withdraw: Option<Ear> = .None) -> bool {
+    let i = target.listed - 1
+    s.roster.parts[i % PARTS].with { mut p =>
+        let at = i / PARTS
+        if p.places[at].who.session != target.session { return true }
+        if withdraw is .Some(ear) {
+            p.places[at].waiters.retain { w => w != ear }
+            if p.places[at].waiters.is_empty() {
+                p.places[at].waiters = []
+                s.give_shared(std.mem.take(mut p.places[at].waiter_bytes))
+            }
+        }
+        false
+    }
+}
 
 /// Mark only the current statement. Deliver the wakeup after releasing the lock.
 pub fn Store.cancel_query(s: Store, target: Backend) -> Cancellation {
