@@ -263,6 +263,75 @@ test "options that no computer could keep to are refused before a file is made" 
     }
 }
 
+test "pg_cancel_backend targets one running library statement and leaves the connection usable" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let a = db.connect()?
+        defer a.close()
+        let b = db.connect()?
+        defer b.close()
+        // Account for the initial memory warning of a small database separately.
+        let health = a.query("select memory_warning from marrow_health", [])?
+        if health.rows[0][0] is .Bool(true) {
+            assert health.notices.len() == 1 && health.notices[0].message.contains("is using at least 80% of its memory budget")
+        } else { assert health.notices.is_empty() }
+        let missing = a.query("select pg_cancel_backend(0), pg_cancel_backend(-1), pg_cancel_backend(null)", [])?
+        assert shown(missing) == "f|f|-"
+        let warnings: Vec<str> = []
+        for n in missing.notices {
+            assert n.level is .Warning && n.code == "01000"
+            warnings.push(n.message.clone())
+        }
+        std.test.assert_eq("missing PIDs", std.text.join(warnings, "/"), "PID 0 is not a PostgreSQL backend process/PID -1 is not a PostgreSQL backend process")
+        let pid = asked(mut b, "select pg_backend_pid()")
+        let cancel = "select pg_cancel_backend(pid) from pg_stat_activity where pid = $pid"
+        std.test.assert_eq("idle", asked(mut a, cancel), "t")
+        std.test.assert_eq("still usable", asked(mut b, "select 42"), "42")
+        std.test.assert_eq("begin", asked(mut b, "begin"), "BEGIN")
+        b.start("select i from generate_series(1, 100000) i", [])?
+        assert b.fetch()?
+        std.test.assert_eq("between batches", asked(mut a, cancel), "t")
+        match try b.fetch() {
+            .Ok(_) => assert false
+            .Err(e) => std.test.assert_eq(e.message, e.code, "57014")
+        }
+        std.test.assert_eq("aborted", asked(mut b, "select 1"), "25P02")
+        std.test.assert_eq("rollback", asked(mut b, "rollback"), "ROLLBACK")
+        std.test.assert_eq("self", asked(mut b, "select pg_cancel_backend(pg_backend_pid())"), "57014")
+        std.test.assert_eq("fresh statement", asked(mut b, "select 1"), "1")
+    }
+}
+
+priv fn sleep_or_cancel(db: Db, over: std.sync.Atomic<u64>, who: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(c) = try db.connect() else {
+        over.store(1, .Release)
+        return "no connection"
+    }
+    defer c.close()
+    if who == 0 {
+        let code = asked(mut c, "select pg_sleep(3)")
+        over.store(1, .Release)
+        return "$code/${asked(mut c, "select 9")}"
+    }
+    // Synchronize on the actual wait, without guessing when the sleeper started.
+    while over.load(.Acquire) == 0 {
+        let sent = asked(mut c, "select pg_cancel_backend(pid) from pg_stat_activity where wait_event = 'PgSleep'")
+        if !sent.is_empty() { return sent }
+    }
+    "missed the sleep"
+}
+
+test "pg_cancel_backend wakes a sleeping library connection on another thread" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let over = std.sync.Atomic.new<u64>(0)
+        let said = std.tasks.for_n_bounded(2, 2, { who => sleep_or_cancel(db, over, who) })
+        std.test.assert_eq("canceled and reused", std.text.join(said, "/"), "57014/9/t")
+    }
+}
+
 test "a connection sleeps, and its advisory locks go when it closes" {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
         let db = open("app.db", FEW)?

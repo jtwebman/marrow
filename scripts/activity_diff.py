@@ -64,6 +64,34 @@ def check(port, clients):
             conn.execute("rollback")
         expect("idle", "Client", "ClientRead", "rollback")
 
+        # One statement must wake every waiter while the original lock is still held.
+        for conn, _, _ in sessions.values():
+            conn.execute("begin")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=clients) as pool:
+            observer.execute("select pg_advisory_lock(57481)")
+            try:
+                pending = [pool.submit(c.execute, sql) for c, _, sql in sessions.values()]
+                expect("active", "Lock", "advisory", None, pending)
+                canceled = observer.execute("""
+                    select pid, pg_cancel_backend(pid) from pg_stat_activity
+                    where application_name like 'marrow-observed-%'
+                      and wait_event = 'advisory'
+                    order by application_name
+                """).fetchall()
+                assert canceled == [(pid, True) for _, pid, _ in sessions.values()], canceled
+                _, waiting = concurrent.futures.wait(pending, timeout=15)
+                assert not waiting, f"{port} {len(waiting)} clients still waiting after cancellation"
+                for future in pending:
+                    error = future.exception()
+                    assert isinstance(error, psycopg.errors.QueryCanceled), error
+            finally:
+                observer.execute("select pg_advisory_unlock(57481)")
+        for conn, pid, _ in sessions.values():
+            conn.execute("rollback")
+            assert conn.execute("select pg_backend_pid()").fetchone() == (pid,)
+        expect("idle", "Client", "ClientRead", "select pg_backend_pid()")
+        print(f"{port} all {clients} canceled with 57014 and reused", flush=True)
+
 
 if __name__ == "__main__":
     for arg in sys.argv[1:]:
