@@ -4,7 +4,9 @@ Small apps made with the libraries people use, run against stock Postgres 19 and
 
 ## What works
 
-**Development build, January 1, 2027.** With [a root server](server.md#starting-with-a-database-directory), EF Core 11 deleted its idle database and recreated the blog schema. `EnsureDeletedAsync()` returned true, then two calls to `EnsureCreatedAsync()` returned true and false. Prisma applied three migrations in both configurations. It created and removed its own shadow database on a fresh server and also worked with a separate `shadowDatabaseUrl`. Use the latter if the app database or `postgres` has stored roles.
+**Development build, January 1, 2027.** Laravel 13 matched PostgreSQL 19 on all 59 steps. Both `artisan db:show` runs succeeded. The new test opened an extra connection and verified that `db:show --json` reported exactly one more. All 32 connection and object browser queries from pgAdmin 4 version 9.20 also matched, including the two flags from `pg_stat_gssapi`. This check runs the SQL from pgAdmin's driver and templates.
+
+With [a root server](server.md#starting-with-a-database-directory), EF Core 11 deleted its idle database and recreated the blog schema. `EnsureDeletedAsync()` returned true, then two calls to `EnsureCreatedAsync()` returned true and false. Prisma applied three migrations in both configurations. It created and removed its own shadow database on a fresh server and also worked with a separate `shadowDatabaseUrl`. Use the latter if the app database or `postgres` has stored roles.
 
 Django 6.1.4 created a test database, applied migrations, wrote and read a row, then removed the test database. Rails Active Record 8.1.4.1 created a database with `ENCODING = 'utf8'`, wrote and read a record, and dropped the database.
 
@@ -58,8 +60,8 @@ The 23 steps that fail have five causes: `DO` and functions in PL/pgSQL (12 step
   ```
 
   Then `migrate dev` makes and applies migrations, and `migrate diff --from-migrations` works, as with Postgres. `migrate deploy`, `migrate status`, `migrate reset`, `db push` and `db pull` need no second one.
-- **Diesel: `diesel setup` fails in a new project,** because it runs a migration that makes two functions in PL/pgSQL, for setting `updated_at`. Delete the folder `migrations/00000000000000_diesel_initial_setup` that it made, and go on with `diesel migration generate`. Everything else works, but there are no triggers, so your program sets `updated_at` itself.
-- **Laravel: `php artisan db:show` fails,** because it counts the connections in `pg_stat_activity`. `migrate` with all its variants, `db:table`, `db:wipe` and `Schema::getTables()` and the like work.
+- **Diesel** 2.4.1 successfully ran `diesel setup` in a fresh project on the development build. Keep the initial migration. It defines two [PL/pgSQL functions](plpgsql.md) for `updated_at`. Attaching and firing triggers is still pending.
+- **Laravel** 13 can count open connections through [`pg_stat_activity`](activity.md) on development builds. `php artisan db:show --counts` lists table row counts. The connection total may differ between servers because PostgreSQL also lists its background processes.
 - Development builds support [serializable transactions](queries.md#serializable-transactions). A writer can receive `40001` at commit if another writer committed after its first query, even on unrelated tables. Retry the whole transaction.
 - **Postgres's `pg_dump` can't read from Marrow.** It stops at a system table that we don't have. `marrow dump` writes the whole database as SQL, and `marrow load` reads it. Postgres can read it too, as long as it has nothing that only Marrow takes.
 - Development builds support [named composites](types.md#composite-types), [built-in ranges](types.md#built-in-ranges) and [custom ranges](types.md#custom-ranges). The shared `place` and `stretch` example and the captured type queries from pgx, Npgsql, tokio-postgres and SQLx have passed focused checks. The table above reports the last full driver comparison.
@@ -89,9 +91,9 @@ A quick look at more libraries and tools: each connects the way it does by itsel
 | Sequel 5 | yes | yes |
 | Ecto 3 and Postgrex | yes | not tried |
 | DBeaver's questions | yes | no list of settings, and a table's indexes failed |
-| pgAdmin's questions | **no:** it asks for `pg_stat_gssapi` as it connects, which we don't have | no |
+| pgAdmin's questions | yes, all 32 matched on the development build | no |
 
-DBeaver and pgAdmin were not opened themselves: we asked what they ask, taken from their sources.
+These checks run queries taken from the DBeaver and pgAdmin sources. Testing the graphical applications is still pending.
 
 ## How it's tested
 

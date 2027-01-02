@@ -212,6 +212,22 @@ $does = [
     'tools' => function () {
         step('artisan migrate:status', fn () => shown('migrate:status'));
         step('artisan db:show', fn () => shown('db:show', '--counts'));
+        step('artisan db:show open connections', function () {
+            // PostgreSQL also counts background processes. Compare the change seen by Artisan.
+            $count = function (): int {
+                $data = json_decode(implode("\n", artisan('db:show', '--json')), true, flags: JSON_THROW_ON_ERROR);
+
+                return $data['platform']['open_connections'];
+            };
+            $before = $count();
+            $probe = DB::build(config('database.connections.'.config('database.default')));
+            try {
+                $probe->selectOne('select 1');
+                show($count() - $before);
+            } finally {
+                $probe->disconnect();
+            }
+        });
         step('Schema::getColumns', fn () => show(Schema::getColumns('posts')));
         step('Schema::getIndexes', fn () => show(Schema::getIndexes('posts')));
         step('Schema::getForeignKeys', fn () => show(Schema::getForeignKeys('posts')));

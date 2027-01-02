@@ -67,7 +67,7 @@ def main():
     db.execute("create table notes_pgadmin (id serial primary key, body varchar(80) unique default 'x', other int references notes_pgadmin, check (id > 0))")
     db.execute("create view notes_seen as select id, body from notes_pgadmin")
     for i, sql in enumerate(first_questions()):
-        told(f"connect, question {i + 1}", sql, lambda rows: "ok" if i == 1 or any("encrypted" in r for r in rows) else [[v for k, v in r.items() if k not in ("did", "id")] for r in rows])
+        told(f"connect, question {i + 1}", sql, lambda rows: "ok" if i == 1 else [[v for k, v in r.items() if k not in ("did", "id")] for r in rows])
     ids = db.execute("select (select oid from pg_database where datname = current_database()) as did, 'public'::regnamespace::oid::int as scid, 'notes_pgadmin'::regclass::oid::int as tid, 'notes_seen'::regclass::oid::int as vid").fetchone()
 
     def names(rows):
