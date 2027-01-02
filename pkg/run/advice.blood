@@ -4,7 +4,24 @@ namespace run
 /// Deliver one wakeup outside the evaluator, then resume the very same inquiry.
 /// A retry must never cancel a second statement.
 @derive(Copy)
-enum Cancel { No, Ring(store.Ear), Sent }
+struct ExitWait { target: store.Backend, caller: store.Ear }
+
+@derive(Copy)
+enum Cancel {
+    No
+    Ring(store.Ear)
+    Terminate { to: store.Ear, wait: Option<ExitWait> }
+    Waiting(ExitWait)
+    Sent
+}
+
+/// Also used on statement cancellation, so an abandoned wait never leaks a wakeup.
+fn Cancel.withdraw(x: Cancel, s: store.Store) {
+    match x {
+        .Waiting(w) | .Terminate { wait: .Some(w), .. } => { let _ = s.departed(w.target, .Some(w.caller)) }
+        _ => ()
+    }
+}
 
 pub fn Client.take_cancel_call(mut c: Client) -> Option<store.Ear> {
     let .Ring(ear) = c.clerk.cancel else { return .None }
@@ -12,21 +29,67 @@ pub fn Client.take_cancel_call(mut c: Client) -> Option<store.Ear> {
     .Some(ear)
 }
 
-fn Client.cancel_backend(mut c: Client, s: store.Store, mut w: store.Worker, pid: i32) -> types.Value fails { store.Stop, expr.Error } {
+/// The host handles this once, even if the inquiry later resumes several times.
+pub fn Client.take_termination(mut c: Client) -> Option<store.Ear> {
+    let .Terminate { to, wait } = c.clerk.cancel else { return .None }
+    c.clerk.cancel = if wait is .Some(x) { .Waiting(x) } else { .Sent }
+    .Some(to)
+}
+
+/// A regular wakeup is only a hint. A different connection may now have the PID.
+pub fn Client.wake_on_exit(mut c: Client, s: store.Store) -> bool {
+    if c.clerk.cancel is .Waiting(x) && s.departed(x.target) {
+        c.wake()
+        return true
+    }
+    false
+}
+
+fn Client.cancel_backend(mut c: Client, s: store.Store, mut w: store.Worker, pid: i32, terminate: bool, timeout: i64) -> types.Value fails { store.Stop, expr.Error } {
+    if timeout < 0 { fail refused("22003", "\"timeout\" must not be negative") }
     if c.clerk.cancel is .Sent {
         c.clerk.cancel = .No
         return .Bool(true)
     }
+    if c.clerk.cancel is .Waiting(x) {
+        // Check before parking too, in case the target left before we could wait.
+        let expired = c.clerk.napping is .Over
+        let gone = s.departed(x.target, if expired { .Some(x.caller) } else { .None })
+        if !gone && !expired {
+            c.clerk.napping = .Asleep { nap: .For { micros: timeout.saturating_mul(1000) } }
+            fail .Again
+        }
+        c.clerk.napping = .No
+        c.clerk.cancel = .No
+        if !gone { c.warn("01000", "backend with PID $pid did not terminate within $timeout milliseconds") }
+        return .Bool(gone)
+    }
+    if terminate && c.session.lodges_as == 0 {
+        fail refused("0A000", "pg_terminate_backend requires a server connection")
+    }
     if pid > 0 && s.backend(pid.to_u32()) is .Some(target) {
-        c.may_cancel(s, mut w, target.role)?
-        if target.session == c.session.number { fail refused("57014", "canceling statement due to user request") }
-        match s.cancel_query(target) {
-            .Quiet => return .Bool(true)
-            .Wake(ear) => {
-                c.clerk.cancel = .Ring(ear)
-                fail .Again
+        c.may_cancel(s, mut w, target.role, terminate)?
+        if terminate {
+            let waits = timeout > 0 && target.session != c.session.number
+            match s.termination_address(target, if waits { .Some(c.ear) } else { .None }) {
+                .NoMemory => fail expr.out_of_memory()
+                .Send(to) => {
+                    let wait: Option<ExitWait> = if waits { .Some(ExitWait { target, caller: c.ear }) } else { .None }
+                    c.clerk.cancel = .Terminate { to, wait }
+                    fail .Again
+                }
+                .Gone => ()
             }
-            .Gone => ()
+        } else {
+            if target.session == c.session.number { fail refused("57014", "canceling statement due to user request") }
+            match s.cancel_query(target) {
+                .Quiet => return .Bool(true)
+                .Wake(ear) => {
+                    c.clerk.cancel = .Ring(ear)
+                    fail .Again
+                }
+                .Gone => ()
+            }
         }
     }
     c.warn("01000", "PID $pid is not a PostgreSQL backend process")
