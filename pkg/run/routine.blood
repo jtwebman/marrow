@@ -1,0 +1,137 @@
+/// A standalone call evaluates its arguments as one row. The body then
+/// shares the PL/pgSQL driver, transaction and invoker of the calling statement.
+namespace run
+
+struct Standalone { call: sql.Call, at: u32, procedure: bool, alias: Option<sql.Text> }
+struct Returning { name: str, of: types.Type, said: Promise, sql_body: bool, read_only: bool }
+
+/// Leave all other query shapes to the regular planner. In particular, a
+/// clause that could suppress evaluation must never be silently discarded.
+fn standalone(ast: sql.Ast, stmt: sql.Id<sql.Stmt>, x: catalog.Session) -> Option<Standalone> {
+    let (id, procedure, alias): (sql.Id<sql.Expr>, bool, Option<sql.Text>) = match ast.stmt(stmt) {
+        .CallRoutine { call } => (call, true, .None)
+        .Select { select } => {
+            let q = ast.select(select)
+            if q.order_by.len != 0 || q.offset.is_some() || q.limit.is_some() || q.with.len != 0 || q.locks.len != 0 { return .None }
+            let .Query { distinct: .No, targets, sources, filter: .None, group_by, having: .None, windows, .. } = q.body else { return .None }
+            if targets.len != 1 || sources.len != 0 || group_by.len != 0 || windows.len != 0 { return .None }
+            let t = ast.target(ast.item(targets, 0))
+            (t.expr, false, t.name)
+        }
+        _ => return .None
+    }
+    let n = ast.node(id)
+    let .Call { call } = n.expr else { return .None }
+    let f = ast.call(call)
+    if !procedure {
+        if f.star || f.distinct || f.variadic || f.order_by.len != 0 || f.filter.is_some() || f.over.is_some() || f.nulls != .Default { return .None }
+        if f.function.len == 1 && !x.path.contains("pg_catalog") && expr.is_function(ast.name(f.function, 0)) { return .None }
+        if f.function.len == 2 && ast.name(f.function, 0) == "pg_catalog" { return .None }
+    }
+    .Some(Standalone { call: f, at: n.at, procedure, alias })
+}
+
+fn Client.plan_inputs(mut c: Client, s: store.Store, ast: sql.Ast, usual: types.Env, call: Standalone, choices: [expr.RoutineInput]) -> (u32, Plan, Vec<Need>) fails { expr.Error } {
+    let most: u64 = 0
+    loop {
+        most = c.allow(s, ast, most)?
+        let env = types.Env { most, ..usual.clone() }
+        let params = if c.promise is .Some(said) {
+            expr.Params.promised(c.known.clone() ?? [], said.params, said.declared, env)
+        } else if c.known is .Some(known) { expr.Params.of(known).named(c.names.clone(), c.clash) } else { expr.Params.none() }
+        match try c.bound_inputs(ast, env, params, call, choices) {
+            .Ok(result) => return result
+            .Err(e) => if e.code != "53200" { fail e }
+        }
+    }
+}
+
+priv fn Client.bound_inputs(c: Client, ast: sql.Ast, env: types.Env, params: expr.Params, call: Standalone, choices: [expr.RoutineInput]) -> (u32, Plan, Vec<Need>) fails { expr.Error } {
+    let set = Setting.new(c.sources, params, env, c.built)?
+    let b = expr.Binder.over(ast, c.sources.views, expr.Scope {}, params, set.env)
+    b.know(std.mem.take(mut set.named))
+    let (id, targets) = b.routine_inputs(call.call, call.at, choices, call.procedure)?
+    let needs = needs_of([], [], ast, c.stmt, c.sources, b.read)
+    let t = (move b).finish()?
+    let rows = std.mem.replace(mut t.row_kinds, types.RowKinds {})
+    t.spend(rows.weight())?
+    let q = Query { rows, ..compile_whole(expr.Checked.new(targets), mut t, set)? }
+    (id, .Query(q), needs)
+}
+
+/// Read at definition and at execution. Only the source text is kept on disk.
+priv fn read_body(s: store.Store, body: str, name: str, inputs: [str], kind: plpgsql.Body, mut paid: u64) -> plpgsql.Program fails { expr.Error } {
+    let most = pay_to_try(s, mut paid, 0, std.num.max(TO_PLAN, 16 * body.len()), TO_PLAN) ?? fail expr.out_of_memory()
+    loop {
+        match try plpgsql.read_routine(body, most, name, inputs, kind) {
+            .Ok(program) => return program
+            .Err(m) => if m.code != "53200" {
+                let language = if kind is .Sql { .. } { "SQL" } else { "PL/pgSQL" }
+                fail expr.Error { code: m.code.clone(), message: m.message.clone(), detail: m.detail.clone(), hint: m.hint.clone(), position: 0, context: "compilation of $language function \"$name\" near line ${m.line}" }
+            }
+        }
+        most = pay_more(s, mut paid, most) ?? fail expr.out_of_memory()
+    }
+}
+
+fn check_body(s: store.Store, ast: sql.Ast, r: sql.CreateRoutine) fails { expr.Error } {
+    let language = ast.text(r.language)
+    if language != "sql" && language != "plpgsql" { return }
+    let names = catalog.routine_names(ast, r.params)?
+    let returns = if r.returns is .Some(t) { !(ast.type_name(t).base is .Named(n) && ast.name(n, n.len - 1) == "void") } else { false }
+    let paid: u64 = 0
+    let kind: plpgsql.Body = if catalog.returns_trigger(ast, r) && language == "plpgsql" { .Trigger } else if language == "sql" { .Sql { returns } } else { .Block { returns } }
+    let got = try read_body(s, ast.text(r.body), ast.name(r.name, r.name.len - 1), names, kind, mut paid)
+    let _ = pay(s, mut paid, 0)
+    if got is .Err(e) { fail e }
+}
+
+fn Client.enter_routine(mut c: Client, s: store.Store, mut out: Batch) {
+    let .Some(boxed) = std.mem.take(mut c.invoking) else { return c.refuse(damaged_file()) }
+    let r = boxed.take()
+    let .Some(said) = std.mem.take(mut c.outline) else { return c.refuse(damaged_file()) }
+    let values = std.mem.take(mut out.values)
+    out.clear(s)
+    c.planned = .None
+    c.close_work(s)
+    if values.len() != r.inputs.len() { return c.refuse(damaged_file()) }
+    if r.strict && values.any({ v => v.is_null() }) {
+        c.outline = .Some(said)
+        c.returned = .Some(.Null)
+        c.doing = .Result
+        return
+    }
+    if c.plays.len() + (if c.inside { 1 } else { 0 }) >= MOST_PLAYS { return c.refuse(refused("54001", "stack depth limit exceeded")) }
+    let Ok(blank) = try sql.parse("") else { return c.refuse(damaged_file()) }
+    let paid: u64 = 0
+    let sql_body = r.language == "sql"
+    let .Scalar(of) = r.result else { return c.refuse(damaged_file()) }
+    let returns = !(of is .Void)
+    let kind: plpgsql.Body = if sql_body { .Sql { returns } } else { .Block { returns } }
+    let program = read_body(s, r.body, r.name, r.names, kind, mut paid) catch {
+        e => {
+            let _ = pay(s, mut paid, 0)
+            return c.refuse(e)
+        }
+    }
+    let outer = Outer { savepoints: c.savepoints.len(), more: c.more, holds: c.holds, in_batch: c.in_batch, until: c.until }
+    let p = Play.new(program, c.session.env, outer, blank)
+    p.paid = paid
+    p.fixed += r.name.len() + std.mem.size_of<Returning>() + 2 * said.params.len() * std.mem.size_of<types.Type>()
+    p.returning = .Some(Box.new(Returning { name: r.name, of, said, sql_body, read_only: r.volatility != .Volatile }))
+    p.add_slot(Slot { of: simple_type(.Bool), value: .Bool(false), record: .None })
+    for i in 0..values.len() {
+        p.add_slot(Slot { of: simple_type(r.inputs[i]), value: std.mem.replace(mut values[i], .Null), record: .None })
+    }
+    if (try p.pay(s)) is .Err(e) {
+        p.close(s)
+        return c.refuse(e)
+    }
+    c.plays.push(p)
+}
+
+fn Play.check_writes(p: Play, ast: sql.Ast, id: sql.Id<sql.Stmt>) fails { expr.Error } {
+    if p.returning is .Some(r) && r.view().read_only && !(kind_of(ast, id) is .Reads) {
+        fail refused("0A000", "${word_for(ast.stmt(id), ast)} is not allowed in a non-volatile function")
+    }
+}

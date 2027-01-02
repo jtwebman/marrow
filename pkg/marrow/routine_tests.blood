@@ -169,3 +169,152 @@ test "routine body and signature recover together after a crash or failed flush"
         faultdisk.sweep(faultdisk.Plan { faults: [.CutBefore, .Error], seeds: 2 }).expect_passed()
     }
 }
+
+test "routine calls bind names, positions, overloads and prepared inputs" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("calls.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        routine_commands(mut c, [
+            ("create function answer() returns integer language sql as 'select 42'", "CREATE FUNCTION")
+            ("create function add_pair(x integer, y integer) returns int language sql as 'select 10*x+$2'", "CREATE FUNCTION")
+            ("create function add_pair(text, text) returns text language sql as 'select $1||$2'", "CREATE FUNCTION")
+            ("create function twice(x integer) returns int language plpgsql as 'begin if x is null then return -1; end if; return x + $1; end'", "CREATE FUNCTION")
+        ])
+        says(mut c, "select answer()", "42")
+        says(mut c, "select add_pair(2, 1+2)", "23")
+        says(mut c, "select add_pair(y=>2, x=>3)", "32")
+        says(mut c, "select add_pair('hello', ' world')", "hello world")
+        says(mut c, "select twice(null)", "-1")
+        let got = c.query("select public.twice($1) as doubled", [.Int4(21)])?
+        std.test.assert_eq("alias", got.columns[0].name, "doubled")
+        std.test.assert_eq("value", shown(got), "42")
+        says(mut c, "prepare pair(int, int) as select add_pair($1, $2)", "PREPARE")
+        says(mut c, "execute pair(7, 3)", "73")
+        says(mut c, "create or replace function add_pair(x integer, y integer) returns int language sql as 'select x+y'", "CREATE FUNCTION")
+        says(mut c, "execute pair(7, 3)", "10")
+        routine_commands(mut c, [
+            ("call answer()", "42809")
+            ("call absent(1)", "42883")
+            ("select add_pair(1)", "42883")
+            ("create function broken() returns int language plpgsql as 'begin return 1;'", "42601")
+            ("create function missing() returns int language plpgsql as 'begin null; end'", "CREATE FUNCTION")
+            ("select missing()", "2F005")
+        ])
+    }
+}
+
+test "routine calls keep the transaction, perform changes and return only the first row" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("changes.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("create table log(n int); create procedure record_n(x int) language sql as 'insert into log values (x)'; create procedure record_pair(n int) language plpgsql as 'begin call record_n(n); call record_n(n+1); end'; create function write_n(x int) returns int language sql strict as 'insert into log values (x), (x+1) returning n'; create function first_n() returns int language sql as 'select n from log order by n'")?
+        says(mut c, "select first_n()", "null")
+        says(mut c, "select write_n(null)", "null")
+        says(mut c, "select count(*) from log", "0")
+        says(mut c, "begin", "BEGIN")
+        says(mut c, "call record_pair(4)", "CALL")
+        says(mut c, "select write_n(8)", "8")
+        says(mut c, "select n from log order by n", "4/5/8/9")
+        says(mut c, "select first_n()", "4")
+        says(mut c, "rollback", "ROLLBACK")
+        says(mut c, "select count(*) from log", "0")
+        routine_commands(mut c, [
+            ("create function bad_write() returns void language sql stable as 'insert into log values (1)'", "CREATE FUNCTION")
+            ("select bad_write()", "0A000")
+            ("select record_n(1)", "42809")
+            ("begin read only", "BEGIN")
+            ("call record_n(7)", "25006")
+            ("rollback", "ROLLBACK")
+        ])
+        says(mut c, "select count(*) from log", "0")
+    }
+}
+
+test "routine grants apply to a single signature and to every matching kind in a schema" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("execute.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("create role caller; create schema api; grant usage on schema api to caller; create function api.f(x int) returns int language sql as 'select x'; create function api.f() returns int language sql as 'select 99'; create procedure api.p() language sql as 'select 1'")?
+        routine_commands(mut c, [
+            ("revoke execute on all routines in schema api from public", "REVOKE")
+            ("grant execute on function api.f(int) to caller", "GRANT")
+            ("set role caller", "SET")
+            ("select api.f(8)", "8")
+            ("select api.f()", "42501")
+            ("call api.p()", "42501")
+            ("reset role", "RESET")
+            ("grant execute on all procedures in schema api to caller", "GRANT")
+            ("revoke execute on routine api.f(integer) from caller", "REVOKE")
+            ("set role caller", "SET")
+            ("select api.f(8)", "42501")
+            ("call api.p()", "CALL")
+            ("select api.f()", "42501")
+            ("reset role", "RESET")
+            ("grant execute on all functions in schema api to caller", "GRANT")
+            ("set role caller", "SET")
+            ("select api.f()", "99")
+        ])
+    }
+}
+
+test "routine definitions for trigger functions keep the pseudo-type through a dump" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("triggers.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let create = "create function touch_row() returns trigger language plpgsql as 'begin if new is distinct from old and new.updated_at is not distinct from old.updated_at then new.updated_at := current_timestamp; end if; return new; end;'"
+        let query = "select prorettype, pg_get_function_result(oid) from pg_proc where proname='touch_row'"
+        says(mut c, create, "CREATE FUNCTION")
+        says(mut c, query, "2279|trigger")
+        routine_commands(mut c, [
+            ("select touch_row()", "0A000")
+            ("create or replace function touch_row() returns void language plpgsql as 'begin return; end'", "42P13")
+            ("create function bad_args(n int) returns trigger language plpgsql as 'begin return new; end'", "42P13")
+            ("create function bad_lang() returns trigger language sql as 'select 1'", "42P13")
+        ])
+        let script = c.definitions()?
+        says(mut c, "drop function touch_row()", "DROP FUNCTION")
+        let _ = c.run(script.finish)?
+        says(mut c, query, "2279|trigger")
+    }
+}
+
+test "routine execute rights follow a revoke even with an earlier transaction snapshot" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("revoke.db", FEW)?
+        defer db.close()
+        let owner = db.connect()?
+        defer owner.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = owner.run("create role visitor; create function answer() returns int language sql as 'select 42'")?
+        let _ = c.run("set role visitor; begin isolation level repeatable read")?
+        says(mut c, "select answer()", "42")
+        says(mut owner, "revoke execute on function answer() from public", "REVOKE")
+        std.test.assert_eq("revoked", asked(mut c, "select answer()"), "42501")
+        says(mut c, "rollback", "ROLLBACK")
+    }
+}
+
+test "routine statements resolve the current table and report their own SQL on errors" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("names.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let _ = c.run("create table points(n integer); insert into points values(14); create function latest() returns int language sql as 'select max(n) from points'")?
+        says(mut c, "select latest()", "14")
+        says(mut c, "drop table points", "DROP TABLE")
+        let missing = try c.query("select latest()", [])
+        assert missing is .Err(e) && e.code == "42P01" && e.context.contains("select max(n) from points") && e.context.contains("SQL function latest") && !e.context.contains("PL/pgSQL")
+        let _ = c.run("create table points(n int); insert into points values(31)")?
+        says(mut c, "select latest()", "31")
+    }
+}

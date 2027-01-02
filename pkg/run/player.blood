@@ -9,7 +9,7 @@ namespace run
 priv const TURN: u64 = 256
 priv const HEAVY: u64 = 64
 /// How many blocks can run in one another.
-priv const MOST_PLAYS: u64 = 100
+const MOST_PLAYS: u64 = 100
 /// How many rows a loop fetches at a time, as in Postgres.
 priv const FETCHED: u64 = 50
 
@@ -126,7 +126,14 @@ priv fn Client.end_play(mut c: Client, s: store.Store, move p: Play, move error:
     c.planned = .None
     c.outline = .None
     c.names.clear()
-    if error is .Some(e) { c.refuse(expr.Error { position: 0, ..e }) } else { c.finish_with("DO") }
+    if error is .Some(e) { return c.refuse(expr.Error { position: 0, ..e }) }
+    let .Some(boxed) = std.mem.take(mut p.returning) else { return c.finish_with("DO") }
+    let r = boxed.take()
+    let gives_rows = r.said.gives_rows
+    c.outline = .Some(r.said)
+    if !gives_rows { return c.finish_with("CALL") }
+    if r.of is .Void { c.returned = .Some(.Text("")) }
+    c.doing = .Result
 }
 
 /// Drops all that run, because their transaction is gone.
@@ -298,8 +305,10 @@ priv fn Play.located(mut p: Play, program: plpgsql.Program, move e: expr.Error) 
 }
 
 priv fn Play.place(p: Play, program: plpgsql.Program) -> str {
-    if p.slots.len() < program.vars.len() { return "PL/pgSQL function inline_code_block line ${program.vars[p.slots.len()].line} during declarations" }
-    "PL/pgSQL function inline_code_block line ${p.line} at ${name_of(program.steps[p.now].does)}"
+    let name = if p.returning is .Some(r) { r.view().name.clone() } else { "inline_code_block" }
+    if p.returning is .Some(r) && r.view().sql_body { return "SQL function $name statement ${p.now + 1}" }
+    if p.slots.len() < program.vars.len() { return "PL/pgSQL function $name line ${program.vars[p.slots.len()].line} during declarations" }
+    "PL/pgSQL function $name line ${p.line} at ${name_of(program.steps[p.now].does)}"
 }
 
 /// Looks for a handler. If there's one, the transaction goes back to where its block began, and else the block is over.
@@ -348,6 +357,8 @@ priv fn Client.start_for(mut c: Client, p: Play, stmt: sql.Id<sql.Stmt>) {
 
 /// Starts a piece of the block, with the values that its names have.
 priv fn Client.run_piece(mut c: Client, s: store.Store, mut p: Play, program: plpgsql.Program, i: u64, purpose: Purpose) fails { expr.Error } {
+    let piece: view plpgsql.Piece = program.pieces[i]
+    p.check_writes(piece.ast, piece.ast.statements[0].stmt)?
     let uses: [plpgsql.Use] = program.pieces[i].uses
     let known: Vec<Option<types.Type>> = []
     let params: Vec<types.Value> = []
@@ -384,7 +395,7 @@ priv fn Client.run_piece(mut c: Client, s: store.Store, mut p: Play, program: pl
 priv fn Client.limit_for(mut c: Client, mut p: Play, purpose: Purpose, kind: Kind, is_strict: bool) {
     let pauses = kind is .Reads | .Locks
     if purpose is .Loop && pauses { c.opens = .Some(.Loop) }
-    p.batch.take_at_most(if !pauses { .None } else if purpose is .Value || purpose is .Into && is_strict { .Some(2) } else if purpose is .Into { .Some(1) } else { .None })
+    p.batch.take_at_most(if !pauses { .None } else if purpose is .Value || purpose is .Into && is_strict { .Some(2) } else if purpose is .Into | .First { .Some(1) } else { .None })
 }
 
 priv fn Play.is_strict(p: Play, program: plpgsql.Program) -> bool { if program.steps[p.at].does is .Run { is_strict, .. } | .Execute { is_strict, .. } { is_strict } else { false } }
@@ -414,6 +425,7 @@ priv fn Client.ask_type(mut c: Client, s: store.Store, mut p: Play, v: plpgsql.V
 /// Starts the next statement of a text.
 priv fn Client.run_text(mut c: Client, s: store.Store, mut p: Play, program: plpgsql.Program, move ast: sql.Ast, i: u64, move text: str, move known: Vec<Option<types.Type>>, move params: Vec<types.Value>, purpose: Purpose) fails { expr.Error } {
     let stmt = ast.statements[i].stmt
+    p.check_writes(ast, stmt)?
     match ast.stmt(stmt) {
         .Begin { .. } | .Commit { .. } | .Rollback { .. } | .Savepoint { .. } | .Release { .. } | .RollbackTo { .. } => fail refused("0A000", "EXECUTE of transaction commands is not implemented")
         .Copy(x) => if x.file is .Client { fail no_copy() }
@@ -433,7 +445,7 @@ priv fn Client.use_rows(mut c: Client, s: store.Store, mut p: Play) fails { stor
         _ => .Into
     }
     match purpose {
-        .Value | .Into => {
+        .Value | .First | .Into => {
             if p.seen == 0 {
                 p.borrow(s, weigh(p.batch.row(0)))?
                 p.row = p.batch.row(0).to_vec()
@@ -558,8 +570,9 @@ priv fn without_count(tag: str) -> str {
 priv fn Client.use_result(mut c: Client, s: store.Store, mut p: Play, program: plpgsql.Program, purpose: Purpose, tag: str, outputs: [Output], gives_rows: bool) fails { expr.Error } {
     let count = counted(tag)
     match purpose {
-        .Value => {
-            if p.seen > 1 { fail refused("21000", "query returned more than one row") }
+        .Value | .First => {
+            if purpose is .First && outputs.len != 1 { fail refused("42P13", "return type mismatch in function declared to return a single value") }
+            if p.seen > 1 && purpose is .Value { fail refused("21000", "query returned more than one row") }
             if outputs.len != 1 { fail refused("42601", "query returned ${outputs.len} columns") }
             p.got.push(Got { value: if p.row.is_empty() { .Null } else { p.row[0].clone() }, of: outputs[0].declared().declared() })
             p.row.clear()
@@ -716,6 +729,7 @@ priv fn next_piece(x: plpgsql.Does, got: [Got]) -> Option<u32> {
             all
         }
         .Keep { from, .. } => [from]
+        .Return { query, .. } => [query]
         .Unless { cond, .. } => [cond]
         .Count { from, until, by, .. } => if by is .Some(step) { [from, until, step] } else { [from, until] }
         .RowsOf { text, using } | .Execute { text, using, .. } => {
@@ -760,7 +774,8 @@ priv fn Client.do_step(mut c: Client, s: store.Store, mut p: Play, program: plpg
     p.now = p.at
     p.line = step.line
     if next_piece(step.does, p.got) is .Some(i) {
-        c.run_piece(s, mut p, program, i.to_u64(), .Value)?
+        let purpose: Purpose = if step.does is .Return { sql_body: true, .. } { .First } else { .Value }
+        c.run_piece(s, mut p, program, i.to_u64(), purpose)?
         return .On
     }
     match step.does {
@@ -835,7 +850,20 @@ priv fn Client.do_step(mut c: Client, s: store.Store, mut p: Play, program: plpg
             p.go_on()
         }
         .NoCase => fail expr.Error { hint: "CASE statement is missing ELSE part.", ..refused("20000", "case not found") }
-        .End => return .Over
+        .Return { sql_body, .. } => {
+            let .Some(r) = p.returning else { fail damaged_file() }
+            let of = r.view().of
+            let got: view Got = p.got[0]
+            if sql_body && got.of != of && !(types.cast_context(got.of, of) is .Some(.Implicit | .Assignment)) {
+                fail refused("42P13", "return type mismatch in function declared to return ${of.name()}")
+            }
+            c.returned = .Some(fitted(got.value, got.of, simple_type(of), p.env)?)
+            return .Over
+        }
+        .End => {
+            if p.returning is .Some(r) && !(r.view().of is .Void) { fail refused("2F005", "control reached end of function without RETURN") }
+            return .Over
+        }
     }
     p.pay(s)?
     .On
