@@ -57,6 +57,8 @@ Run `marrow guide` to list topics. The guide works without a database or server.
 marrow guide select
 marrow guide create table
 marrow guide statements
+marrow guide pg_stat_activity
+marrow guide marrow_health
 marrow guide types
 marrow guide functions
 marrow guide function length
@@ -64,7 +66,7 @@ marrow guide timestamp with time zone
 marrow guide --json int4
 ```
 
-Statement topics include a runnable example and notes on supported syntax. Start with an empty database when trying an example. Some examples create tables or change rows. The guide only prints the SQL.
+Statement and view topics include runnable examples. Use `marrow guide pg_stat_activity` to see how to find waiting queries and open transactions. Use `marrow guide marrow_health` to check connections and memory and disk usage. Start with an empty database when trying an example. Some examples create tables or change rows. The guide only prints the SQL.
 
 Type lookup accepts the same names as queries do, including aliases and array names. A type entry shows its SQL and catalog names, the numeric identifier a driver sees, where you can use it, whether it supports equality and ordering, and its array type when available. The guide describes the underlying type for names with a length or precision such as `varchar(30)`. Use [`marrow docs`](#documenting-a-database) for types defined in a particular database.
 
