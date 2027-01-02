@@ -34,6 +34,21 @@ Use `WITH UNIQUE KEYS` to reject duplicate keys, even if a field would be omitte
 
 Run `marrow guide json_array` or `marrow guide json_object` for examples without opening a database. The existing `json_object(text[])` and `json_object(text[], text[])` functions still build objects from arrays.
 
+### Building an array from a query
+
+Put a single-column query inside `JSON_ARRAY` to make one document from its rows. Put `ORDER BY` in that query to choose the order in the document.
+
+```sql
+SELECT JSON_ARRAY(
+    SELECT JSON_OBJECT('id' VALUE id, 'label' VALUE label)
+    FROM (VALUES (2, 'tea'), (1, 'coffee')) AS items(id, label)
+    ORDER BY id
+    RETURNING jsonb
+);
+```
+
+A query with no rows gives `[]`. SQL nulls are skipped. To parse text as JSON, put `FORMAT JSON` after the query. For instance, `SELECT JSON_ARRAY(SELECT 'null' FORMAT JSON)` gives `[null]`. When the column already has type `jsonb`, the result defaults to `jsonb`.
+
 ### Validating an import
 
 Use `IS JSON` to check text before casting it. Add `OBJECT`, `ARRAY` or `SCALAR` to require a specific shape. `IS JSON VALUE` accepts any JSON value. Malformed text returns false. SQL `NULL` gives SQL `NULL` for both `IS JSON` and `IS NOT JSON`. The text `'null'` is a valid JSON scalar.
@@ -82,7 +97,7 @@ Assigning SQL `NULL` stores a JSON null. A null subscript is an error (22004). T
 
 A key for sorting holds the whole document in the order of Postgres: an empty array first, then `null`, text, numbers, `false`, `true`, arrays and objects by their size, then what's in them. Numbers that are equal but look different, such as 1 and 1.0, have the same key, and how they look is kept behind it.
 
-Marrow still lacks `jsonpath`, the query form of `JSON_ARRAY`, `JSON_VALUE`, `JSON_TABLE`, an index for `@>`, and partial reads of long documents.
+Marrow still lacks `jsonpath`, `JSON_ARRAYAGG`, `JSON_OBJECTAGG`, `JSON_VALUE`, `JSON_TABLE`, an index for `@>`, and partial reads of long documents.
 
 ## The layout
 
