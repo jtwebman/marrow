@@ -19,6 +19,22 @@ Run `marrow guide pg_stat_activity` for a query that lists open transactions and
 
 For an overview, `marrow guide marrow_health` shows how to compare memory and temporary file usage with their limits. Both guide commands work offline.
 
+## Cancel a running query
+
+Check the PID, application name and SQL in `pg_stat_activity` first. From a second connection to the same database, replace `1234` with the PID you just checked.
+
+```sql
+SELECT pg_cancel_backend(pid)
+FROM pg_stat_activity
+WHERE pid = 1234 AND state = 'active' AND pid <> pg_backend_pid();
+```
+
+The query returns no rows if the session has gone idle or disconnected before the activity sample. A direct call to `pg_cancel_backend(1234)` returns false with a warning for a missing PID. It returns true when the request is accepted, even if the session is idle or already committing. A cancel never carries over to the next statement.
+
+The canceled statement reports SQLSTATE `57014`. The connection stays open. In an explicit transaction, roll back before continuing. Canceling an idle session won't release locks held by its open transaction. `pg_terminate_backend` is still unsupported.
+
+Your current role needs the privileges of the target connection's login role. Only superusers can cancel a superuser's query. Marrow doesn't have the predefined `pg_signal_backend` role. Use `marrow guide pg_cancel_backend` for the signature and a prepared statement example.
+
 ## What a session waits for
 | `wait_event_type` | `wait_event` | It waits for |
 |---|---|---|
@@ -40,6 +56,8 @@ For an overview, `marrow guide marrow_health` shows how to compare memory and te
 ## Testing concurrent clients
 
 Run `scripts/serve-diff.sh 7 1 activity` to check the same 24 clients against PostgreSQL 19 and Marrow. A separate connection observes them before and during a transaction, while waiting for an advisory lock, after the lock is released and after rollback. Each observation checks the process ID, application name, state, wait event, query text, transaction status and the corresponding rows in the SSL and GSSAPI views.
+
+The clients wait on the lock again. The observer cancels all 24 queries in one statement while still holding the lock. The test checks that every client receives `57014`, rolls back and runs another query with the same PID.
 
 ## How it works
 Each session has a place in `pkg/store/roster.blood`, in one of 64 parts with a lock for each. It writes there when it begins with a query, when it's done and when it begins or ends to wait, which is a copy of a few hundred bytes. The views copy all of it as a statement begins (`pkg/run/session_views.blood`), after asking for the memory. A place counts as shared memory, and so does the text once there is some.

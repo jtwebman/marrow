@@ -3,7 +3,7 @@
 What's done and what's next. How to work through it: `AGENTS.md`. Why we're doing it: `plan.md`.
 Status is `todo`, `doing` (begun), `built` (on `main` and through `blood check`, not tested yet), `done` or `blocked (why)`. Task IDs start with their step in `plan.md`. Later steps are rough on purpose; split them when we get there. A finished task becomes one line under **Done**.
 
-## Where we are (2027-01-01)
+## Where we are (2027-01-02)
 - **Blood 0.0.30** The compiler and fork packages use [marrow-v0.0.30](https://github.com/jtwebman/blood/commit/f2d0631461a821e8bb73b659f08dd12f1fbb3d89). All 16 open reports still reproduce on the official release. The 12 standalone compiler examples failed as reported. The other four failed their regression tests for native array reads (#9609), recursive views (#10653), certificate loading (#13084) and server alerts (#13240). The same reports reproduce on upstream `dev` at `bc566140f` and pass with the fork. At `1fb791159`, the 12 standalone examples gave the same diagnostics as `5ac55a73a`. The native array and recursive view regressions still fail. This development recheck covered 14 of 16 reports. No patch removed. Direct lint on the carried Blood changes still reports 24 existing warnings. The fork's comparison with the previous pin found no new diagnostics.
 - **Development resumed.** Focused checks during development and a separate continuous tester. Data loss, corruption or wrong answers take priority. No release requested.
 - **Released** 0.0.1 and 0.2.0. The fix for 0.2.0 losing rows during certain concurrent schema changes and repeatable reads is on `main`. No further release has been requested.
@@ -26,6 +26,8 @@ What decides the order (the user, 2026-12-27): why does anyone have a database, 
 ## Continuous checks
 Use `python scripts/watch.py status` to see the running batch and any failure reports. Each incident needs a replay or a small reproducer. Fix confirmed correctness failures first. See [the workflow](docs/building.md#continuous-testing).
 
+- 2027-01-02. The recovery batch in slot 3404 exceeded the worker's 600-second limit. The timeout record didn't retain the seed. A fresh run of the embedded crash and disk fault test passed with seed 20270102. The exact timed-out case remains unverified.
+- The schema crash test on `7ca620e2` also reached the worker's time limit. Seed 985656755 came from its running record. Replay with `blood test pkg/marrow/held_tests.blood -k "a crash between a table" --seed 985656755`. Neither timeout reported a correctness failure.
 - Fixed seed 873102557. Scalar `json_populate_record` and `jsonb_populate_record` return one typed composite, including beside a set-returning function. The PostgreSQL 19 replay had no differing scripts in 235 statements.
 - The related `json_populate_recordset` and `jsonb_populate_recordset` now keep the records' fields in the SELECT list and subqueries. Tests cover a second set-returning function, inherited values, nulls and domain checks.
 - Fixed seed 667592362. `pg_get_expr` preserves whole-row and explicit `ROW` null tests in policies. The PostgreSQL 19 replay matched in 364 statements.
@@ -693,9 +695,13 @@ Before step 5, because everything should work before we test connections and spe
 - done when: cross-database isolation and recovery tests pass, and Prisma, EF Core, Django and Rails can create and remove test databases on one server.
 
 ### S6-14k `pg_cancel_backend` and `pg_terminate_backend`
-- status: todo
+- status: doing
 - deps: S6-14e
-- do: stop another session's query, or the session, by its number in `pg_stat_activity`. Superusers may stop anyone, others themselves and the roles that they're a member of. Both are `0A000` until then. The server has a way to reach a session's thread already (`Front.cancel`, `Posts.tell`), and the library has none.
+- do: stop another session's query, or the session, by its number in `pg_stat_activity`. Superusers may stop anyone. Other roles need the privileges of the target's login role.
+- 2027-01-02. [`pg_cancel_backend`](docs/activity.md#cancel-a-running-query) checks the effective role, marks only the current statement and wakes the connection through the server or library bell. A reused roster slot cannot receive its predecessor's cancellation. No change to the on-disk layout.
+- Verified on the pinned Blood 0.0.30 compiler. Four roster tests, two library cancellation tests and one simulated server test passed. They cover missing and idle PIDs, self-cancellation, grant and revoke, SET ROLE, a sleeping thread, a paused fetch, advisory lock waits and rollback of partial COPY input. The focused Linux activity comparison against PostgreSQL 19 canceled 24 waiting clients in one query on each server. All received `57014`, rolled back and kept the same PID.
+- `marrow guide pg_cancel_backend` shows the signature, permissions and an example. All three offline guide tests passed. Still to verify for cancellation: a request timed to a pending commit flush. The existing transaction-end guard leaves the commit alone.
+- left: `pg_terminate_backend` still returns `0A000`. Cover termination of idle connections, rollback and lock release, commits already being flushed, timeout semantics and both server and library connections. Marrow does not have the predefined role `pg_signal_backend`.
 - why: whoever sees a query that hangs, or a forgotten transaction that holds a lock, wants to end it. Test runners do it to all others before they drop a database.
 - done when: both do in the server and in the library what they do in stock, for a session that's idle, runs, waits for a lock, sleeps or commits, and nobody can stop whom they mayn't.
 
