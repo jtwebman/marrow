@@ -341,6 +341,16 @@ def expr(n):
                "JSONARRAYQUERYCONSTRUCTOR": "json-array-query", "JSONARRAYAGG": "json-arrayagg",
                "JSONOBJECTAGG": "json-objectagg"}[kind]
         return group(tag, *parts) + at(constructor)
+    elif kind == "JSONSCALAREXPR":
+        out = group("json-scalar", expr(n["expr"]))
+    elif kind == "JSONPARSEEXPR":
+        parts = [expr(n["expr"]["raw_expr"])]
+        fmt = n["expr"]["format"]
+        if fmt["format_type"] != "0":
+            parts.extend(["format-json", json_encoding(fmt)])
+        if n["unique_keys"] == "true":
+            parts.append("unique")
+        out = group("json-parse", *parts)
     elif kind == "JSONISPREDICATE":
         shape = ["value", "object", "array", "scalar"][int(n["item_type"])]
         out = group("is-json", shape, "unique" if n["unique_keys"] == "true" else "", expr(n["expr"]))
