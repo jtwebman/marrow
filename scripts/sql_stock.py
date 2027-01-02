@@ -304,8 +304,10 @@ def expr(n):
         out = group(n["boolop"], *exprs(n["args"]))
     elif kind == "NULLTEST":
         out = group(["null", "not-null"][int(n["nulltesttype"])], expr(n["arg"]))
-    elif kind in ("JSONARRAYCONSTRUCTOR", "JSONOBJECTCONSTRUCTOR", "JSONARRAYQUERYCONSTRUCTOR"):
+    elif kind in ("JSONARRAYCONSTRUCTOR", "JSONOBJECTCONSTRUCTOR", "JSONARRAYQUERYCONSTRUCTOR",
+                  "JSONARRAYAGG", "JSONOBJECTAGG"):
         parts = []
+        constructor = n.get("constructor", n)
         if kind == "JSONARRAYQUERYCONSTRUCTOR":
             parts.append(select(n["query"]))
             fmt = n["format"]
@@ -315,7 +317,7 @@ def expr(n):
             parts.append("absent")
         if n.get("unique") == "true":
             parts.append("unique")
-        for item in n.get("exprs") or []:
+        for item in [n["arg"]] if constructor is not n else n.get("exprs") or []:
             if item["node"] == "JSONKEYVALUE":
                 parts.append(expr(item["key"]))
                 item = item["value"]
@@ -324,14 +326,21 @@ def expr(n):
             if fmt["format_type"] != "0":
                 value = group("format-json", json_encoding(fmt), value) + at(fmt)
             parts.append(value)
-        if output := n["output"]:
+        if constructor is not n:
+            parts.append(sorts(constructor["agg_order"]))
+        if output := constructor["output"]:
             parts.append(labelled("returning", type_name(output["typeName"])))
             fmt = output["returning"]["format"]
             if fmt["format_type"] != "0":
                 parts.extend(["format-json", json_encoding(fmt)])
+        if constructor.get("agg_filter"):
+            parts.append(labelled("filter", expr(constructor["agg_filter"])))
+        if constructor.get("over"):
+            parts.append(labelled("over", window(constructor["over"])))
         tag = {"JSONARRAYCONSTRUCTOR": "json-array", "JSONOBJECTCONSTRUCTOR": "json-object",
-               "JSONARRAYQUERYCONSTRUCTOR": "json-array-query"}[kind]
-        out = group(tag, *parts)
+               "JSONARRAYQUERYCONSTRUCTOR": "json-array-query", "JSONARRAYAGG": "json-arrayagg",
+               "JSONOBJECTAGG": "json-objectagg"}[kind]
+        return group(tag, *parts) + at(constructor)
     elif kind == "JSONISPREDICATE":
         shape = ["value", "object", "array", "scalar"][int(n["item_type"])]
         out = group("is-json", shape, "unique" if n["unique_keys"] == "true" else "", expr(n["expr"]))
