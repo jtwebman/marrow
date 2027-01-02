@@ -1,0 +1,94 @@
+namespace marrow
+
+test "SQL JSON aggregates build documents for groups with order and filters" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        for (query, expected) in [
+            ("select json_arrayagg(1) where false", "-"),
+            ("select json_objectagg(1:2) filter(where false)", "-"),
+            ("select json_arrayagg(null), json_arrayagg(null null on null)", "[]|[null]"),
+            ("select json_objectagg('k':null), json_objectagg('k':null absent on null)", "{ \"k\" : null }|{  }"),
+            ("select json_arrayagg('x'), json_arrayagg('null' format json)", "[\"x\"]|[null]"),
+            ("select json_arrayagg(x order by k desc null on null) from (values(1,1),(3,3),(2,null)) v(k,x)", "[3, null, 1]"),
+            ("select json_objectagg(k value x format json absent on null returning jsonb) from (values('a','[1]'),('b',null),('c','true')) v(k,x)", "{\"a\": [1], \"c\": true}"),
+            ("select json_objectagg(1:'null'::jsonb absent on null),json_objectagg(1:'null'::jsonb absent on null returning json)", "{}|{ \"1\" : null }"),
+            ("select json_objectagg(1:x returning jsonb) from (values(1),(2)) t(x)", "{\"1\": 2}"),
+            ("select json_arrayagg(to_jsonb(i) order by i returning text) from generate_series(1,3)i", "[1, 2, 3]"),
+            ("select pg_typeof(json_arrayagg(to_jsonb(1))), pg_typeof(json_objectagg('k':1)), pg_typeof(json_arrayagg(1 returning text))", "jsonb|json|text"),
+            ("select encode(json_arrayagg(1 returning bytea format json encoding utf8),'hex')", "5b315d"),
+            ("select json_arrayagg(x format json) filter(where x <> 'bad') from (values('bad'),('1')) t(x)", "[1]"),
+            ("select json_arrayagg(1 returning varchar(2))", "22001"),
+            ("select json_objectagg(null:1)", "22004"),
+            ("select json_objectagg(null:1 returning jsonb)", "22023"),
+            ("select json_arrayagg(1 format json)", "42804"),
+            ("select json_arrayagg('bad' format json)", "22P02"),
+            ("select json_arrayagg(1 returning integer)", "42846"),
+            ("select json_arrayagg(sum(i)) from generate_series(1,2)i", "42803"),
+            ("select json_arrayagg(1 order by 1) over ()", "0A000")
+        ] { std.test.assert_eq(query, asked(mut c, query), expected) }
+        let q = c.query("""
+            select team, json_arrayagg(json_object('id':id) order by id desc returning jsonb) filter(where id > $1::int),
+                   json_objectagg(id value label absent on null with unique returning jsonb)
+            from (values (1, 2, 'b'), (1, 1, null), (2, 3, 'c'), (3, 0, null)) t(team,id,label)
+            group by team order by team
+            """, [.Int4(0)])?
+        assert q.columns[1].name == "json_arrayagg" && q.columns[2].name == "json_objectagg"
+        assert shown(q) == "1|[{\"id\": 2}, {\"id\": 1}]|{\"2\": \"b\"}/2|[{\"id\": 3}]|{\"3\": \"c\"}/3|-|{}"
+    }
+}
+
+test "SQL JSON aggregates check unique keys per group before skipping nulls" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        let rows = " from (values(1,'k',1),(1,'k',null),(2,'k',2)) t(g,k,v)"
+        for expr in [
+            "json_objectagg(k:v absent on null with unique keys)",
+            "json_objectagg(k:v with unique returning jsonb)",
+            "json_objectagg(k:v absent on null with unique returning jsonb)",
+            "json_object_agg_unique(k,v)",
+            "jsonb_object_agg_unique_strict(k,v)"
+        ] {
+            let query = "select $expr$rows group by g"
+            std.test.assert_eq(query, asked(mut c, query), "22030")
+        }
+        assert asked(mut c, "select json_objectagg(k:v with unique) filter(where v is not null)$rows group by g order by g") == "{ \"k\" : 1 }/{ \"k\" : 2 }"
+        assert asked(mut c, "select json_objectagg(k:v absent on null with unique)$rows where v is null") == "{  }"
+        assert asked(mut c, "select json_objectagg(k:v absent on null with unique) from (values(1,1),(2,null),(3,3)) t(k,v)") == "{ \"1\" : 1, \"3\" : 3 }"
+        assert asked(mut c, "select json_objectagg(1:null absent on null with unique) from generate_series(1,2)") == "22030"
+        let _ = c.run("create table docs(g int, doc jsonb)")?
+        assert asked(mut c, "insert into docs select g,json_objectagg(k:v with unique returning jsonb)$rows group by g") == "22030"
+        assert asked(mut c, "select count(*) from docs") == "0"
+    }
+}
+
+test "SQL JSON aggregates support windows and reopen grouped views" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        {
+            let db = open("app.db", FEW)?
+            defer db.close()
+            let c = db.connect()?
+            defer c.close()
+            let _ = c.run("""
+                create table events(g int, i int, v int);
+                insert into events values (1,1,3),(1,2,null),(1,3,1),(2,1,4);
+                create view data as select g, json_arrayagg(v order by i returning jsonb) as items,
+                    json_objectagg(i:v absent on null with unique returning jsonb) as labels
+                    from events group by g;
+                """)?
+        }
+        let db = open("app.db", FEW)?
+        defer db.close()
+        let c = db.connect()?
+        defer c.close()
+        assert asked(mut c, "select * from data order by g") == "1|[3, 1]|{\"1\": 3, \"3\": 1}/2|[4]|{\"1\": 4}"
+        assert asked(mut c, "select json_arrayagg(v returning text) over w from events window w as (partition by g order by i) order by g,i") == "[3]/[3]/[3, 1]/[4]"
+        assert asked(mut c, "select json_objectagg(i:v with unique returning jsonb) filter(where v is not null) over (partition by g order by i) from events order by g,i") == "{\"1\": 3}/{\"1\": 3}/{\"1\": 3, \"3\": 1}/{\"1\": 4}"
+        assert asked(mut c, "select json_objectagg(g:i with unique) over (order by g,i) from events") == "22030"
+    }
+}
