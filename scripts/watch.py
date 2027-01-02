@@ -232,7 +232,11 @@ def batch(slot, commit):
         cmd = [compiler(TREE, bootstrap=False), "--no-color", *test]
     record["command"] = cmd
     write(STATE / "running.json", record)
-    status, output = execute(cmd, 600)
+    try:
+        status, output = execute(cmd, 600)
+    except TimeoutError as exc:
+        # Keep the seed and invocation after the worker removes running.json.
+        return {**record, "result": "error", "error": str(exc)}
     if complete(name, status, output):
         return {**record, "result": "pass", "output": output[-500:]}
     if name == "postgres" and not status and re.search(r"\b[1-9]\d* statements took too long", output):
@@ -250,8 +254,13 @@ def batch(slot, commit):
     # Only call it reproduced when the same case fails again with the same diagnostic.
     confirmed = False
     if status and (token or record["seed"] is not None):
-        code, again = execute(replay, 600)
-        confirmed = bool(code and failure_key(name, again) == failure_key(name, output))
+        try:
+            code, again = execute(replay, 600)
+        except TimeoutError as exc:
+            # The first failure still needs a report even if its replay timed out.
+            record["replay_error"] = str(exc)
+        else:
+            confirmed = bool(code and failure_key(name, again) == failure_key(name, output))
     incident = report(record, output, replay, confirmed)
     return {**record, "result": "failed", "incident": incident, "reproduced": confirmed}
 

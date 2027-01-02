@@ -76,6 +76,29 @@ class WatchTests(unittest.TestCase):
                 self.assertEqual(len(cases), 1, name)
                 self.assertIn("seed: u64", cases[0])
 
+    def test_timeout_retains_recovery_seed_and_command(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(watch, "STATE", Path(folder)), \
+                patch.object(watch, "TREE", dev.ROOT), patch.object(watch, "compiler", return_value="blood"), \
+                patch.object(watch, "execute", side_effect=TimeoutError("batch exceeded its wall clock limit")) as run:
+            result = watch.batch(2, "a" * 40)
+            self.assertEqual(result["result"], "error")
+            self.assertIn("wall clock limit", result["error"])
+            self.assertEqual(result["target"], "recovery")
+            self.assertEqual(result["commit"], "a" * 40)
+            self.assertEqual(result["command"], run.call_args.args[0])
+            self.assertEqual(result["command"][-2:], ["--seed", str(result["seed"])])
+
+    def test_replay_timeout_keeps_original_failure(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(watch, "STATE", Path(folder)), \
+                patch.object(watch, "TREE", dev.ROOT), patch.object(watch, "compiler", return_value="blood"), \
+                patch.object(watch, "execute", side_effect=[(1, "assert mismatch"), TimeoutError("replay timed out")]):
+            result = watch.batch(2, "a" * 40)
+            self.assertEqual(result["result"], "failed")
+            report = json.loads((Path(folder) / "failures" / result["incident"]).read_text())
+            self.assertEqual(report["output"], "assert mismatch")
+            self.assertEqual(report["replay_error"], "replay timed out")
+            self.assertFalse(report["reproduced"])
+
     def test_replay_and_duplicate_reports(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(watch, "STATE", Path(folder)), \
                 patch.object(watch, "TREE", dev.ROOT), patch.object(watch, "compiler", return_value="blood"), \
