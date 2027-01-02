@@ -677,7 +677,7 @@ def role(r):
     return word(r["rolename"]) if how == 0 else ["", "CURRENT_ROLE", "CURRENT_USER", "SESSION_USER", "PUBLIC"][how]
 
 
-GRANTED = {"42": "table", "38": "sequence", "37": "schema", "9": "database", "50": "type", "19": "function", "29": "function", "35": "function"}
+GRANTED = {"42": "table", "38": "sequence", "37": "schema", "9": "database", "50": "type", "19": "function", "29": "procedure", "35": "routine"}
 
 
 def rights(items):
@@ -689,13 +689,14 @@ def grant(n):
         raise Unknown("grant on " + n["objtype"])
     kind = GRANTED[n["objtype"]]
     if n["targtype"] == "0":
-        if kind == "function":
-            raise Unknown("grant on a function")
-        on = ":on " + kind + " " + " ".join(table(o) if kind in ("table", "sequence") else names(o) if isinstance(o, list) else word(o) for o in n["objects"])
+        if kind in ("function", "procedure", "routine"):
+            on = ":on " + kind + " " + " ".join(routine_signature(o) for o in n["objects"])
+        else:
+            on = ":on " + kind + " " + " ".join(table(o) if kind in ("table", "sequence") else names(o) if isinstance(o, list) else word(o) for o in n["objects"])
     elif n["targtype"] == "1":
         on = ":all-in " + kind + " " + names(n["objects"])
     else:
-        on = ":coming " + kind
+        on = ":coming " + ("function" if kind == "routine" else kind)
     return group("grant" if n["is_grant"] == "true" else "revoke", rights(n["privileges"]), on, ":to " + " ".join(map(role, n["grantees"])),
                  flag(n["grant_option"], "option"), ":by " + role(n["grantor"]) if n["grantor"] else "", ":cascade" if n["behavior"] == "1" else "")
 
@@ -860,6 +861,10 @@ def routine_parameters(items):
     return group("params", *params)
 
 
+def routine_signature(o):
+    return group(names(o["objname"]), "" if o["args_unspecified"] == "true" else routine_parameters(o["objfuncargs"]))
+
+
 def routine(n):
     opts = {o["defname"]: o["arg"] for o in n["options"] or []}
     if (n["sql_body"] or "language" not in opts or len(opts.get("as", [])) != 1
@@ -1011,8 +1016,7 @@ def statement(n):
     if kind == "CALLSTMT":
         return group("call-procedure", expr(n["funccall"]))
     if kind == "DROPSTMT" and n["removeType"] in ("19", "29"):
-        shown = [group(names(o["objname"]), "" if o["args_unspecified"] == "true" else routine_parameters(o["objfuncargs"]))
-                 for o in n["objects"]]
+        shown = [routine_signature(o) for o in n["objects"]]
         return group("drop-procedure" if n["removeType"] == "29" else "drop-function", *shown,
                      flag(n["missing_ok"], "if-exists"), ":cascade" if n["behavior"] == "1" else "")
     if kind == "DROPSTMT":
