@@ -39,6 +39,8 @@ struct Reader {
     depth: u32
     /// How many handlers are.
     handlers: u32
+    inputs: u32 = 0
+    returns: bool = false
 }
 
 /// A loop or block that EXIT and CONTINUE can mean.
@@ -54,6 +56,12 @@ struct Control {
 
 /// Reads the source of a block, whose program may take up to `most` bytes.
 pub fn read(src: str, most: u64) -> Program fails { Mistake } {
+    read_routine(src, most, "inline_code_block", [], false, false)?
+}
+
+/// Slot zero is FOUND. Slots one through N are the arguments, including
+/// unnamed ones. Both spellings of an input refer to the same slot.
+pub fn read_routine(src: str, most: u64, name: str, inputs: [str], returns: bool, sql_body: bool) -> Program fails { Mistake } {
     let lex = sql.Lexer.new(src) catch { e => fail told(e, 1) }
     let first = lex.read()
     let out = Program { vars: [], pieces: [], steps: [], conflicts: .Refuse, weight: std.mem.size_of<Program>() }
@@ -62,18 +70,55 @@ pub fn read(src: str, most: u64) -> Program fails { Mistake } {
         controls: [], nesting: 0, depth: 0, handlers: 0
     }
     r.accept_token()?
-    r.open_scope(.Some("inline_code_block"))
-    let _ = r.declare("found", .Flag)
-    r.options()?
-    r.block()?
-    let _ = r.takes(.Semicolon)?
-    if !(r.cur.tok is .Eof) { fail r.unexpected() }
+    r.open_scope(.Some(name.clone()))
+    r.returns = returns
+    r.inputs = inputs.len.to_u32()
+    let found = r.add_var("found", .Flag)
+    if !sql_body { r.call("found", found) }
+    for input in inputs {
+        let cost = TOKEN_COST + 3 * input.len()
+        if cost > r.left { fail r.mistake("53200", "out of memory") }
+        r.left -= cost
+        let slot = r.add_var(input, .Any)
+        if !input.is_empty() { r.call(input, slot) }
+    }
+    if sql_body {
+        r.out.conflicts = .Column
+        r.sql_body()?
+    } else {
+        r.options()?
+        r.block()?
+        let _ = r.takes(.Semicolon)?
+        if !(r.cur.tok is .Eof) { fail r.unexpected() }
+    }
     r.step(.End)
     r.out.weight += most - r.left
     r.out
 }
 
-/// The program's piece `i`, with room for it to grow.
+/// Each complete SQL statement becomes a piece. Only the final one
+/// supplies a result. The lexer handles comments and quoted semicolons.
+priv fn Reader.sql_body(mut r: Reader) fails { Mistake } {
+    while !(r.cur.tok is .Eof) {
+        if r.takes(.Semicolon)? { continue }
+        let line = r.line
+        let from = r.cur.from
+        while !(r.cur.tok is .Semicolon | .Eof) { r.skip()? }
+        let text = r.src[from.to_u64()..r.last_end.to_u64()].clone()
+        let query = r.add_piece(text, from, 0, line)?
+        let piece: view Piece = r.out.pieces[query.to_u64()]
+        let stmt = piece.ast.stmt(piece.ast.statements[0].stmt)
+        if !(stmt is .Select { .. } | .Insert { .. } | .Update(_) | .Delete(_) | .Merge { .. } | .CallRoutine { .. }) {
+            fail r.mistake("0A000", "not supported yet: this statement in a SQL routine")
+        }
+        while r.takes(.Semicolon)? {}
+        if r.returns && r.cur.tok is .Eof {
+            r.step_at(.Return { query, sql_body: true }, line)
+        } else { r.step_at(.Perform { query }, line) }
+    }
+    if r.returns && r.out.steps.is_empty() { fail r.mistake("42P13", "return type mismatch in function declared to return a value") }
+}
+
 priv fn told(e: sql.Error, line: u32) -> Mistake { Mistake { code: e.code.sqlstate(), message: e.message.clone(), hint: e.hint.clone(), position: e.position, line } }
 
 // ---- tokens ----
@@ -364,7 +409,7 @@ fn Reader.add_piece(mut r: Reader, move text: str, from: u32, before: u32, line:
 }
 
 /// Whether names in a statement can mean variables. In others they can't, as in Postgres.
-priv fn may_name(x: sql.Stmt) -> bool { x is .Select { .. } | .Insert { .. } | .Update(_) | .Delete(_) | .Merge { .. } | .Execute { .. } | .Declare { .. } | .Explain { .. } }
+priv fn may_name(x: sql.Stmt) -> bool { x is .Select { .. } | .Insert { .. } | .Update(_) | .Delete(_) | .Merge { .. } | .Execute { .. } | .Declare { .. } | .Explain { .. } | .CallRoutine { .. } }
 
 /// The variables that names in it may mean, each name once.
 priv fn Reader.uses_in(mut r: Reader, text: str) -> Vec<Use> fails { Mistake } {
@@ -373,9 +418,12 @@ priv fn Reader.uses_in(mut r: Reader, text: str) -> Vec<Use> fails { Mistake } {
     let .Ok(lex) = try sql.Lexer.new(text) else { return out }
     let t = lex.read()
     let after_dot = false
+    let positional: u32 = 0
     while !(t.tok is .Eof | .Bad) {
-        // The names get numbers of their own.
-        if t.tok is .Param { fail r.mistake("42P02", "there is no parameter $$${t.value}") }
+        if t.tok is .Param {
+            if t.value <= 0 || t.value.to_u32() > r.inputs { fail r.mistake("42P02", "there is no parameter $$${t.value}") }
+            if t.value.to_u32() > positional { positional = t.value.to_u32() }
+        }
         let names = !after_dot && (t.tok is .Ident | .UnicodeIdent || t.word > 0)
         if !names {
             after_dot = t.tok is .Dot
@@ -397,7 +445,15 @@ priv fn Reader.uses_in(mut r: Reader, text: str) -> Vec<Use> fails { Mistake } {
             out.push(Use { path, var, field })
         }
     }
-    out
+    if positional == 0 { return out }
+    // SQL parameters keep their own numbers. Named references come after
+    // them, so a local shadowing an input cannot change what $1 means.
+    let cost = positional.to_u64() * std.mem.size_of<Use>()
+    if cost > r.left { fail r.mistake("53200", "out of memory") }
+    let all: Vec<Use> = Vec.with_capacity(positional.to_u64() + out.len())
+    for i in 0..positional { all.push(Use { path: [], var: i + 1, field: .None }) }
+    for u in out { all.push(u.clone()) }
+    all
 }
 
 // ---- steps ----
