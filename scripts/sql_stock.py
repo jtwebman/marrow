@@ -851,6 +851,28 @@ def merge_when(w):
     return group(kind, optional("and", w["condition"]), action, *inside)
 
 
+def routine_parameters(items):
+    params = []
+    for p in items or []:
+        if p["mode"] not in ("100", "105") or p["defexpr"]:
+            raise Unknown("routine parameters")
+        params.append(group("in", word(p["name"]) if p["name"] else "", type_name(p["argType"])))
+    return group("params", *params)
+
+
+def routine(n):
+    opts = {o["defname"]: o["arg"] for o in n["options"] or []}
+    if (n["sql_body"] or "language" not in opts or len(opts.get("as", [])) != 1
+            or set(opts) - {"language", "as", "strict", "volatility", "security"} or opts.get("security") == "true"):
+        raise Unknown("routine options")
+    vol = opts.get("volatility", "volatile")
+    return group("create-procedure" if n["is_procedure"] == "true" else "create-function",
+                 flag(n["replace"], "replace"), names(n["funcname"]), routine_parameters(n["parameters"]),
+                 ":returns " + type_name(n["returnType"]) if n["returnType"] else "",
+                 flag(opts.get("strict"), "strict"), ":" + vol if vol != "volatile" else "",
+                 ":language", word(opts["language"]), quote(opts["as"][0]))
+
+
 def statement(n):
     kind = n["node"]
     if kind == "SELECTSTMT":
@@ -984,6 +1006,15 @@ def statement(n):
         return group("alter-domain", names(n["object"]), "(owner " + role(n["newowner"]) + ")")
     if kind == "COMMENTSTMT":
         return commented(n)
+    if kind == "CREATEFUNCTIONSTMT":
+        return routine(n)
+    if kind == "CALLSTMT":
+        return group("call-procedure", expr(n["funccall"]))
+    if kind == "DROPSTMT" and n["removeType"] in ("19", "29"):
+        shown = [group(names(o["objname"]), "" if o["args_unspecified"] == "true" else routine_parameters(o["objfuncargs"]))
+                 for o in n["objects"]]
+        return group("drop-procedure" if n["removeType"] == "29" else "drop-function", *shown,
+                     flag(n["missing_ok"], "if-exists"), ":cascade" if n["behavior"] == "1" else "")
     if kind == "DROPSTMT":
         what = DROPPED.get(n["removeType"])
         if not what or n["concurrent"] == "true":

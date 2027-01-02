@@ -611,9 +611,9 @@ Before step 5, because everything should work before we test connections and spe
 - done when: on random queries the rows of each step are those that its query gives (`scripts/explain-diff.sh` makes it), a statement that changes rows does so, and `pgbench` runs as many instructions as before.
 
 ### S6-14g Functions of your own
-- status: todo
+- status: doing
 - deps: S6-14d
-- do: the second part of PL/pgSQL (`plan.md`): `CREATE FUNCTION`, `CREATE PROCEDURE` and `CREATE OR REPLACE` in PL/pgSQL and SQL, `DROP FUNCTION`, called by itself with `SELECT f(1)` and `CALL`. Rights to run them, what they need when a table goes, `pg_proc`, `pg_get_functiondef` and `marrow dump`. **The catalog's format goes up: ask before starting.**
+- do: the second part of PL/pgSQL (`plan.md`): `CREATE FUNCTION`, `CREATE PROCEDURE` and `CREATE OR REPLACE` in PL/pgSQL and SQL, `DROP FUNCTION`, called by itself with `SELECT f(1)` and `CALL`. Rights to run them, what they need when a table goes, `pg_proc`, `pg_get_functiondef` and `marrow dump`. Catalog changes approved on 2027-01-01. Use fresh development databases and review format numbers at release time.
 - done when: `diesel setup` works in a new project (step "setup as in the guide" of `compat/diesel`), random functions give the same as stock, and a dump brings them back.
 
 ### S6-14h Triggers
