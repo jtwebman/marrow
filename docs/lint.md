@@ -50,6 +50,7 @@ From Blood, call `db.lint(script)?` on an open database. It uses a separate conn
 | `update-without-where` | `UPDATE tasks SET archived = true` | Should every row change? |
 | `delete-without-where` | `DELETE FROM tasks` | Should every row be removed? |
 | `null-comparison` | `owner = NULL` or `NULL <> owner` | Use `IS NULL` or `IS NOT NULL` for a null test. |
+| `not-in-null` | `owner NOT IN (2, NULL)` | Should other owners still match? Remove the null or filter it out before the comparison. |
 | `limit-without-order` | `SELECT * FROM tasks LIMIT 10` | Add a stable `ORDER BY` if it matters which ten rows you get. |
 
 The linter checks the parsed SQL, including nested queries and data-changing `WITH` clauses. It ignores SQL inside strings and comments. It leaves `LIMIT ALL` and `LIMIT 0` alone.
@@ -63,6 +64,12 @@ DELETE FROM staging;
 ```
 
 A comment cannot hide a syntax error, a name or type error, or a statement Marrow doesn't support. The linter continues at the next statement boundary when the lexer can find one. An unclosed quote or comment can hide the remaining boundaries.
+
+### Why a NULL changes NOT IN
+
+Suppose a task has owner 4. The expression `4 NOT IN (2, NULL)` evaluates to unknown, so a `WHERE` clause excludes that task. If the goal is to exclude owner 2 and keep the other assigned tasks, use `owner <> 2`. To also keep unassigned tasks, use `owner IS DISTINCT FROM 2`.
+
+The `not-in-null` warning points to the first literal `NULL` on the right, including a cast such as `NULL::integer`. It also checks one-column `VALUES` lists and a simple `SELECT NULL` without a table or filter. A parameter or a column might become null at runtime. The rule doesn't infer that from the schema or read any rows. In a subquery, `WHERE owner IS NOT NULL` can keep missing values out of the list.
 
 ## Using it in CI
 
