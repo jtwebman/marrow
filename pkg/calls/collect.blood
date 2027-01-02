@@ -13,11 +13,13 @@ pub struct Collecting {
     priv into: Into
     /// Without the rows whose value is null.
     priv strict: bool
+    priv unique: bool = false
 }
 
 pub fn Collecting.name(how: Collecting) -> str {
     let own = match how.into { .List | .Nested => "array_agg", .Text | .Bytes => "string_agg", .JsonList => "json_agg", .JsonObject => "json_object_agg", .JsonbList => "jsonb_agg", .JsonbObject => "jsonb_object_agg" }
-    if how.strict { "${own}_strict" } else { own }
+    let name = if how.unique { "${own}_unique" } else { own }
+    if how.strict { "${name}_strict" } else { name }
 }
 
 /// The aggregate with this name in Postgres that takes a value of type `of`, if we have it.
@@ -28,12 +30,12 @@ pub fn collecting(name: str, of: Option<types.Type>) -> Option<Collecting> {
         "array_agg" => if of is .Some(t) && t.is_array() { .Nested } else { .List }
         "string_agg" => if of is .Some(.Bytea) { .Bytes } else { .Text }
         "json_agg" => .JsonList
-        "json_object_agg" => .JsonObject
+        "json_object_agg" | "json_object_agg_unique" => .JsonObject
         "jsonb_agg" => .JsonbList
-        "jsonb_object_agg" => .JsonbObject
+        "jsonb_object_agg" | "jsonb_object_agg_unique" => .JsonbObject
         _ => return .None
     }
-    .Some(Collecting { into, strict })
+    .Some(Collecting { into, strict, unique: std.text.ends_with(plain, "_unique") })
 }
 
 /// Whether a row without a value changes nothing. Any other makes a list of a group's rows, though it may stay empty.
@@ -48,6 +50,37 @@ pub struct Collector {
     priv dims: Vec<types.Dim>
     priv text: std.bytes.Bytes
     priv made: types.jsonb.Builder
+    /// One set per object with WITH UNIQUE KEYS. Other aggregates need none.
+    priv keys: Vec<ObjectKeys> = []
+}
+
+priv struct ObjectKeys {
+    seen: Set<str>
+    bytes: u64
+}
+
+priv fn Collector.key(mut c: Collector, x: types.Value, env: types.Env) -> str fails { Failure } {
+    let name = key_text(x, env)?
+    if !c.how.unique { return name }
+    if c.keys.is_empty() { c.keys = [ObjectKeys { seen: Set.new(), bytes: 0 }] }
+    if !c.keys[0].seen.insert(name.clone()) {
+        fail failed("22030", if c.how.into is .JsonbObject { "duplicate JSON object key value" } else { "duplicate JSON object key value: \"$name\"" })
+    }
+    c.keys[0].bytes += name.len()
+    name
+}
+
+/// Count the key, cached hash and index. A Set can quadruple its
+/// slots below 65,536 and double them thereafter, at 75% load or more.
+priv const PER_KEY: u64 = 64
+
+priv fn Collector.key_room(c: Collector, x: types.Value) -> u64 {
+    if !c.how.unique { return 0 }
+    let one = 2 * x.text_room() + 128
+    if c.keys.is_empty() { return one + std.mem.size_of<ObjectKeys>() + 32 * PER_KEY }
+    let slots = c.keys[0].seen.capacity()
+    if 4 * (c.keys[0].seen.len() + 1) < 3 * slots { return one }
+    one + slots * PER_KEY * if slots < 65536 { 4 } else { 2 }
 }
 
 /// `of` is the type of the answer.
@@ -91,11 +124,11 @@ pub fn Collector.room(c: Collector, x: types.Value, y: types.Value) -> u64 {
         .Text | .Bytes => if x.is_null() { 0 } else { c.text_room(x.stored_len() + y.stored_len()) }
         .JsonList | .JsonObject => {
             let (long, making) = both_as_json(.Json, x, y)
-            making + c.text_room(long + 8)
+            making + c.text_room(long + 8) + c.key_room(x)
         }
         .JsonbList | .JsonbObject => {
             let (long, making) = both_as_json(.Jsonb, x, y)
-            making + c.made.room_for(STORED * long + 16)
+            making + c.made.room_for(STORED * long + 16) + c.key_room(x)
         }
     }
 }
@@ -116,6 +149,7 @@ priv fn is_short(v: types.Value) -> bool { v.weight() < SHORT / 8 && v.width() <
 /// How many bytes it keeps, if that's many.
 pub fn Collector.heft(c: Collector) -> u64 {
     let bytes = c.items.held() + c.text.cap() + c.made.held()
+    if !c.keys.is_empty() { bytes += std.mem.size_of<ObjectKeys>() + PER_KEY * c.keys[0].seen.capacity() + c.keys[0].bytes }
     if bytes < 1024 { 0 } else { bytes }
 }
 
@@ -165,11 +199,14 @@ priv fn Collector.add_json(mut c: Collector, x: types.Value, y: types.Value, env
     let start = if is_object { "{ " } else { "[" }
     if !c.has_any { c.text.push_str(start) }
     if is_object && x.is_null() { fail failed("22004", "null value not allowed for object key") }
-    if c.how.strict && (if is_object { y.is_null() } else { x.is_null() }) { return }
+    let skip = c.how.strict && (if is_object { y.is_null() } else { x.is_null() })
+    if skip && !c.how.unique { return }
+    let name = if is_object { c.key(x, env)? } else { "" }
+    if skip { return }
     let before = c.text.len()
     if before > start.len() { c.text.push_str(if !is_object && x is .Array(_) | .Row(_) { ", \n " } else { ", " }) }
     if is_object {
-        types.push_json_text(mut c.text, key_text(x, env)?)
+        types.push_json_text(mut c.text, name)
         c.text.push_str(" : ")
         y.push_json(mut c.text, env)
     } else { x.push_json(mut c.text, env) }
@@ -180,8 +217,10 @@ priv fn Collector.add_jsonb(mut c: Collector, x: types.Value, y: types.Value, en
     let is_object = c.how.into is .JsonbObject
     if !c.has_any { if is_object { c.made.begin_object() } else { c.made.begin_array() } }
     if is_object && x.is_null() { fail failed("22023", "field name must not be null") }
-    if c.how.strict && (if is_object { y.is_null() } else { x.is_null() }) { return }
-    let name = if is_object { key_text(x, env)? } else { "" }
+    let skip = c.how.strict && (if is_object { y.is_null() } else { x.is_null() })
+    if skip && !c.how.unique { return }
+    let name = if is_object { c.key(x, env)? } else { "" }
+    if skip { return }
     let value = if is_object { jsonb_value(y, env)? } else { jsonb_value(x, env)? }
     // An object goes without JSON's own nulls too, but not an array.
     if is_object && c.how.strict && (try types.jsonb.kind(value)).ok() is .Some(.Null) { return }
@@ -198,6 +237,7 @@ pub fn Collector.finishing_room(c: Collector) -> u64 { c.items.finishing_room() 
 pub fn Collector.finish(mut c: Collector) -> types.Value fails { Failure } {
     if !c.has_any { return .Null }
     c.has_any = false
+    c.keys = []
     match c.how.into {
         .List => .Array(c.items.take().finish_plain())
         .Nested => c.nested()?
