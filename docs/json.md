@@ -12,6 +12,20 @@ Finding one field must not need the rest of the document: a long value is spread
 
 To collect rows, use `json_agg`, `jsonb_agg`, `json_object_agg` or `jsonb_object_agg`. For a stable array order, put `ORDER BY` inside the aggregate.
 
+### Reading a document or quoting a value
+
+Use `JSON(text)` to parse a document, or `JSON_SCALAR(value)` to convert a SQL value. The difference matters when you import text.
+
+```sql
+SELECT JSON('true') AS flag,
+       JSON_SCALAR('true') AS label,
+       JSON_SCALAR(12.50) AS price;
+```
+
+The flag is the JSON boolean `true`, the label is the JSON string `"true"` and the price is the JSON number `12.50`. Both functions return the `json` type and leave SQL nulls as SQL nulls.
+
+`JSON` preserves whitespace and number spellings in text. Use `JSON(raw WITH UNIQUE KEYS)` to reject duplicate names, including in nested objects. Invalid JSON raises `22P02` and a duplicate key raises `22030`. To check an input without raising those errors, use [`IS JSON`](#validating-an-import). For UTF-8 bytes use `JSON(payload FORMAT JSON ENCODING UTF8)`.
+
 ### Building a document
 
 Use `JSON_OBJECT` for named fields and `JSON_ARRAY` for a list of values. Keys and values can be SQL expressions. Separate a key from its value with `VALUE` or `:`. Before `VALUE`, put a key that uses an operator or `::` cast in parentheses, as in `(id::text) VALUE title`.
