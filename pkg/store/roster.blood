@@ -59,6 +59,8 @@ pub struct Present {
 /// Nobody is here if `who.session` is 0.
 priv struct Listed {
     who: Newcomer
+    ear: Ear = Ear { at: 0, id: 0 }
+    cancel: bool = false
     mood: Mood
     changed: i64
     awaits: Awaits
@@ -76,7 +78,7 @@ priv struct Sheet { places: Vec<Listed>, free: Vec<u64> }
 /// Shared by every thread. Nothing in it needs to survive a crash.
 pub struct Roster {
     priv parts: Vec<std.sync.Mutex<Sheet>>
-    priv turn: std.sync.Atomic<u64>
+    priv cancels: std.sync.Atomic<u64>
     priv present: std.sync.Atomic<u64>
 }
 
@@ -89,11 +91,11 @@ priv const LEAST_ROOM: u64 = 128
 pub fn Roster.new() -> Roster {
     let parts = Vec.new_linear<std.sync.Mutex<Sheet>>()
     for _ in 0..PARTS { parts.push_linear(std.sync.Mutex.new<Sheet>(Sheet { places: [], free: [] })) }
-    Roster { parts: move parts, turn: std.sync.Atomic.new<u64>(0), present: std.sync.Atomic.new<u64>(0) }
+    Roster { parts: move parts, cancels: std.sync.Atomic.new<u64>(0), present: std.sync.Atomic.new<u64>(0) }
 }
 
 pub fn Roster.free(move r: Roster) {
-    let Roster { parts, turn: _, present: _ } = move r
+    let Roster { parts, cancels: _, present: _ } = move r
     std.Vec.drain_with(move parts) { move x => let _ = std.sync.Mutex.into_inner(move x) }
 }
 
@@ -103,7 +105,7 @@ priv fn cost_of_place() -> u64 { 2 * (std.mem.size_of<Listed>() + 8 + MOST_NAME 
 /// A session is there from now on. The number it gets, which is never 0, says where it's listed. `None` without memory.
 pub fn Store.arrive(s: Store, move who: Newcomer) -> Option<u64> requires who.session > 0 {
     if !s.take_shared(cost_of_place()) { return .None }
-    let part = s.roster.turn.fetch_add(1, .Relaxed) % PARTS
+    let part = part_of(who.process)
     let _ = s.roster.present.fetch_add(1, .Relaxed)
     let now = who.now
     let place = Listed { who, mood: .Idle, changed: now, awaits: .Nothing, begun: .None, asked: .None, txn: 0, query: std.bytes.Bytes.new(), application: std.bytes.Bytes.new(), room: 0 }
@@ -122,7 +124,10 @@ priv fn Sheet.seat(mut p: Sheet, move x: Listed) -> u64 {
 
 pub fn Store.depart(s: Store, listed: u64) requires listed > 0 {
     let (part, at) = ((listed - 1) % PARTS, (listed - 1) / PARTS)
-    let room = s.roster.parts[part].with { mut p => p.clear(at) }
+    let room = s.roster.parts[part].with { mut p =>
+        let _ = p.places[at].take_cancel(s)
+        p.clear(at)
+    }
     let _ = s.roster.present.fetch_sub(1, .Relaxed)
     s.give_shared(cost_of_place() + room)
 }
@@ -137,7 +142,7 @@ priv fn Sheet.clear(mut p: Sheet, at: u64) -> u64 {
 }
 
 /// It begins with a statement of a query that was asked at `asked`. `begins` says that no transaction was open.
-pub struct Work { pub asked: i64, pub now: i64, pub begins: bool }
+pub struct Work { pub asked: i64, pub now: i64, pub begins: bool, pub ear: Ear = Ear { at: 0, id: 0 } }
 
 pub fn Store.works(s: Store, listed: u64, text: str, w: Work) {
     if listed == 0 { return }
@@ -146,6 +151,9 @@ pub fn Store.works(s: Store, listed: u64, text: str, w: Work) {
 }
 
 priv fn Listed.works(mut p: Listed, s: Store, text: str, w: Work) {
+    // A cancel arriving as the previous statement finished belongs to it alone.
+    let _ = p.take_cancel(s)
+    p.ear = w.ear
     if w.begins {
         p.begun = .Some(w.now)
         p.txn = 0
@@ -172,10 +180,11 @@ priv fn Listed.make_room(mut p: Listed, s: Store, need: u64) {
 /// It has done what it was asked for.
 pub fn Store.rests(s: Store, listed: u64, mood: Mood, txn: u64, now: i64) {
     if listed == 0 { return }
-    s.roster.parts[(listed - 1) % PARTS].with { mut p => p.places[(listed - 1) / PARTS].rests(mood, txn, now) }
+    s.roster.parts[(listed - 1) % PARTS].with { mut p => p.places[(listed - 1) / PARTS].rests(s, mood, txn, now) }
 }
 
-priv fn Listed.rests(mut p: Listed, mood: Mood, txn: u64, now: i64) {
+priv fn Listed.rests(mut p: Listed, s: Store, mood: Mood, txn: u64, now: i64) {
+    let _ = p.take_cancel(s)
     if p.mood != mood { p.changed = now }
     p.mood = mood
     p.awaits = .Nothing
@@ -208,6 +217,58 @@ priv fn Listed.takes_name(mut p: Listed, name: str) {
 
 /// How many are connected.
 pub fn Store.present(s: Store) -> u64 { s.roster.present.load(.Relaxed) }
+
+// ---- cancelling a statement by process number ----
+
+/// Include the high bits too, so corresponding places on different loops spread out.
+priv fn part_of(process: u32) -> u64 { (process ^ (process >> 25)).to_u64() % PARTS }
+
+/// A place and a session number. A later occupant never inherits the permission
+/// the caller checked while the roster was unlocked.
+@derive(Copy)
+pub struct Backend { priv listed: u64, pub session: u64, pub role: u32 }
+
+pub fn Store.backend(s: Store, process: u32) -> Option<Backend> {
+    let part = part_of(process)
+    s.roster.parts[part].with { mut p =>
+        for i in 0..p.places.len() {
+            let who: view Newcomer = p.places[i].who
+            if who.session != 0 && who.process == process {
+                return .Some(Backend { listed: i * PARTS + part + 1, session: who.session, role: who.role })
+            }
+        }
+        .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Cancellation { Gone, Quiet, Wake(Ear) }
+
+/// Mark only the current statement. Deliver the wakeup after releasing the lock.
+pub fn Store.cancel_query(s: Store, target: Backend) -> Cancellation {
+    let i = target.listed - 1
+    s.roster.parts[i % PARTS].with { mut p =>
+        let at = i / PARTS
+        if p.places[at].who.session != target.session { return .Gone }
+        if !(p.places[at].mood is .Active) || p.places[at].cancel { return .Quiet }
+        p.places[at].cancel = true
+        let _ = s.roster.cancels.fetch_add(1, .Release)
+        .Wake(p.places[at].ear)
+    }
+}
+
+/// No lock between slices unless there is a cancellation to collect.
+pub fn Store.take_cancel(s: Store, listed: u64) -> bool {
+    if listed == 0 || s.roster.cancels.load(.Acquire) == 0 { return false }
+    s.roster.parts[(listed - 1) % PARTS].with { mut p => p.places[(listed - 1) / PARTS].take_cancel(s) }
+}
+
+priv fn Listed.take_cancel(mut p: Listed, s: Store) -> bool {
+    if !p.cancel { return false }
+    p.cancel = false
+    let _ = s.roster.cancels.fetch_sub(1, .Release)
+    true
+}
 
 /// What a list of so many takes at most. Ask for that before `everyone`.
 pub fn cost_of_present(count: u64) -> u64 { count * (2 * std.mem.size_of<Present>() + MOST_QUERY + MOST_NAME + 2) }
