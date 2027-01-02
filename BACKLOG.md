@@ -125,15 +125,6 @@ Along with the full checks in `docs/building.md`, run the following once a relea
   - Not run on this commit: `pkg/calls`, `blood lint`, Linux, the Mac, `scripts/explain-diff.sh`, `scripts/compat.sh sqlx` and fuzzing. Before main was merged in, about 28,000 random plans matched and 42 of sqlx's 43 steps did.
 - done when: sqlx's steps "describe" and "queries checked while compiling" (`compat/sqlx`) give the same as stock, also for left, right and full joins, and random plans show each step's columns as they are.
 
-### S6-14e `pg_stat_activity`
-- status: built
-- deps: S6-14
-- do: who is connected, since when, from where, as what application, in which state and with which query, seen by others as rights allow. What a session is doing is only known to the thread that serves it (`Seat` in `pkg/front/host.blood`), so it needs a list that all threads can read, kept without slowing down small queries, with the memory for query texts counted. Until then it's `0A000`: no rows that are made up.
-- why: **pgAdmin can't connect without it.** The fourth thing it asks is `pg_stat_gssapi`, one row for each session.
-- note: Laravel's `php artisan db:show` counts its rows and fails without it, with and without `--counts`.
-- done when: `compat/laravel` gives the same as stock, and with many clients on many threads each row is what that client is doing or just did.
-- built (2026-12-30): `docs/activity.md`. `pg_stat_ssl` and `pg_stat_gssapi` are there too, so what pgAdmin asks as it connects should have an answer now. Not tested since it was joined with `main`; `compat/laravel` and pgAdmin itself weren't tried.
-
 ## Step 0: setup, releases and Blood
 
 ### S0-L A smaller program
@@ -346,7 +337,7 @@ Along with the full checks in `docs/building.md`, run the following once a relea
 - note: the user's wish (2026-12-27): Drizzle, Prisma, Kysely, Laravel, and what Go, Rust and C# programmers use. Someone offered to test Drizzle (issue 1); the user would rather we do it ourselves.
 - do: the same small app (users, posts, tags, comments) in Drizzle, Prisma, Kysely, Laravel's Eloquent, GORM, Diesel and Entity Framework Core, with Dapper beside it, made the way each one's own guide says: its migrations, inserts that return ids, related rows, paging, search, totals by group, upserts, transactions. A step that fails doesn't stop the others. `docs/compat.md` says which steps work in each, and for the others the SQL that was sent and the task that brings it.
 - landed: `scripts/compat.sh` runs the 15 setups, those of S4-2c too, and `docs/compat.md` has the results: 581 of 608 steps are the same as with stock.
-- Pending the next full comparison, the affected steps cover S6-14d and S6-14g (12), S6-10h (4), S6-14f (3) and S6-12 (2). The serializable checks passed separately with Npgsql and tokio-postgres. `db:show` of Laravel should work since S6-14e.
+- Pending the next full comparison, the affected steps cover S6-14d and S6-14g (12), S6-10h (4), S6-14f (3) and S6-12 (2). The serializable checks passed separately with Npgsql and tokio-postgres. Laravel 13 matched all 59 steps separately, including both `db:show` runs and the new connection count check.
 - also: open pgAdmin and DBeaver themselves. So far we only asked what they ask.
 - done when: every step of every app gives the same as with stock.
 
@@ -903,6 +894,7 @@ One line each. What was done, measured and decided stands in full in this file a
 - S4-3c2 `pg_get_constraintdef` and `pg_get_indexdef` in SQL
 
 **Wider SQL**
+- S6-14e [Session activity](docs/activity.md) with `pg_stat_activity`, `pg_stat_ssl` and `pg_stat_gssapi`. PostgreSQL 19 matched for 24 clients across five states, 59 Laravel steps and 32 pgAdmin queries. The library concurrency and server visibility tests passed. `marrow guide pg_stat_activity` and `marrow guide marrow_health` show runnable queries.
 - S6-14d [Anonymous PL/pgSQL blocks](docs/plpgsql.md) with savepoints, dynamic SQL and cancellation. The PostgreSQL 19 comparison passed on 721 statements in 35 scripts, including random cases. EF Core migrations and two runs of the idempotent script match.
 - S6-14g [Stored functions and procedures](docs/plpgsql.md) in SQL and PL/pgSQL with standalone calls, overloads, `EXECUTE` rights, `pg_proc`, dump/restore and routine signatures in `marrow schema` and `marrow docs`. PostgreSQL 19 matched on 5,020 routine statements and 37 statements exercising grants and invoker rights. A fresh Diesel 2.4.1 project applied its initial migration. Text, JSON and Markdown descriptions of 512 overloaded functions matched after dump and restore. Development catalog key 19 holds each routine by object number. Key 20 maps schema, name and input type numbers to that object. Use fresh databases and review format 8 at release time. Trigger definitions can be stored. S6-14h covers firing them.
 - S6-10a Time zones by name
