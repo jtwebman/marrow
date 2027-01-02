@@ -29,7 +29,7 @@ CALL sell(3, 2.50);
 - An input can be named or referred to by position with `$1`, `$2` and so on. The input types distinguish overloads. Use the signature to pick one, for example `DROP FUNCTION line_total(integer, numeric)`.
 - `STRICT` returns null without running the body when any input is null. A SQL function returns the first row of its final statement, or null if it gives none. A statement that changes rows still completes every change. In PL/pgSQL use `RETURN expression` for a value.
 - `CREATE OR REPLACE` keeps the owner and grants. Changing the return type requires dropping the existing signature. New routines normally allow `PUBLIC` to execute them. Use `REVOKE EXECUTE ON PROCEDURE sell(integer, numeric) FROM PUBLIC` and grant access to the roles that need it.
-- Look up definitions in `pg_proc` with `pg_get_functiondef(oid)`. `marrow dump` includes the bodies. Restore owners and grants separately.
+- Use `marrow schema app.db line_total` to see the overloads of a routine and `marrow docs app.db` for a Markdown list of signatures. Look up definitions in `pg_proc` with `pg_get_functiondef(oid)`. `marrow dump` includes the bodies. Restore owners and grants separately.
 - Quoted bodies resolve table names at execution. Dropping a referenced table leaves the routine in place. A later call that reaches the statement will fail if the table is still missing.
 - The current scope covers input parameters with built-in types and one scalar result or `void`. Output parameters, defaults, sets of rows, calls inside larger expressions and `SECURITY DEFINER` are pending. You can define a PL/pgSQL function returning `trigger` for a migration. Attaching it to a table and firing it are still pending.
 

@@ -41,8 +41,9 @@ What's in a database, for people and for an AI that has to learn it without aski
 
 - `marrow schema app.db`: a line for each table, with columns, types, keys, what refers to what, defaults, checks and comments. What Marrow works out by itself, such as the names of constraints, isn't in there. Tables of the schemas on the `search_path` have no schema in front of their name.
 - `marrow schema app.db notes people`: all about these tables, as you'd write it in SQL, with their indexes and what refers to them, and for a view its query.
-- `--find mail`: tables, columns, sequences, domains, enums, composites and ranges with that in their name, plus matches in enum labels and composite field names, in capitals or not.
-- `--json`: the same for programs, with every name as it is. The optional `composites` and `ranges` lists describe fields and endpoint types. In the text, control characters are shown as spaces.
+- `marrow schema app.db line_total` lists all overloads of a function or procedure. Use `public.line_total` to restrict the list to one schema. A table with the same name appears alongside the routines.
+- `--find mail` searches names of tables, columns, sequences, domains, enums, composites, ranges and routines. It also matches enum labels and composite field names. The search ignores case.
+- `--json` preserves the original names for programs. The optional `composites` and `ranges` lists describe fields and endpoint types. When routines match, `routines` lists each qualified signature, its arguments, language and properties. Functions also include their return type. Text output displays control characters as spaces.
 - `--sample 3`: also the first three rows of each table that you named. Without it you never see data, because that may be private.
 - `--port 5432` in place of the file: asks the server that has the file open.
 
@@ -97,7 +98,7 @@ marrow docs shop.db > schema.md
 marrow docs --json shop.db > schema.json
 ```
 
-Each table or view has its own heading and a list of columns with their types, nullability, defaults, generated expressions and comments. Keys, references, checks and indexes follow the columns. The document also lists domains, enums, composite types, ranges and standalone sequences. Names include the schema so you can distinguish tables with the same name. Line breaks and formatting characters in comments display as text.
+Each table or view has its own heading and a list of columns with their types, nullability, defaults, generated expressions and comments. Keys, references, checks and indexes follow the columns. The document also lists domains, enums, composite types, ranges, standalone sequences and routine signatures. Both formats omit routine bodies. Use `pg_get_functiondef(oid)` to read a definition. Names include the schema so you can distinguish tables with the same name. Line breaks and formatting characters in comments display as text.
 
 If the database is running on a server, connect with `psql` and run `\d+ public.tasks` to see column comments. Use `\dt+ public.tasks` to see the table comment.
 
