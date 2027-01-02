@@ -20,6 +20,24 @@ HAS = ["select r, has_table_privilege(r, 't1', 'select') s, has_table_privilege(
 END = ["rollback", "reset session authorization", "drop owned by ann, bob, carl, dora cascade", "drop role ann, bob, carl, dora", "select rolname from pg_authid where oid >= 16384"]
 
 CHOSEN = [
+    # EXECUTE follows a signature. The invoker also needs rights on the table.
+    PLAIN + [
+        "create table scores(n integer)",
+        "create function score() returns int language sql as 'select min(n) from scores'",
+        "create function score(x int) returns int language sql as 'select x'",
+        "create procedure record_score(x int) language sql as 'insert into scores values (x)'",
+        "revoke execute on all routines in schema public from public",
+        "grant bob to ann",
+        "grant execute on function score(int) to bob",
+        "set role ann", "select score(3)", "select score()", "call record_score(6)", "reset role",
+        "grant execute on all routines in schema public to bob",
+        "set role ann", "select score()", "call record_score(6)", "reset role",
+        "grant select(n), insert(n) on scores to ann",
+        "set role ann", "call record_score(9)", "select score()", "reset role",
+        "revoke execute on procedure record_score(int) from bob",
+        "set role ann", "call record_score(3)", "select score()", "reset role",
+        "select n from scores order by n",
+    ] + END,
     # whoever makes something owns it, with what goes along
     MAKE + ["create table t0 (a serial primary key, b int generated always as identity)", "set role ann", "create table t1 (a serial primary key, b int generated always as identity)", "create index on t1 (b)", "create sequence q1", "create type e1 as enum ('x')",
             "create schema s1", "create schema authorization bob", "create schema s2 authorization carl", "create table s2.t (a serial)"] + SEE + ["select relname, pg_get_userbyid(relowner) from pg_class where relnamespace = 's2'::regnamespace order by 1",
