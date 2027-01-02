@@ -114,7 +114,7 @@ fn compile_asks(all: [expr.Question], mut t: expr.Tree, set: Setting) -> Vec<Ask
 @inline(never)
 priv fn columns_asked(question: expr.Question, mut t: expr.Tree) -> Vec<u32> fails { expr.Error } {
     let columns: Vec<u32> = []
-    let count: u32 = match question.gives { .Exists => 0, .Value | .List => 1, .Part { count, .. } | .Lists { count, .. } => count }
+    let count: u32 = match question.gives { .Exists => 0, .Value | .List | .JsonArray { .. } => 1, .Part { count, .. } | .Lists { count, .. } => count }
     for i in 0..count { columns.push(i) }
     t.spend(std.mem.size_of<Ask>())?
     columns
@@ -216,6 +216,7 @@ struct Asking {
     spare: Batch
     ended: bool
     items: Vec<types.Items>
+    json: Vec<calls.Collector>
     answer: types.Value
     /// The answer if it's a row, or an array for each column, and how many of them were handed out.
     row: Vec<types.Value>
@@ -228,8 +229,8 @@ struct Asking {
 
 priv fn Asking.new(question: expr.Question) -> Asking {
     // Two rows are too many for a value, and one is enough to know that there are some.
-    let rows = if question.gives is .List | .Lists { .. } { ENOUGH_ROWS } else { 1 }
-    Asking { question, stage: .New, args: [], x: [], reader: Reader.new(), inner: Purse.new(0), purse: Purse.new(0), batch: Batch.of(rows, batch_size(0)), spare: Batch.of(1, 1), ended: false, items: [], answer: .Null, row: [], taken: 0, failure: .None, is_stale: false }
+    let rows = if question.gives is .List | .Lists { .. } | .JsonArray { .. } { ENOUGH_ROWS } else { 1 }
+    Asking { question, stage: .New, args: [], x: [], reader: Reader.new(), inner: Purse.new(0), purse: Purse.new(0), batch: Batch.of(rows, batch_size(0)), spare: Batch.of(1, 1), ended: false, items: [], json: [], answer: .Null, row: [], taken: 0, failure: .None, is_stale: false }
 }
 
 /// Whether two values are the very same. 1.0 equals 1.00, but doesn't look like it.
@@ -262,6 +263,7 @@ priv fn Asking.turn_to(mut a: Asking, s: store.Store, args: [types.Value]) fails
     a.batch.clear(s)
     a.spare.clear(s)
     a.items.clear()
+    a.json = []
     a.answer = .Null
     a.row.clear()
     a.taken = 0
@@ -305,6 +307,7 @@ priv fn Asking.work(mut a: Asking, s: store.Store, mut w: store.Worker, v: Look,
             // Its memory stays with the batch.
             if a.question.gives is .Part { .. } { if a.batch.rows > 0 { a.batch.take(0, mut a.row) } } else { a.answer = if a.batch.rows > 0 { std.mem.replace(mut a.batch.values[0], .Null) } else { .Null } }
         }
+        .JsonArray { formatted } => a.gather_json(s, mut w, v, mut h, p, formatted)?
         .List | .Lists { .. } => a.gather(s, mut w, v, mut h, p)?
     }
     a.end_reader(s)
@@ -324,6 +327,7 @@ priv fn Asking.give_up(mut a: Asking, s: store.Store, given: u64, move why: expr
     a.batch.clear(s)
     a.spare.clear(s)
     a.items.clear()
+    a.json = []
     a.answer = .Null
     a.row.clear()
     let own: [types.Value] = if a.x.is_empty() { a.args } else { a.x[0].params[given..] }
@@ -356,6 +360,42 @@ priv fn Asking.gather(mut a: Asking, s: store.Store, mut w: store.Worker, v: Loo
     a.purse.forget_but(expr.heft_of(a.x[0].params[p.given.count..]) + expr.heft(a.answer) + expr.heft_of(a.row))
 }
 
+/// Keep the collector between batches, including when the reader yields
+/// for IO. Charge each growth before reading the next value.
+@inline(never)
+priv fn Asking.gather_json(mut a: Asking, s: store.Store, mut w: store.Worker, v: Look, mut h: Shelves, p: Ask, formatted: bool) fails { store.Stop, expr.Error } {
+    if a.json.is_empty() {
+        a.purse.charge(s, std.mem.size_of<calls.Collector>())?
+        a.json = [calls.Collector.json_array(a.question.of)]
+    }
+    while a.more(s, mut w, v, mut h, p)? {
+        for i in 0..a.batch.rows {
+            if formatted && !a.batch.values[i].is_null() {
+                let room = 10 * a.batch.values[i].text_room()
+                a.purse.brace(s, room)?
+                let value = try { calls.formatted_json(a.batch.values[i])? } catch { e => fail expr.call_error(e) }
+                add_json_value(mut a.json[0], mut a.purse, s, value, a.x[0].env, room)?
+            } else {
+                add_json_value(mut a.json[0], mut a.purse, s, a.batch.values[i], a.x[0].env, 0)?
+            }
+        }
+        a.batch.clear(s)
+    }
+    // Text and bytea can need a second copy of the completed JSON.
+    a.purse.brace(s, 4096 + 2 * a.json[0].finishing_room())?
+    a.answer = try { a.json[0].end_json_array(a.question.of)? } catch { e => fail expr.call_error(e) }
+    a.json = []
+    a.purse.forget_but(expr.heft_of(a.x[0].params[p.given.count..]) + expr.heft(a.answer))
+}
+
+priv fn add_json_value(mut list: calls.Collector, mut purse: Purse, s: store.Store, value: types.Value, env: types.Env, extra: u64) fails { expr.Error } {
+    let before = list.heft()
+    purse.brace(s, extra + list.room(value, .Null))?
+    try { list.add(value, .Null, env)? } catch { e => fail expr.call_error(e) }
+    let after = list.heft()
+    if after > before { purse.charge(s, after - before)? }
+}
+
 priv fn Asking.items_weight(a: Asking) -> u64 {
     let sum: u64 = 0
     for x in a.items { sum += x.weight() }
@@ -381,6 +421,7 @@ fn Asking.close(mut a: Asking, s: store.Store) {
     a.batch.clear(s)
     a.spare.clear(s)
     a.items.clear()
+    a.json = []
     a.answer = .Null
     a.row.clear()
     a.failure = .None
