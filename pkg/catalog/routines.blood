@@ -1,0 +1,292 @@
+/// A function and a procedure cannot have the same name and input types.
+/// Keep the small lookup rows separate so choosing an overload never reads
+/// the source text of any of the other candidates.
+namespace catalog
+
+priv const PG_PROC: u32 = 1255
+
+pub struct Routine {
+    pub id: u32
+    pub schema_id: u32
+    pub name: str
+    pub procedure: bool
+    pub inputs: Vec<types.Type>
+    /// An empty string represents an unnamed input.
+    pub names: Vec<str>
+    pub result: types.Type
+    pub language: str
+    pub strict: bool
+    pub volatility: sql.Volatility
+    pub body: str
+}
+
+pub fn Routine.kind(r: Routine) -> str { if r.procedure { "procedure" } else { "function" } }
+
+priv fn routine_key(id: u32) -> Vec<u8> { numbered(19, id) }
+
+priv fn overloads(schema: u32, name: str) -> Vec<u8> {
+    let key = numbered(20, schema)
+    key.push_bytes(std.bytes.of_str(name))
+    key.push(0)
+    key
+}
+
+priv fn signature_key(schema: u32, name: str, inputs: [types.Type]) -> Vec<u8> {
+    let key = overloads(schema, name)
+    for t in inputs { key.push_u32_be(t.oid()) }
+    key
+}
+
+priv fn Routine.signature(r: Routine) -> Vec<u8> { signature_key(r.schema_id, r.name, r.inputs) }
+
+priv fn Routine.definition(r: Routine, is_new: bool) -> Put {
+    let args: Vec<u8> = []
+    for i in 0..r.inputs.len() {
+        args.push_u32_be(r.inputs[i].oid())
+        args.push(r.names[i].len().to_u8())
+        args.push_bytes(std.bytes.of_str(r.names[i]))
+    }
+    let volatility: i16 = match r.volatility { .Volatile => 0, .Stable => 1, .Immutable => 2 }
+    let values: Vec<types.Value> = [
+        number(r.schema_id), text(r.name), .Bool(r.procedure), .Bytea(args), number(r.result.oid()),
+        text(r.language), .Bool(r.strict), .Int2(volatility), text(r.body),
+    ]
+    Put { key: routine_key(r.id), part: .Routine, values, is_new }
+}
+
+fn routine_from(i: Item) -> Routine fails { expr.Error } {
+    if i.key.len() != 5 { fail damaged("a routine without a number") }
+    let id = std.bytes.load_u32_be(i.key, 1)
+    let .Bytea(args) = i.values[3] else { fail damaged("missing routine inputs") }
+    let inputs: Vec<types.Type> = []
+    let names: Vec<str> = []
+    let at: u64 = 0
+    while at < args.len() {
+        if args.len() - at < 5 { fail damaged("a truncated routine input") }
+        let .Some(of) = types.Type.from_oid(std.bytes.load_u32_be(args, at)) else { fail damaged("unknown routine input type") }
+        let end = at + 5 + args[at + 4].to_u64()
+        at += 5
+        if end > args.len() || !std.bytes.is_valid_utf8(args[at..end]) { fail damaged("an invalid routine input name") }
+        inputs.push(of)
+        names.push(std.text.from_utf8_lossy(args[at..end]))
+        at = end
+    }
+    let .Some(result) = types.Type.from_oid(i.number(4)?) else { fail damaged("unknown routine result type") }
+    let language = i.text(5)
+    if language != "sql" && language != "plpgsql" { fail damaged("unknown routine language") }
+    let volatility: sql.Volatility = match i.values[7] {
+        .Int2(0) => .Volatile
+        .Int2(1) => .Stable
+        .Int2(2) => .Immutable
+        _ => fail damaged("unknown routine volatility")
+    }
+    if !(i.values[1] is .Text(_)) || !(i.values[2] is .Bool(_)) || !(i.values[6] is .Bool(_)) || !(i.values[8] is .Text(_)) { fail damaged("an incomplete routine definition") }
+    Routine { id, schema_id: i.number(0)?, name: i.text(1), procedure: i.flag(2), inputs, names, result, language, strict: i.flag(6), volatility, body: i.text(8) }
+}
+
+pub fn Reader.routine(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Option<Routine> fails { store.Stop, expr.Error } {
+    let .Some(row) = r.item(s, mut w, v, routine_key(id))? else { return .None }
+    .Some(routine_from(row)?)
+}
+
+fn Reader.known_routine(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> Routine fails { store.Stop, expr.Error } {
+    r.routine(s, mut w, v, id)? ?? fail damaged("routine $id is missing")
+}
+
+fn Reader.routines_in(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, schema: u32) -> Vec<u32> fails { store.Stop, expr.Error } {
+    let out: Vec<u32> = []
+    for i in r.kept_items(s, mut w, v, numbered(20, schema))? { out.push(i.number(0)?) }
+    out
+}
+
+fn Change.erase_routine(mut c: Change, s: store.Store, mut w: store.Worker, v: store.View, id: u32) fails { store.Stop, expr.Error } {
+    let r = c.reader.known_routine(s, mut w, v, id)?
+    c.tasks.push(.Cut { key: r.signature() })
+    c.tasks.push(.Cut { key: routine_key(id) })
+    c.forget_object(s, mut w, v, id)?
+}
+
+priv fn with_inputs(name: str, types_of: [types.Type]) -> str {
+    let inputs: Vec<str> = []
+    for t in types_of { inputs.push(t.name()) }
+    "$name(${std.text.join(inputs, ", ")})"
+}
+
+fn Reader.routine_description(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, id: u32) -> str fails { store.Stop, expr.Error } {
+    let found = r.known_routine(s, mut w, v, id)?
+    let schema = sql.quoted(r.schema_name(s, mut w, v, found.schema_id)?)
+    "${found.kind()} $schema.${with_inputs(sql.quoted(found.name), found.inputs)}"
+}
+
+priv fn input_types(ast: sql.Ast, params: sql.List<sql.Parameter>, env: types.Env) -> Vec<types.Type> fails { expr.Error } {
+    let out: Vec<types.Type> = []
+    for i in 0..params.len {
+        let param = ast.parameter(ast.item(params, i))
+        let of = expr.type_named(ast, param.of, env)?.declared()
+        if of is .Void { fail refused("42P13", "functions cannot accept type void") }
+        out.push(of)
+    }
+    out
+}
+
+priv fn input_names(ast: sql.Ast, params: sql.List<sql.Parameter>) -> Vec<str> fails { expr.Error } {
+    let out: Vec<str> = []
+    for i in 0..params.len {
+        let param = ast.parameter(ast.item(params, i))
+        let name = if param.name is .Some(n) { ast.text(n).to_owned() } else { "" }
+        if !name.is_empty() && out.contains(name) { fail refused("42P13", "parameter name \"$name\" used more than once") }
+        out.push(name)
+    }
+    out
+}
+
+priv fn Routine.can_replace(r: Routine, old: Routine) fails { expr.Error } {
+    if r.procedure != old.procedure { fail refused("42809", "cannot change routine kind") }
+    if r.result != old.result { fail refused("42P13", "cannot change return type of existing function") }
+    if r.inputs != old.inputs { fail damaged("a routine with a different signature") }
+    for i in 0..r.names.len() {
+        if !old.names[i].is_empty() && r.names[i] != old.names[i] {
+            fail refused("42P13", "cannot change name of input parameter \"${old.names[i]}\"")
+        }
+    }
+}
+
+fn Change.plan_create_routine(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, create: sql.CreateRoutine, x: Session) fails { store.Stop, expr.Error } {
+    let n = object_name(ast, create.name, x, ast.position(create.at))?
+    let (schema, home) = schema_for(mut c.reader, s, mut w, v, n, x)?
+    let .Some(schema_id) = home else { fail denied("schema", schema) }
+    c.must_make_in(s, mut w, v, schema_id, schema)?
+    c.lock(s, mut t, schema_id, .Together)?
+    c.hold_role(s, mut w, mut t, v, x, x.role)?
+    if c.stale { return }
+    let language = ast.text(create.language).to_owned()
+    if language != "plpgsql" && language != "sql" {
+        if language == "internal" || language == "c" { fail unsupported("external functions", 0) }
+        fail refused("42704", "language \"$language\" does not exist")
+    }
+    let who = x.clone()
+    if !c.know_names(s, mut w, mut t, v, ast, x, mut who)? { return }
+    let inputs = input_types(ast, create.params, who.env)?
+    let names = input_names(ast, create.params)?
+    let result: types.Type = if create.returns is .Some(of) { expr.type_named(ast, of, who.env)?.declared() } else { .Void }
+    if result.is_own() || inputs.any({ of => of.is_own() }) { fail unsupported("user-defined types in routine signatures", 0) }
+    let key = signature_key(schema_id, n.name, inputs)
+    let existing = c.reader.item(s, mut w, v, key)?
+    let id = if existing is .Some(row) { row.number(0)? } else { c.id(s, 0)? }
+    let routine = Routine {
+        id, schema_id, name: n.name.clone(), inputs, names, result, language,
+        procedure: create.returns.is_none(), strict: create.strict, volatility: create.volatility,
+        body: ast.text(create.body).to_owned()
+    }
+    if existing.is_some() {
+        c.lock(s, mut t, id, .Alone)?
+        if c.stale { return }
+        if !create.replace { fail refused("42723", "function \"${n.name}\" already exists with same argument types") }
+        c.must_own(s, mut w, v, id, routine.kind(), n.name)?
+        let old = c.reader.known_routine(s, mut w, v, id)?
+        routine.can_replace(old)?
+    } else {
+        c.tasks.push(.Put(Put { key, part: .RoutineName, values: [number(id)], is_new: true }))
+        c.give(s, mut w, mut t, v, x, id, .Function, schema_id, x.role)?
+    }
+    c.tasks.push(.Put(routine.definition(existing.is_none())))
+}
+
+/// A missing list must be unambiguous, even with IF EXISTS. A pair of
+/// parentheses, including an empty pair, asks for an exact signature.
+fn Reader.resolve_signature(mut r: Reader, s: store.Store, mut w: store.Worker, v: store.View, x: Session, ast: sql.Ast, sig: sql.Signature, procedure: bool, if_exists: bool) -> Option<Routine> fails { store.Stop, expr.Error } {
+    let n = object_name(ast, sig.name, x, ast.position(sig.at))?
+    let args: Option<Vec<types.Type>> = if sig.params is .Some(params) { .Some(input_types(ast, params, x.env)?) } else { .None }
+    let kind = if procedure { "procedure" } else { "function" }
+    let places: Vec<str> = if n.schema is .Some(schema) { [schema.clone()] } else { x.schemas() }
+    let found: Option<Routine> = .None
+    for schema in places {
+        if is_system_schema(schema) { continue }
+        let .Some(home) = r.open_schema(s, mut w, v, x, schema, n.schema.is_some())? else {
+            if n.schema.is_some() && !if_exists { fail refused("3F000", "schema \"$schema\" does not exist") }
+            continue
+        }
+        if args is .Some(inputs) {
+            let .Some(i) = r.item(s, mut w, v, signature_key(home, n.name, inputs))? else { continue }
+            found = .Some(r.known_routine(s, mut w, v, i.number(0)?)?)
+            break
+        }
+        for i in r.kept_items(s, mut w, v, overloads(home, n.name))? {
+            let candidate = r.known_routine(s, mut w, v, i.number(0)?)?
+            if found is .Some(first) {
+                if candidate.inputs == first.inputs { continue }
+                fail hinted(refused("42725", "$kind name \"${n.name}\" is not unique"), "Specify the argument list to select the $kind unambiguously.")
+            }
+            found = .Some(candidate)
+        }
+    }
+    let label = if args is .Some(inputs) { with_inputs(n.name, inputs) } else { n.name.clone() }
+    if found is .Some(one) {
+        if one.procedure != procedure { fail refused("42809", "$label is not a $kind") }
+    } else if !if_exists { fail refused("42883", "$kind $label does not exist") }
+    found
+}
+
+fn Change.plan_drop_routines(mut c: Change, s: store.Store, mut w: store.Worker, mut t: store.Txn, v: store.View, ast: sql.Ast, procedure: bool, signatures: sql.List<sql.Signature>, if_exists: bool, x: Session) fails { store.Stop, expr.Error } {
+    let who = x.clone()
+    if !c.know_names(s, mut w, mut t, v, ast, x, mut who)? { return }
+    let seen = Set.new<u32>()
+    for i in 0..signatures.len {
+        let sig = ast.signature(ast.item(signatures, i))
+        let .Some(r) = c.reader.resolve_signature(s, mut w, v, who, ast, sig, procedure, if_exists)? else {
+            let what = if procedure { "procedure" } else { "function" }
+            c.note("00000", "$what ${ast.name(sig.name, sig.name.len - 1)} does not exist, skipping", "")
+            continue
+        }
+        if !seen.insert(r.id) { continue }
+        c.lock(s, mut t, r.id, .Alone)?
+        if c.stale { return }
+        c.must_own_or_home(s, mut w, v, r.id, r.schema_id, r.kind(), r.name)?
+        c.erase_routine(s, mut w, v, r.id)?
+    }
+}
+
+pub fn Routine.weight(r: Routine) -> u64 {
+    let size = std.mem.size_of<Routine>() + r.name.len() + r.language.len() + r.body.len()
+    for n in r.names { size += n.len() }
+    size + r.inputs.len() * (std.mem.size_of<types.Type>() + std.mem.size_of<str>())
+}
+
+/// SQL for both pg_get_functiondef and the dump. PostgreSQL includes the
+/// IN modes for procedures. Functions leave the default mode implicit.
+pub fn Routine.arguments(r: Routine) -> str {
+    let args: Vec<str> = []
+    for i in 0..r.inputs.len() {
+        let arg = if r.procedure { "IN " } else { "" }
+        if !r.names[i].is_empty() {
+            arg.push(sql.quoted(r.names[i]))
+            arg.push(" ")
+        }
+        arg.push(r.inputs[i].name())
+        args.push(arg)
+    }
+    std.text.join(args, ", ")
+}
+
+pub fn Routine.script(r: Routine, schema: str, replace: bool) -> str {
+    let kind = if r.procedure { "PROCEDURE" } else { "FUNCTION" }
+    let prefix = if replace { "CREATE OR REPLACE" } else { "CREATE" }
+    let out = "$prefix $kind ${sql.quoted(schema)}.${sql.quoted(r.name)}(${r.arguments()})\n"
+    if !r.procedure { out.push(" RETURNS ${r.result.name()}\n") }
+    out.push(" LANGUAGE ${r.language}\n")
+    if r.volatility != .Volatile || r.strict {
+        out.push(match r.volatility { .Immutable => " IMMUTABLE", .Stable => " STABLE", .Volatile => "" })
+        if r.strict { out.push(" STRICT") }
+        out.push("\n")
+    }
+    // The closing delimiter starts with a dollar, so even a partial
+    // delimiter at the very end of the body has to be avoided.
+    let tag = if r.procedure { "$$procedure" } else { "$$function" }
+    while r.body.contains("${tag}$$") || r.body.ends_with(tag) { tag.push("x") }
+    tag.push("$$")
+    out.push("AS $tag")
+    out.push(r.body)
+    out.push(tag)
+    out.push(if replace { "\n" } else { ";\n" })
+    out
+}

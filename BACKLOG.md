@@ -614,6 +614,7 @@ Before step 5, because everything should work before we test connections and spe
 - status: doing
 - deps: S6-14d
 - do: the second part of PL/pgSQL (`plan.md`): `CREATE FUNCTION`, `CREATE PROCEDURE` and `CREATE OR REPLACE` in PL/pgSQL and SQL, `DROP FUNCTION`, called by itself with `SELECT f(1)` and `CALL`. Rights to run them, what they need when a table goes, `pg_proc`, `pg_get_functiondef` and `marrow dump`. Catalog changes approved on 2027-01-01. Use fresh development databases and review format numbers at release time.
+- On disk in development, catalog key 19 holds a routine by object number. Key 20 maps its schema, name and input type numbers to that object. Overloads share the name and keep distinct identities. The header still says format 8.
 - done when: `diesel setup` works in a new project (step "setup as in the guide" of `compat/diesel`), random functions give the same as stock, and a dump brings them back.
 
 ### S6-14h Triggers
