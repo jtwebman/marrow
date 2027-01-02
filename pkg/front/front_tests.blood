@@ -564,7 +564,7 @@ priv fn check_answer(x: Answer, asked: str, seed: u64) needs { std.test.Asserts 
 
 /// Which story to play.
 @derive(Copy)
-priv enum Play { Random { odds: Odds }, Refusals, Cancels, Naps, Onlookers, Queue, GivesBack, Chances, Choices, Unsupported, Garbage { seed: u64 }, SlowClient, Turns, Crowd, FullHouse, Leaver, Heirs, Hears, Portals, Promises, BoundRows, BoundRanges, NamesGiven, Lookalikes, Fetches { seed: u64 }, Origins, Copies, Limits, Vanishing, Stops, Sorts, Fresh, Ends, Rules, Passwords, Habits, Public, Heavy { mb: u64 }, Enough, Burdens { seed: u64, mb: u64 }, LongRows, Starved, FailedPortals, Remains, Blocks }
+priv enum Play { Random { odds: Odds }, Refusals, Cancels, Naps, CancelBackend, Onlookers, Queue, GivesBack, Chances, Choices, Unsupported, Garbage { seed: u64 }, SlowClient, Turns, Crowd, FullHouse, Leaver, Heirs, Hears, Portals, Promises, BoundRows, BoundRanges, NamesGiven, Lookalikes, Fetches { seed: u64 }, Origins, Copies, Limits, Vanishing, Stops, Sorts, Fresh, Ends, Rules, Passwords, Habits, Public, Heavy { mb: u64 }, Enough, Burdens { seed: u64, mb: u64 }, LongRows, Starved, FailedPortals, Remains, Blocks }
 
 @derive(Copy)
 priv struct Odds { faults: std.sim.NetFaults, cancels: bool, leaves: bool }
@@ -720,6 +720,7 @@ priv fn run_town(f: Front, move helpers: Option<session.Helpers>, seed: u64, pla
         }
         .Cancels => cancels(f, mut t)?
         .Naps => naps(f, mut t)?
+        .CancelBackend => cancel_backend(f, mut t)?
         .Onlookers => onlookers(f, mut t)?
         .Queue => queue(f, mut t)?
         .GivesBack => gives_back(f, mut t)?
@@ -3970,6 +3971,47 @@ priv fn said_in_short(x: Answer) -> str {
 
 // ---- pg_stat_activity ----
 
+priv fn cancel_backend(f: Front, mut t: Town) needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.os.Libc, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let me = visitor(mut t, f, 0, ME)?
+    assert t.answer(f, mut me, "create role eve login; create role bob login; create table n (a int); insert into n values (1)")?.codes.is_empty()
+    let eve = visitor(mut t, f, 0, ["user", "eve", "database", "app"])?
+    let bob = visitor(mut t, f, 0, ["user", "bob", "database", "app"])?
+    let stop = "select pg_cancel_backend(pid) from pg_stat_activity where usename = 'bob'"
+    assert t.answer(f, mut eve, "select pg_cancel_backend(${me.process})")?.codes == ["42501"]
+    assert t.answer(f, mut me, "set role eve")?.codes.is_empty()
+    assert t.answer(f, mut me, "select pg_cancel_backend(pg_backend_pid())")?.codes == ["42501"]
+    assert t.answer(f, mut me, "reset role")?.codes.is_empty()
+    bob.ask("select pg_sleep(1000)")
+    t.pass(f, mut bob, 300)?
+    assert t.answer(f, mut eve, stop)?.codes == ["42501"]
+    t.sees(f, mut me, bob, "active|Timeout/PgSleep|t|f|select pg_sleep(1000)")?
+    assert t.answer(f, mut me, "grant bob to eve")?.codes.is_empty()
+    assert t.answer(f, mut eve, stop)?.rows == ["t"]
+    assert t.answer(f, mut bob, "")?.codes == ["57014"]
+    assert t.answer(f, mut eve, stop)?.rows == ["t"]
+    assert t.answer(f, mut bob, "select 7")?.rows == ["7"]
+    assert t.answer(f, mut me, "revoke bob from eve")?.codes.is_empty()
+    assert t.answer(f, mut eve, stop)?.codes == ["42501"]
+
+    assert t.answer(f, mut me, "select pg_advisory_lock(42)")?.codes.is_empty()
+    bob.ask("select pg_advisory_lock(42)")
+    t.pass(f, mut bob, 300)?
+    assert t.answer(f, mut me, stop)?.rows == ["t"]
+    assert t.answer(f, mut bob, "")?.codes == ["57014"]
+    assert t.answer(f, mut me, "select pg_advisory_unlock(42)")?.rows == ["t"]
+    assert t.answer(f, mut bob, "select pg_try_advisory_lock(42)")?.rows == ["t"]
+
+    let writer = visitor(mut t, f, 0, ME)?
+    writer.ask("copy n from stdin")
+    writer.copy_more("2\n", "")
+    t.pass(f, mut writer, 300)?
+    t.sees(f, mut me, writer, "active|Client/ClientRead|t|t|copy n from stdin")?
+    assert t.answer(f, mut me, "select pg_cancel_backend(${writer.process})")?.rows == ["t"]
+    assert t.answer(f, mut writer, "")?.codes == ["57014"]
+    assert t.answer(f, mut writer, "select * from n")?.rows == ["1"]
+    for c in [me, eve, bob, writer] { hang_up(c.fd) }
+}
+
 /// What `by` sees of `c`: its state, what it waits for, whether it has a transaction and has changed something, and its query.
 priv fn Town.sees(mut t: Town, f: Front, mut by: Client, c: Client, want: str) needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.os.Libc, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
     let got = t.answer(f, mut by, "select state, wait_event_type || '/' || wait_event, xact_start is not null, backend_xid is not null, query from pg_stat_activity where pid = ${c.process}")?
@@ -4472,6 +4514,10 @@ test "a statement can be cancelled while it waits, and only with the right key" 
 
 test "whoever sleeps or waits for an advisory lock holds nobody up, and can always be stopped" {
     provide { std.os.Libc, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .Naps)? }
+}
+
+test "pg_cancel_backend checks the effective role and wakes a sleep, lock wait or COPY" {
+    provide { std.os.Libc, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sim.SimNet, std.sim.SimRandom, std.sys.MemFs } { with_town(1, 100, .CancelBackend)? }
 }
 
 test "others see what each client is at, what it waits for, and only as much as they may" {
