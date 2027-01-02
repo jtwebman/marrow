@@ -12,6 +12,28 @@ Finding one field must not need the rest of the document: a long value is spread
 
 To collect rows, use `json_agg`, `jsonb_agg`, `json_object_agg` or `jsonb_object_agg`. For a stable array order, put `ORDER BY` inside the aggregate.
 
+### Building a document
+
+Use `JSON_OBJECT` for named fields and `JSON_ARRAY` for a list of values. Keys and values can be SQL expressions. Separate a key from its value with `VALUE` or `:`. Before `VALUE`, put a key that uses an operator or `::` cast in parentheses, as in `(id::text) VALUE title`.
+
+```sql
+SELECT JSON_OBJECT(
+    'id' VALUE 42,
+    'labels' VALUE JSON_ARRAY('new', NULL, 'urgent'),
+    'details' VALUE '{"attempts": 2}' FORMAT JSON,
+    'owner' VALUE NULL
+    ABSENT ON NULL WITH UNIQUE KEYS RETURNING jsonb
+);
+```
+
+The result contains the number 42, two labels and a nested object. The `owner` field is absent. Without `FORMAT JSON`, the details would be a quoted string. Invalid JSON in a formatted value raises an error. For UTF-8 bytes use `FORMAT JSON ENCODING UTF8`.
+
+By default an array skips SQL nulls and an object keeps them as JSON nulls. Set either behavior explicitly with `ABSENT ON NULL` or `NULL ON NULL`. The value `'null' FORMAT JSON` stays in arrays and in `json` objects. With `ABSENT ON NULL` a `jsonb` object also omits fields whose value is a JSON null. Nulls inside nested documents stay there.
+
+Use `WITH UNIQUE KEYS` to reject duplicate keys, even if a field would be omitted for a null value. Otherwise `json` keeps duplicates and `jsonb` keeps the last included value. The default result type is `jsonb` if any value has that type and `json` otherwise. Use `RETURNING json`, `RETURNING jsonb`, `RETURNING text` or `RETURNING bytea` to choose explicitly.
+
+Run `marrow guide json_array` or `marrow guide json_object` for examples without opening a database. The existing `json_object(text[])` and `json_object(text[], text[])` functions still build objects from arrays.
+
 ### Validating an import
 
 Use `IS JSON` to check text before casting it. Add `OBJECT`, `ARRAY` or `SCALAR` to require a specific shape. `IS JSON VALUE` accepts any JSON value. Malformed text returns false. SQL `NULL` gives SQL `NULL` for both `IS JSON` and `IS NOT JSON`. The text `'null'` is a valid JSON scalar.
@@ -60,7 +82,7 @@ Assigning SQL `NULL` stores a JSON null. A null subscript is an error (22004). T
 
 A key for sorting holds the whole document in the order of Postgres: an empty array first, then `null`, text, numbers, `false`, `true`, arrays and objects by their size, then what's in them. Numbers that are equal but look different, such as 1 and 1.0, have the same key, and how they look is kept behind it.
 
-Marrow still lacks `jsonpath`, SQL standard syntax such as `JSON_VALUE` and `JSON_OBJECT('a': 1)`, an index for `@>`, and partial reads of long documents.
+Marrow still lacks `jsonpath`, the query form of `JSON_ARRAY`, `JSON_VALUE`, `JSON_TABLE`, an index for `@>`, and partial reads of long documents.
 
 ## The layout
 

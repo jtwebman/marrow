@@ -283,6 +283,10 @@ def operation(n):
     return group(kind, left, expr(right))
 
 
+def json_encoding(fmt):
+    return ["", "utf8", "utf16", "utf32"][int(fmt["encoding"])]
+
+
 def expr(n):
     kind = n["node"]
     if kind == "A_CONST":
@@ -300,6 +304,27 @@ def expr(n):
         out = group(n["boolop"], *exprs(n["args"]))
     elif kind == "NULLTEST":
         out = group(["null", "not-null"][int(n["nulltesttype"])], expr(n["arg"]))
+    elif kind in ("JSONARRAYCONSTRUCTOR", "JSONOBJECTCONSTRUCTOR"):
+        parts = []
+        if n["absent_on_null"] == "true":
+            parts.append("absent")
+        if n.get("unique") == "true":
+            parts.append("unique")
+        for item in n["exprs"] or []:
+            if item["node"] == "JSONKEYVALUE":
+                parts.append(expr(item["key"]))
+                item = item["value"]
+            value = expr(item["raw_expr"])
+            fmt = item["format"]
+            if fmt["format_type"] != "0":
+                value = group("format-json", json_encoding(fmt), value) + at(fmt)
+            parts.append(value)
+        if output := n["output"]:
+            parts.append(labelled("returning", type_name(output["typeName"])))
+            fmt = output["returning"]["format"]
+            if fmt["format_type"] != "0":
+                parts.extend(["format-json", json_encoding(fmt)])
+        out = group("json-array" if kind == "JSONARRAYCONSTRUCTOR" else "json-object", *parts)
     elif kind == "JSONISPREDICATE":
         shape = ["value", "object", "array", "scalar"][int(n["item_type"])]
         out = group("is-json", shape, "unique" if n["unique_keys"] == "true" else "", expr(n["expr"]))

@@ -10,6 +10,7 @@ priv enum JsonOp {
     Exists, ExistsAny, ExistsAll, Contains, Contained
     Concat, Delete, DeletePath, Set, SetLax, Insert, Assign, StripNulls
     TypeOf, Count, Pretty, Test
+    MakeArray, MakeObject, Formatted
     BuildObject, BuildArray, FromArrays, FromValue, FromArray, FromRow
 }
 
@@ -56,6 +57,15 @@ priv fn on_json(f: JsonOp, of: types.Type, args: [types.Value], env: types.Env) 
                 path.push(.Either(s.clone()))
             }
             return get_json(args[0], path, of)?
+        }
+        .MakeArray => return build_array(of, args[1..], env, is_true(args, 0))?
+        .MakeObject => return build_object(of, args[2..], env, is_true(args, 0), is_true(args, 1))?
+        .Formatted => {
+            let input = if args[0] is .Bytea(b) {
+                try { types.text_from_bytes(b)? } catch { e => fail of_value(e) }
+            } else { text(args, 0).to_owned() }
+            try { types.jsonb.check_json(input)? } catch { e => fail of_json(e) }
+            return .Json(input)
         }
         .BuildObject => return build_object(of, args, env)?
         .BuildArray => return build_array(of, args, env)?
@@ -187,39 +197,65 @@ priv fn key_text(v: types.Value, env: types.Env) -> str fails { Failure } {
     }
 }
 
-priv fn build_object(of: types.Type, args: [types.Value], env: types.Env) -> types.Value fails { Failure } {
+priv fn build_object(of: types.Type, args: [types.Value], env: types.Env, absent: bool = false, unique: bool = false) -> types.Value fails { Failure } {
     if args.len() % 2 != 0 {
         fail hinted(failed("22023", "argument list must have even number of elements"), "The arguments of ${of.name()}_build_object() must consist of alternating keys and values.")
     }
     let out = std.bytes.Bytes.new()
+    let seen: Set<str> = Set.new()
+    let comma = false
     out.push_byte('{')
-    for i in 0..args.len() {
-        if i % 2 == 1 {
-            args[i].push_json(mut out, env)
-            continue
+    for pair in 0..args.len() / 2 {
+        let i = 2 * pair
+        let skip = absent && args[i + 1].is_null()
+        // jsonb rejects a SQL NULL key even when the value is omitted.
+        if skip && !unique && !(of is .Jsonb) { continue }
+        if args[i].is_null() { fail if of is .Jsonb { failed("22023", "argument ${i + 1}: key must not be null") } else { failed("22004", "null value not allowed for object key") } }
+        if skip && !unique { continue }
+        let key = key_text(args[i], env)?
+        if unique && !seen.insert(key.clone()) {
+            fail failed("22030", if of is .Jsonb { "duplicate JSON object key value" } else { "duplicate JSON object key value: \"$key\"" })
         }
-        if args[i].is_null() { fail if of is .Json { failed("22004", "null value not allowed for object key") } else { failed("22023", "argument ${i + 1}: key must not be null") } }
-        if i > 0 { out.push_str(", ") }
-        types.push_json_text(mut out, key_text(args[i], env)?)
+        if skip { continue }
+        // For a jsonb object the key still counts for uniqueness, but a
+        // JSON null is omitted too. Nulls inside nested values stay there.
+        if absent && of is .Jsonb && json_null(args[i + 1])? { continue }
+        if comma { out.push_str(", ") }
+        types.push_json_text(mut out, key)
         out.push_str(" : ")
+        args[i + 1].push_json(mut out, env)
+        comma = true
     }
     out.push_byte('}')
     as_document(of, move out)?
 }
 
-priv fn build_array(of: types.Type, args: [types.Value], env: types.Env) -> types.Value fails { Failure } {
+priv fn json_null(value: types.Value) -> bool fails { Failure } {
+    match value {
+        .Json(s) => s.trim() == "null"
+        .Jsonb(b) => try { types.jsonb.kind(b)? is .Null } catch { e => fail of_json(e) }
+        _ => false
+    }
+}
+
+priv fn build_array(of: types.Type, args: [types.Value], env: types.Env, absent: bool = false) -> types.Value fails { Failure } {
     let out = std.bytes.Bytes.new()
+    let comma = false
     out.push_byte('[')
-    for i in 0..args.len() {
-        if i > 0 { out.push_str(", ") }
-        args[i].push_json(mut out, env)
+    for value in args {
+        if absent && value.is_null() { continue }
+        if comma { out.push_str(", ") }
+        value.push_json(mut out, env)
+        comma = true
     }
     out.push_byte(']')
     as_document(of, move out)?
 }
 
 priv fn as_document(of: types.Type, move out: std.bytes.Bytes) -> types.Value fails { Failure } {
+    if of is .Bytea { return .Bytea(out.into_vec()) }
     let made = std.text.from_utf8_lossy(out.into_vec())
+    if of is .Text { return .Text(made) }
     if of is .Json { return .Json(made) }
     .Jsonb(try { types.jsonb.parse(made)? } catch { e => fail of_json(e) })
 }
@@ -312,6 +348,14 @@ priv fn json_room(f: JsonOp, of: types.Type, args: [types.Value]) -> u64 {
         .Contains => types.json_seeking_room(args[1])
         .Contained => types.json_seeking_room(args[0])
         .Pretty => types.json_pretty_room(args[0])
+        .Formatted => 10 * args[0].text_room()
+        .MakeArray | .MakeObject => {
+            let n = types.json_building_room(if of is .Jsonb { types.Type.Jsonb } else { .Json }, args)
+            if f is .MakeObject && is_true(args, 1) {
+                for i in 1..args.len() / 2 { n += 320 + 2 * types.json_len(args[2 * i]) }
+            }
+            n
+        }
         .BuildObject | .BuildArray | .FromArray | .FromRow => types.json_building_room(of, args)
         .FromArrays => names_room(args) + types.json_building_room(of, args)
         .FromValue => if of is .Jsonb && args[0] is .Jsonb(b) { b.len() } else { types.json_building_room(of, args) }
