@@ -80,6 +80,7 @@ Each execution takes a fresh sample. Repeated references in one statement use th
 - **Prepared queries,** which most drivers use: named or not, with parameters and results as text or binary, results fetched in parts, and pipelines. `PREPARE`, `EXECUTE`, `DEALLOCATE` and `DISCARD` work as SQL too (`docs/prepared.md`).
 - **`LISTEN` and `NOTIFY`,** so that sessions can tell each other that something changed. A listener that's too slow is cut off, and never holds up others (`docs/notify.md`).
 - **[`pg_cancel_backend(pid)`](activity.md#cancel-a-running-query)** stops a running statement on another connection to the same database. Find its PID in `pg_stat_activity`.
+- **[`pg_terminate_backend(pid, timeout)`](activity.md#end-a-server-connection)** disconnects the session and releases its locks. The optional timeout controls how long the caller waits, in milliseconds.
 - **Cursors:** `DECLARE`, `FETCH`, `MOVE` and `CLOSE`, also `WITH HOLD` (`docs/cursors.md`).
 - **`COPY`** between a table or a query and the client, as text, CSV, binary or JSON (out only), with all of Postgres 19's options. `\copy` in `psql` and `copy()` in psycopg use it.
 - **Ctrl-C** (`57014`), also while a statement waits for a row.

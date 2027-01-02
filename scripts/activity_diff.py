@@ -92,6 +92,28 @@ def check(port, clients):
         expect("idle", "Client", "ClientRead", "select pg_backend_pid()")
         print(f"{port} all {clients} canceled with 57014 and reused", flush=True)
 
+        # A positive timeout must not return true until the client has left
+        # and its transaction has released its lock.
+        held = "select pg_advisory_xact_lock_shared(57482)"
+        for conn, _, _ in sessions.values():
+            conn.execute("begin")
+            conn.execute(held)
+        expect("idle in transaction", "Client", "ClientRead", held)
+        assert observer.execute("select pg_try_advisory_xact_lock(57482)").fetchone() == (False,)
+        pids = [pid for _, pid, _ in sessions.values()]
+        ended = observer.execute("""
+            select pid, pg_terminate_backend(pid, 5000) from pg_stat_activity
+            where application_name like 'marrow-observed-%%'
+              and pid = any(%s::integer[]) and state = 'idle in transaction'
+            order by application_name
+        """, (pids,)).fetchall()
+        assert ended == [(pid, True) for pid in pids], ended
+        assert observer.execute(OBSERVE).fetchall() == []
+        assert observer.execute("select pg_try_advisory_xact_lock(57482)").fetchone() == (True,)
+        for conn, _, _ in sessions.values():
+            conn.close()
+        print(f"{port} all {clients} terminated and their lock released", flush=True)
+
 
 if __name__ == "__main__":
     for arg in sys.argv[1:]:
